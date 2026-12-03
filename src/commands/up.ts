@@ -38,12 +38,13 @@ export const up = async (name: string | undefined, options: {
   });
   if (!started) return false;
   let result: OwnedCommandResult = await started.command.exited;
-  let owner: ProjectOperation;
-  try { owner = await ProjectOperation.open(started.root); }
+  let owner: ProjectOperation | null;
+  try { owner = await ProjectOperation.openExisting(started.root); }
   catch (error) {
     if (error instanceof SiloError && error.code === "BUSY") return true; // down owns reconciliation and fences this callback.
     throw error;
   }
+  if (!owner) return true;
   try {
     if (owner.projectId !== started.projectId || owner.generation !== started.generation) return true;
     const observed = owner.current()!;

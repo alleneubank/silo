@@ -66,6 +66,8 @@ silo doc config
 silo init            # Create silo.toml starter config
 silo up [name]       # Start environment (creates k3d if needed, starts Tilt)
 silo down            # Stop environment (stops Tilt, keeps k3d by default)
+silo down --clean    # Retire the project after terminal cleanup
+silo prune           # Remove unallocated project records for missing roots
 silo status          # Show current instance state
 silo env [name]      # Generate env file only, don't start anything
 silo ci [name]       # Run Tilt in CI mode (tilt ci) after env + k3d setup

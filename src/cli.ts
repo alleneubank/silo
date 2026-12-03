@@ -4,7 +4,7 @@ import path from "node:path";
 import { writeFileSync } from "node:fs";
 import { withTimeout } from "./utils/timeout";
 import { SiloError } from "./utils/errors";
-import { setVerbose, setStructuredOutput } from "./utils/logger";
+import { logger, setVerbose, setStructuredOutput } from "./utils/logger";
 import { assertNoLegacyState } from "./core/legacy_check";
 import { DOC_TOPICS } from "./commands/doc-topics";
 import { VERSION } from "./version";
@@ -28,6 +28,7 @@ Commands:
   doc [topic]     Show bundled docs (e.g., config)
   up [name]       Start environment (creates k3d if needed, starts Tilt)
   down            Stop environment (stops Tilt, keeps k3d by default)
+  prune           Remove unallocated project records for missing roots
   status          Show current instance state
   env [name]      Generate env file only, don't start anything
   ci [name]       Run Tilt in CI mode (tilt ci) after env + k3d setup
@@ -57,7 +58,7 @@ Command Options:
 
   down:
     --delete-cluster   Delete k3d cluster (default: keep for faster iteration)
-    --clean            Remove owned snapshots and claims only after terminal cleanup
+    --clean            Retire the project after terminal cleanup
 
   env:
     -f, --force      Reconfigure only stopped, reconciled state
@@ -135,7 +136,7 @@ workloads remain with a retained cluster; use --delete-cluster to remove it.
 
 Options:
   --delete-cluster   Delete k3d cluster (default: keep for faster iteration)
-  --clean            Remove owned snapshots and claims after terminal cleanup
+  --clean            Retire the project after terminal cleanup
   -c, --config       Path to config file (default: silo.toml)
   -v, --verbose      Show verbose output
   -h, --help         Show help
@@ -151,6 +152,15 @@ operationOwnerAbsent and cleanupRequired identify recovery through down.
 Options:
   -c, --config    Path to config file (default: silo.toml)
   -v, --verbose   Show verbose output
+  -h, --help      Show help
+`,
+  prune: `silo prune [--json]
+
+Remove unallocated project records for missing roots in this account's store.
+Records with an allocation or an operation owner are kept.
+
+Options:
+  --json          Print the removed project IDs and paths as JSON
   -h, --help      Show help
 `,
   env: `silo env [name] [options]
@@ -494,6 +504,15 @@ const main = async (): Promise<void> => {
         });
         operationInterrupts?.throwIfAborted();
         await printJsonResult(values.config, values.json, changed);
+        return;
+      }
+      case "prune": {
+        if (args.length > 0 || passthroughIndex !== -1) throw new SiloError("Usage: silo prune [--json]", "INVALID_ARGUMENT");
+        const { ProjectOperation } = await import("./core/lease_store");
+        const pruned = ProjectOperation.prune();
+        if (values.json) await writeJsonResult({ kind: "result", value: { schemaVersion: 1, changed: pruned.length > 0, pruned } });
+        else if (pruned.length === 0) logger.info("No unallocated records for missing project roots.");
+        else for (const project of pruned) logger.info(`Pruned ${project.projectId} ${project.root}`);
         return;
       }
       case "status": {

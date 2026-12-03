@@ -86,6 +86,14 @@ Clean before removing a generated-file role, such as disabling k3d after it
 published a kubeconfig, or changing any recorded path's spelling. Silo retains
 the prior generation until its recorded snapshots are cleaned.
 
+## ROOT_CONFLICT
+
+If a project directory was moved while it still held an allocation, move the
+original directory back to the recorded path and run `silo down --clean`
+there. Allocations whose original directories were deleted keep their
+claims. Run `silo prune --json` to remove unallocated, unlocked records for
+missing roots and see which paths were pruned.
+
 ## NAME_CONFLICT / PATH_CONFLICT / PATH_CHANGED
 
 Silo does not adopt same-name clusters, registries, networks, volumes,

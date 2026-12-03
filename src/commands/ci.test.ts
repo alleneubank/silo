@@ -95,7 +95,7 @@ test("large JSON results survive a reader that starts late", async () => {
   const down = Bun.spawn([...command, "down", "--clean", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
   const [exitCode, stdout] = await Promise.all([down.exited, new Response(down.stdout).text()]);
   expect(exitCode).toBe(0);
-  expect(JSON.parse(stdout).project.claims).toEqual([]);
+  expect(JSON.parse(stdout).project).toBeNull();
 }, 120_000);
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
@@ -162,7 +162,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
       const [recoverExit, recoverOutput, recoverErrors] = await Promise.all([recover.exited, new Response(recover.stdout).text(), new Response(recover.stderr).text()]);
       if (recoverExit !== 0) throw new Error(`Recovery failed: ${recoverOutput}\n${recoverErrors}`);
       expect(recoverExit).toBe(0);
-      expect(JSON.parse(recoverOutput).project).toMatchObject({ phase: "unallocated", claims: [], operation: null });
+      expect(JSON.parse(recoverOutput).project).toBeNull();
     } finally {
       if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM");
       await proc.exited;
@@ -216,7 +216,7 @@ for (const stage of ["setup", "final-status"] as const) {
       const down = Bun.spawn([...command, "down", "--clean", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
       const [downExit, downOutput] = await Promise.all([down.exited, new Response(down.stdout).text()]);
       if (downExit !== 0) throw new Error(downOutput);
-      expect(JSON.parse(downOutput).project.operation).toBe(null);
+      expect(JSON.parse(downOutput).project).toBeNull();
     } finally {
       if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM");
       await proc.exited;
@@ -270,7 +270,7 @@ for (const phase of ["hook", "k3d-create", "tilt", "tilt-reconcile"] as const) {
         const recover = Bun.spawn([...command, "down", "--delete-cluster", "--clean", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 25_000 });
         const [recovered, recoveredOutput, recoveredErrors] = await Promise.all([recover.exited, new Response(recover.stdout).text(), new Response(recover.stderr).text()]);
         expect(recovered, `${recoveredOutput}\n${recoveredErrors}`).toBe(0);
-        expect(JSON.parse(recoveredOutput).project).toMatchObject({ phase: "unallocated", claims: [] });
+        expect(JSON.parse(recoveredOutput).project).toBeNull();
       } finally {
         if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
         await proc.exited;
@@ -330,7 +330,7 @@ for (const mode of ["owned", "cluster", "role", "app", "owner", "generation", "m
       const [exitCode, stdout, stderr] = await Promise.all([recover.exited, new Response(recover.stdout).text(), new Response(recover.stderr).text()]);
       if (mode === "owned") {
         expect(exitCode, stdout + stderr).toBe(0);
-        expect(JSON.parse(stdout).project).toMatchObject({ phase: "unallocated", claims: [] });
+        expect(JSON.parse(stdout).project).toBeNull();
         expect(existsSync(path.join(root, "tools.json"))).toBe(false);
         expect(existsSync(path.join(root, "cache.json"))).toBe(false);
       } else {
@@ -395,7 +395,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
       expect(status.project.problem).not.toContain("ENGINE_UNAVAILABLE");
       unlinkSync(path.join(root, "cancel-probe"));
       const recovered = await invoke(["down", "--delete-cluster", "--clean"]);
-      expect(recovered.project).toMatchObject({ phase: "unallocated", claims: [] });
+      expect(recovered.project).toBeNull();
       await waitFor(() => processAbsent(Number(readFileSync(path.join(root, "probe.pid"), "utf8"))));
     } finally {
       if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");

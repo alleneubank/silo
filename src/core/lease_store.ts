@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  existsSync, mkdirSync, readFileSync, realpathSync, statSync,
+  existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync,
 } from "node:fs";
 import path from "node:path";
 import { SiloError } from "../utils/errors";
@@ -136,6 +136,7 @@ type ProjectRow = {
   id: string; root: string; digest: string; physical_root: string; generation: number;
   operation_token: string | null; operation_pid: number | null; operation_started: string | null;
 };
+type ProjectReference = { projectId: string; root: string };
 type AllocationRow = { snapshot: string; phase: LifecyclePhase; problem: string | null };
 type JsonRow = { receipt: string };
 
@@ -253,13 +254,54 @@ export const openDatabase = (storePath: string, readonly: boolean, create = !rea
   }
 };
 
+const unallocatedAndUnlocked = (row: ProjectRow): boolean => row.generation === 0 && row.operation_token === null;
+
+const rootConflict = (canonical: string, row: ProjectRow): SiloError =>
+  new SiloError(`ROOT_CONFLICT: ${canonical} conflicts with recorded root ${row.root}. If the original directory was moved, move it back before running silo down --clean.`, "ROOT_CONFLICT",
+    { details: { projectId: row.id, root: row.root } });
+
 const lookupProject = (db: Database, root: ReturnType<typeof rootIdentity>): ProjectRow | null => {
-  const row = db.query<ProjectRow, [string, string]>("SELECT * FROM projects WHERE retired = 0 AND (digest = ? OR physical_root = ?)").get(root.hash, root.physical);
-  if (row && row.physical_root !== root.physical) {
-    if (row.root === root.canonical && row.generation === 0 && row.operation_token === null) return null;
-    throw new SiloError(`Project root or digest collision: ${root.canonical} versus ${row.root}`, "ROOT_CONFLICT");
+  const row = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND digest = ?").get(root.hash);
+  if (!row) return null;
+  if (row.root !== root.canonical) throw rootConflict(root.canonical, row);
+  if (row.physical_root !== root.physical) {
+    if (unallocatedAndUnlocked(row)) return null;
+    throw rootConflict(root.canonical, row);
   }
+  // Older versions left rows at generation zero after successful cleanup.
+  if (unallocatedAndUnlocked(row) && db.query("SELECT 1 FROM allocations WHERE project_id = ? LIMIT 1").get(row.id)) return null;
   return row;
+};
+
+const pathMissing = (file: string): boolean => {
+  try { lstatSync(file); return false; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return true;
+    throw error;
+  }
+};
+
+/** Called in the writer transaction after retirement proof or for an idle legacy row. */
+const discardProject = (db: Database, projectId: string): void => {
+  // Leave claims, uncertain sinks and active resources to block deletion through their foreign keys.
+  db.query("DELETE FROM resources WHERE project_id = ? AND deleted = 1").run(projectId);
+  for (const table of ["completions", "launches", "files", "allocations"]) {
+    db.query(`DELETE FROM ${table} WHERE project_id = ?`).run(projectId);
+  }
+  db.query("DELETE FROM projects WHERE id = ?").run(projectId);
+};
+
+const clearRootConflicts = (db: Database, root: ReturnType<typeof rootIdentity>): void => {
+  // The indexes also fence allocations made by older clients. An inode match
+  // at another path may block insertion, but it never grants ownership.
+  const rows = db.query<ProjectRow, [string, string]>("SELECT * FROM projects WHERE retired = 0 AND (digest = ? OR physical_root = ?)").all(root.hash, root.physical);
+  for (const row of rows) {
+    if (!unallocatedAndUnlocked(row) || (row.root !== root.canonical && !pathMissing(row.root))) {
+      throw rootConflict(root.canonical, row);
+    }
+    discardProject(db, row.id);
+  }
 };
 
 const readAllocation = (db: Database, project: ProjectRow): { allocation: Allocation; phase: LifecyclePhase; problem: string | null } | null => {
@@ -361,13 +403,10 @@ export class ProjectOperation {
     const token = randomUUID();
     try {
       const project = db.transaction((): ProjectRow | null => {
-        const retiredRoot = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE digest = ? AND retired = 0 AND generation = 0 AND operation_token IS NULL").get(identity.hash);
-        if (retiredRoot?.root === identity.canonical && retiredRoot.physical_root !== identity.physical) {
-          db.query("UPDATE projects SET retired = 1 WHERE id = ? AND generation = 0 AND operation_token IS NULL").run(retiredRoot.id);
-        }
         let row = lookupProject(db, identity);
         if (!row && existingOnly) return null;
         if (!row) {
+          clearRootConflicts(db, identity);
           const count = db.query<{ count: number }, []>("SELECT count(*) AS count FROM projects").get()!.count;
           if (count >= MAX_PROJECTS) throw new SiloError("Lease store project limit reached", "STORE_FULL");
           db.query("INSERT INTO projects (id, root, digest, physical_root) VALUES (?, ?, ?, ?)").run(randomUUID(), identity.canonical, identity.hash, identity.physical);
@@ -392,6 +431,23 @@ export class ProjectOperation {
       db.close();
       throw error;
     }
+  }
+
+  static prune(storePath = accountStorePath()): ProjectReference[] {
+    if (pathMissing(storePath)) return [];
+    const db = openDatabase(storePath, false, false);
+    try {
+      return db.transaction(() => {
+        const candidates = db.query<{ id: string; root: string }, []>("SELECT id, root FROM projects WHERE generation = 0 AND operation_token IS NULL ORDER BY root, id").all();
+        const pruned: ProjectReference[] = [];
+        for (const candidate of candidates) {
+          if (!pathMissing(candidate.root)) continue;
+          discardProject(db, candidate.id);
+          pruned.push({ projectId: candidate.id, root: candidate.root });
+        }
+        return pruned;
+      }).immediate();
+    } finally { db.close(); }
   }
 
   static inspect(root: string, storePath = accountStorePath()): ProjectInspection | null {
@@ -976,9 +1032,9 @@ export class ProjectOperation {
     if (this.mutationState !== "retiring") throw new SiloError("Retirement proof has already been consumed", "STALE_OPERATION");
     this.transaction(() => {
       this.releaseGenerationClaims([]);
-      this.db.query("UPDATE projects SET generation = 0 WHERE id = ? AND generation = ? AND operation_token = ?").run(this.projectId, this.generation, this.token);
+      discardProject(this.db, this.projectId);
     }, true);
-    this.project = { ...this.project, generation: 0 };
+    this.close();
   }
 
   /** A generation may release claims only after every file obligation is discharged or transferred. */
@@ -1009,12 +1065,14 @@ export class ProjectOperation {
         this.sealedInterruptionRow = this.interruptionRow();
         this.db.query("UPDATE projects SET operation_token = NULL, operation_pid = NULL, operation_started = NULL WHERE id = ? AND generation = ? AND operation_token = ?").run(this.projectId, this.generation, this.token);
       }, true);
-    } finally {
-      this.closed = true;
-      const connections = operationConnections.get(this.storePath);
-      connections?.delete(this.db);
-      if (connections?.size === 0) operationConnections.delete(this.storePath);
-      this.db.close();
-    }
+    } finally { this.close(); }
+  }
+
+  private close(): void {
+    this.closed = true;
+    const connections = operationConnections.get(this.storePath);
+    connections?.delete(this.db);
+    if (connections?.size === 0) operationConnections.delete(this.storePath);
+    this.db.close();
   }
 }
