@@ -3,7 +3,7 @@
 Isolated local development environments. silo solves instance isolation and k3d bootstrap sequencing for Tilt-based projects.
 
 [![CI](https://github.com/alleneubank/silo/actions/workflows/ci.yml/badge.svg)](https://github.com/alleneubank/silo/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/@0xbigboss/silo.svg)](https://www.npmjs.com/package/@0xbigboss/silo)
+[![npm](https://img.shields.io/npm/v/@alleneubank/silo.svg)](https://www.npmjs.com/package/@alleneubank/silo)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ![silo isolating two simultaneous Git worktrees with separate ports, clusters, registries, hostnames, and healthy Tilt resources](https://raw.githubusercontent.com/alleneubank/silo/main/.github/assets/silo-demo.gif)
@@ -18,8 +18,10 @@ Isolated local development environments. silo solves instance isolation and k3d 
 ## Install
 
 ```bash
-npm i -g @0xbigboss/silo
+npm i -g @alleneubank/silo
 ```
+
+If `@0xbigboss/silo` is installed globally, run `npm uninstall -g @0xbigboss/silo` before installing the new package. Both provide the `silo` executable.
 
 ### Claude Code Skill
 
@@ -38,7 +40,7 @@ Install silo as a [pi package](https://pi.dev/packages) to expose the `silo` ski
 pi install git:https://github.com/alleneubank/silo.git
 ```
 
-The skill shells out to the `silo` binary; install it first via `npm i -g @0xbigboss/silo` or the source build.
+The skill requires the `silo` binary from `npm i -g @alleneubank/silo` or a source build.
 
 ## Quick start
 
@@ -143,7 +145,7 @@ If your `Tiltfile` uses the silo requirement extension in CI, prefer loading it
 from installed dependencies instead of `v1alpha1.extension_repo()`:
 
 ```python
-load('./node_modules/@0xbigboss/silo/tilt-extensions/silo/require/Tiltfile', 'SILO_REQUIRE')
+load('./node_modules/@alleneubank/silo/tilt-extensions/silo/require/Tiltfile', 'SILO_REQUIRE')
 ```
 
 ## Development

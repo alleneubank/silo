@@ -133,7 +133,7 @@ load('./tilt-extensions/silo/require/Tiltfile', 'SILO_REQUIRE')
 From npm (recommended for CI and other non-interactive environments):
 
 ```
-load('./node_modules/@0xbigboss/silo/tilt-extensions/silo/require/Tiltfile', 'SILO_REQUIRE')
+load('./node_modules/@alleneubank/silo/tilt-extensions/silo/require/Tiltfile', 'SILO_REQUIRE')
 ```
 
 CI environments often run without GitHub HTTPS clone credentials, so this local

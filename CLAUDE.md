@@ -2,7 +2,7 @@
 
 Isolated local development environments. Solves instance isolation and k3d bootstrap sequencing for Tilt-based projects.
 
-**NPM**: `@0xbigboss/silo`
+**NPM**: `@alleneubank/silo`
 
 ## Stack
 
