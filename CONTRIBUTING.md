@@ -45,7 +45,7 @@ bun run changeset
 ```
 
 GitHub Actions opens a Release PR when changesets land on `main`. Merging that
-PR publishes `@0xbigboss/silo` to npm via trusted publishing (OIDC, no npm
+PR publishes `@alleneubank/silo` to npm via trusted publishing (OIDC, no npm
 token).
 
 ## Pull requests

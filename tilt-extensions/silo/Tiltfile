@@ -4,7 +4,7 @@
 #   require_silo()
 #
 # From npm (recommended for CI):
-#   load('./node_modules/@0xbigboss/silo/tilt-extensions/silo/require/Tiltfile', 'SILO_REQUIRE')
+#   load('./node_modules/@alleneubank/silo/tilt-extensions/silo/require/Tiltfile', 'SILO_REQUIRE')
 #
 # Remote (GitHub extension repo):
 #   v1alpha1.extension_repo(name='silo', url='https://github.com/alleneubank/silo')

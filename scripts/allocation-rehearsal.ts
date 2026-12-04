@@ -184,7 +184,7 @@ async function live() {
   const beforeTeardown = await state(teardown);
   const tiltfile = readFileSync(path.join(teardown, "Tiltfile"), "utf8"); writeFileSync(path.join(teardown, "Tiltfile"), "fail('intentional fixture teardown failure')\n");
   await silo(teardown, ["down", "--clean"]);
-  assert.deepEqual((await silo(teardown, ["status"])).project?.claims, []);
+  assert.equal((await silo(teardown, ["status"])).project, null);
   assert(!existsSync(path.join(teardown, ".silo.lock")));
   writeFileSync(path.join(teardown, "Tiltfile"), tiltfile);
   log({ scenario: "cleanup consumes receipts without evaluating a failing Tiltfile", originalClaims: beforeTeardown.claims, pass: true });
@@ -397,7 +397,7 @@ async function anonymousVolumes() {
   const volumes = (await docker(["volume", "ls", "--format", "{{.Name}}"])).split("\n");
   assert(!volumes.includes(data.Name), "clean leaked the Redis image-declared anonymous /data volume");
   cleanupObjects.pop();
-  assert.equal((await silo(p, ["status"])).project?.generation, 0);
+  assert.equal((await silo(p, ["status"])).project, null);
   assert.equal((await silo(p, ["down", "--clean"])).changed, false);
   log({ scenario: "public clean removes the exact image-declared anonymous volume", parentId: redis.id, volume: data.Name, pass: true });
 
@@ -444,7 +444,7 @@ async function anonymousVolumes() {
   await docker(["volume", "rm", owned.data.Name]);
   await silo(retry, ["down", "--clean"]);
   assert(!(await docker(["volume", "ls", "--format", "{{.Name}}"])).split("\n").includes(owned.data.Name));
-  assert.equal((await silo(retry, ["status"])).project?.generation, 0);
+  assert.equal((await silo(retry, ["status"])).project, null);
   assert.deepEqual(await fixtureSnapshot("volume", borrowed.Name), borrowedBefore);
   assert.deepEqual(await fixtureSnapshot("volume", named), namedBefore);
   assert.deepEqual(await fixtureSnapshot("container", donorId), donor);
@@ -469,7 +469,7 @@ async function anonymousVolumes() {
   assert.deepEqual(await fixtureSnapshot("volume", originalVolume.name), replacement);
   await docker(["volume", "rm", originalVolume.name]); cleanupObjects.pop();
   await silo(identity, ["down", "--clean"]);
-  assert.equal((await silo(identity, ["status"])).project?.generation, 0);
+  assert.equal((await silo(identity, ["status"])).project, null);
   log({ scenario: "replacement anonymous name is reported as a leak without deletion or claim release; owner-resolved absence allows retirement", original: originalVolume, replacement, pass: true });
 }
 
@@ -660,7 +660,7 @@ async function retryCrash(mode: "retry-crash" | "external-absence" | "lost-compl
     await docker(["network", "rm", id]);
     await silo(p, ["down", "--delete-cluster", "--clean"]);
     const recovered = (await silo(p, ["status"])).project;
-    assert.equal(recovered?.generation, 0); assert.deepEqual(recovered?.claims, []);
+    assert.equal(recovered, null);
     log({ scenario: "failed exact-ID deletion reconciles after externally proven target absence", network: id, failedLaunch: first.id, pass: true });
     return;
   }
@@ -723,7 +723,7 @@ async function retryCrash(mode: "retry-crash" | "external-absence" | "lost-compl
     proc.kill("SIGKILL"); await proc.exited; processes.delete(proc);
     await silo(p, ["down", "--delete-cluster", "--clean"]);
     const recovered = (await silo(p, ["status"])).project;
-    assert.equal(recovered?.generation, 0); assert.deepEqual(recovered?.claims, []);
+    assert.equal(recovered, null);
     log({ scenario: "real failed network delete, durable successful retry, CLI killed before completion import, public recovery retires", network: id, failedLaunch: first.id, successfulLaunch: granted.id, interrupted, pass: true });
   } finally {
     clearTimeout(deadline);
@@ -846,7 +846,7 @@ async function lifecycle() {
     assert(second.resources.some(r => r.kind === receipt.kind && r.name === receipt.name && r.id !== receipt.id), "same-generation restart records a new immutable ID");
   }
   await silo(compose, ["down", "--clean"]);
-  assert.deepEqual((await silo(compose, ["status"])).project?.claims, []);
+  assert.equal((await silo(compose, ["status"])).project, null);
   log({ scenario: "Compose ci/down/ci/clean reuses generation and preserves old/new receipt IDs", pass: true });
 
   const cluster = composeProject("cluster-restart");
@@ -869,7 +869,7 @@ async function lifecycle() {
   assert.notEqual(firstCache.creationToken, secondCache.creationToken);
   assert(clusterSecond.resources.some(r => r.kind === "volume" && r.deleted && r.createdAt === firstCache.createdAt));
   await silo(cluster, ["down", "--delete-cluster", "--clean"]);
-  assert.deepEqual((await silo(cluster, ["status"])).project?.claims, []);
+  assert.equal((await silo(cluster, ["status"])).project, null);
   log({ scenario: "k3d ci/delete-cluster/ci records fresh cache tokens and immutable IDs, then clean retires without owner resolution", pass: true });
 
   const failed = composeProject("failed-compose-ci");
@@ -879,7 +879,7 @@ async function lifecycle() {
   assert(failedState.resources.some(r => r.kind === "container" && r.source === "compose"));
   assert(failedState.launches.some(l => l.effect === "workload" && l.phase === "exited" && l.exitCode !== 0 && l.reconciled));
   await silo(failed, ["down", "--clean"]);
-  assert.deepEqual((await silo(failed, ["status"])).project?.claims, []);
+  assert.equal((await silo(failed, ["status"])).project, null);
   log({ scenario: "failed Tilt CI records its completed producer and cleans exact Compose IDs", pass: true });
 
   await composeReplacement(true);
@@ -928,7 +928,7 @@ async function producers() {
     assert.equal(owner.launches().length, 1023);
   } finally { owner.finish(); }
   await silo(capped, ["down", "--clean"]);
-  assert.deepEqual((await silo(capped, ["status"])).project?.claims, []);
+  assert.equal((await silo(capped, ["status"])).project, null);
   for (const receipt of before.resources.filter(r => r.kind !== "volume")) assert.notEqual((await command(capped, ["docker", receipt.kind, "inspect", receipt.id])).code, 0);
   log({ scenario: "1023 launch records with live Compose receipts still permit public cleanup and retirement", pass: true });
 
@@ -969,7 +969,7 @@ async function producers() {
     assert.notEqual((await command(cluster, ["docker", "volume", "inspect", cache.name])).code, 0);
   }
   await silo(cluster, ["down", "--clean"]);
-  assert.deepEqual((await silo(cluster, ["status"])).project?.claims, []);
+  assert.equal((await silo(cluster, ["status"])).project, null);
   log({ scenario: "port-squatter k3d failure captures labelled outputs and removes its own receipted cache before retirement", pass: true });
 
   const network = project("failed-network-create");
@@ -1023,7 +1023,7 @@ async function registryProvenance(variants: readonly ("ci" | "timeout")[]) {
     assert.deepEqual(await fixtureSnapshot("container", squatter.id), squatter.created);
     await docker(["container", "rm", "--force", "--volumes", squatter.id]); cleanupObjects.pop();
     await silo(p, ["down", "--delete-cluster", "--clean"]);
-    assert.deepEqual((await silo(p, ["status"])).project?.claims, []);
+    assert.equal((await silo(p, ["status"])).project, null);
   };
 
   if (variants.includes("ci")) {

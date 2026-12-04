@@ -11,7 +11,8 @@ Use `silo help [command]` for options and `silo doc --list` for references.
 | `ci [name] [-- <tilt args>]` | Same preparation with supervised `tilt ci`; set `CI=true`. Record finished owned producers even on failure and retain their resources for down. |
 | `down` | Stop verified recorded Tilt groups; record finished owned producers before deletion, including stopped live up; remove receipted Compose containers/networks by exact ID. Retain clusters, Kubernetes workloads and claims. No Tiltfile evaluation or teardown hooks. |
 | `down --delete-cluster` | Also delete exact owned cluster objects. No name-wide adoption or deletion. |
-| `down --clean` | Retire only after all requests/groups/resources/listeners are proved absent; delete receipted snapshots and release own claims. |
+| `down --clean` | After terminal cleanup, delete receipted snapshots, release claims and retire the project. A later allocation gets a fresh project ID. |
+| `prune [--json]` | Remove unallocated, unlocked records for missing roots from the account store. |
 | `status [--json]` | Read authoritative ownership without repair. Supervisor liveness is not Tilt resource health. Lists host-wide slot holders and waiters. |
 | `run [--slot <name>]... [--wait <dur>] [--timeout <dur>] -- <cmd>` | Wait first in, first out for one unit of every named slot, run `on-acquire` then the command in one supervised group, release when it ends. `--timeout` stops the whole group at a deadline (exit 124). Without `--slot`, no config, store or queue. No project lock, generation or Docker. |
 | `profiles` | List configured profiles. |
@@ -23,6 +24,12 @@ flag, `SILO_PROFILE`, stored profile, then base. `--force` reconfigures only a
 stopped, reconciled generation; live, retained or uncertain state refuses.
 Use separate roots and names for parallel stacks. Omitted names reuse the
 stored name or generate a bounded unique candidate for a new root.
+
+After `down --clean`, status reports `project: null` in JSON. Run `silo prune`
+from any directory to remove idle records for roots deleted after an older
+cleanup. `silo prune --json` returns `schemaVersion: 1`, `changed`, and a
+`pruned` array of `{projectId, root}` records. Projects with an allocation
+or an operation owner keep their records.
 
 The same configuration can restart within its generation with down between runs:
 `ci`, `down`, `ci`,

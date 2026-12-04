@@ -18,7 +18,12 @@ export const down = async (options: { config: string; "delete-cluster": boolean;
   if (!owner) { logger.info("No allocated instance. Nothing to stop."); return false; }
   try {
     const initial = owner.current();
-    if (!initial) { logger.info("No allocated instance. Nothing to stop."); return false; }
+    if (!initial) {
+      if (!options.clean) { logger.info("No allocated instance. Nothing to stop."); return false; }
+      owner.retire(await owner.prepareRetirement());
+      logger.info("Retired the unallocated project.");
+      return true;
+    }
     for (const role of ["env", "lock", "kubeconfig"] as const) if (owner.fileReceipt(role)) owner.file(role).recover();
     for (const launch of owner.launches()) await stopOwnedCommand(launch);
     terminalGroups(owner);
@@ -67,7 +72,7 @@ export const down = async (options: { config: string; "delete-cluster": boolean;
       const proof = await owner.prepareRetirement();
       for (const role of ["env", "kubeconfig", "lock"] as const) if (owner.fileReceipt(role)) owner.file(role).remove();
       owner.retire(proof);
-      logger.info("Removed owned snapshots and released this generation's claims.");
+      logger.info("Retired the project, removed owned snapshots and released its claims.");
     } else {
       writeEnvAndLockfile(owner);
       logger.info(hasRetainedData ? "Stopped owned processes; resources and claims retained. Inspect status before clean." : "Stopped; allocation remains reserved until down --clean.");

@@ -592,7 +592,7 @@ describe("atomic account leases", () => {
       await runOwnedCommand(op, command, { kind: "owned-delete", effect: "delete", timeoutMs: 5000 });
       expect(op.launches().every(launch => launch.phase === "exited" && launch.reconciled)).toBe(true);
       await retire(op);
-      expect(ProjectOperation.inspect(root, storePath)?.claims).toEqual([]);
+      expect(ProjectOperation.inspect(root, storePath)).toBeNull();
     } finally { op.finish(); }
   });
 
@@ -620,7 +620,7 @@ describe("atomic account leases", () => {
       op.applyCompletions();
       expect(op.launches().every(launch => launch.phase === "exited" && launch.reconciled)).toBe(true);
       await retire(op);
-      expect(ProjectOperation.inspect(root, storePath)?.claims).toEqual([]);
+      expect(ProjectOperation.inspect(root, storePath)).toBeNull();
     } finally { op.finish(); }
   });
 
@@ -646,15 +646,56 @@ describe("atomic account leases", () => {
     expect(readFileSync(storePath, "utf8")).toBe("not sqlite");
   });
 
-  test("a retired root obtains a fresh generation and an old writer cannot overwrite it", async () => {
+  test("a retired root obtains a fresh project ID and an old writer cannot overwrite it", async () => {
     const root = project("a"); const first = await open(root);
     await first.allocate(allocation(root, "a"), claims("a", 3000), targets(root)); await retire(first); first.finish();
+    expect(ProjectOperation.inspect(root, storePath)).toBeNull();
     const second = await open(root);
     try {
-      await second.allocate(allocation(root, "a", 3001), claims("a", 3001), targets(root));
-      expect(second.generation).toBe(2);
+      await second.allocate(allocation(root, "a"), claims("a", 3000), targets(root));
+      expect(second.projectId).not.toBe(first.projectId);
+      expect(second.generation).toBe(1);
       expect(() => first.file("env").publish("late callback")).toThrow("Operation has closed");
     } finally { second.finish(); }
+  });
+
+  test("a missing recorded root cannot capture another path with its device and inode", async () => {
+    const original = project("original");
+    const first = await open(original);
+    first.finish();
+
+    // A rename preserves the device and inode, reproducing reuse at a new path deterministically.
+    const replacement = path.join(base, "replacement");
+    renameSync(original, replacement);
+    expect(ProjectOperation.inspect(replacement, storePath)).toBeNull();
+    const second = await open(replacement);
+    try {
+      expect(second.projectId).not.toBe(first.projectId);
+      expect(second.root).toBe(fs.realpathSync(replacement));
+    } finally { second.finish(); }
+  });
+
+  test("prune removes missing idle roots and preserves reachable, allocated and locked projects", async () => {
+    const missing = project("missing"); const idle = await open(missing); idle.finish();
+    const reachable = project("reachable"); (await open(reachable)).finish();
+    const allocated = project("allocated"); const reserved = await open(allocated);
+    await reserved.allocate(allocation(allocated, "allocated"), claims("allocated", 3000), targets(allocated));
+    reserved.finish();
+    const locked = project("locked"); const held = await open(locked);
+    try {
+      const roots = [missing, allocated, locked];
+      for (const root of roots) renameSync(root, root + "-moved");
+      expect(ProjectOperation.prune(storePath)).toEqual([{ root: path.join(fs.realpathSync(base), "missing"), projectId: idle.projectId }]);
+      expect(ProjectOperation.prune(storePath)).toEqual([]);
+      expect(ProjectOperation.inspect(allocated + "-moved", storePath)).toBeNull();
+      await expect(open(allocated + "-moved")).rejects.toThrow("ROOT_CONFLICT");
+      await expect(open(locked + "-moved")).rejects.toThrow("ROOT_CONFLICT");
+      for (const root of roots) renameSync(root + "-moved", root);
+      expect(ProjectOperation.inspect(missing, storePath)).toBeNull();
+      expect(ProjectOperation.inspect(reachable, storePath)).not.toBeNull();
+      expect(ProjectOperation.inspect(allocated, storePath)).toMatchObject({ projectId: reserved.projectId, claims: expect.arrayContaining(claims("allocated", 3000)) });
+      expect(ProjectOperation.inspect(locked, storePath)).toMatchObject({ projectId: held.projectId, operation: { token: held.token } });
+    } finally { held.finish(); }
   });
 
   test("database busy refuses without resetting another project's reservations", async () => {
@@ -768,7 +809,7 @@ describe("atomic account leases", () => {
       await op.allocate(allocation(root, "a", 3001), claims("a", 3001), targets(root));
       expect(op.fileReceipt("kubeconfig")).toBe(null);
       await retire(op);
-      expect(ProjectOperation.inspect(root, storePath)?.claims).toEqual([]);
+      expect(ProjectOperation.inspect(root, storePath)).toBeNull();
     } finally { op.finish(); }
   });
 
@@ -903,7 +944,7 @@ describe("atomic account leases", () => {
       expect(() => op.planLaunch({ kind: "late-create", command: ["true"], effect: "create" })).toThrow("OPERATION_SEALED");
       expect(() => op.file("env").publish("late write")).toThrow("OPERATION_SEALED");
       op.file("env").remove(); op.retire(proof);
-      expect(ProjectOperation.inspect(root, storePath)?.claims).toEqual([]);
+      expect(ProjectOperation.inspect(root, storePath)).toBeNull();
     } finally { op.finish(); }
   }, 180_000);
 
@@ -921,7 +962,7 @@ describe("atomic account leases", () => {
         op.file("env").publish("owned sentinel\n");
         const proof = await op.prepareRetirement();
         op.file("env").remove(); op.retire(proof);
-        expect(ProjectOperation.inspect(root, storePath)?.claims).toEqual([]);
+        expect(ProjectOperation.inspect(root, storePath)).toBeNull();
       } finally { op.finish(); }
     } finally { client.destroy(); server.close(); }
   }, 180_000);
@@ -945,7 +986,7 @@ describe("atomic account leases", () => {
       await sockets.releaseListeners();
       const proof = await op.prepareRetirement();
       op.file("env").remove(); op.retire(proof);
-      expect(ProjectOperation.inspect(root, storePath)?.claims).toEqual([]);
+      expect(ProjectOperation.inspect(root, storePath)).toBeNull();
       expect(existsSync(path.join(root, ".localnet.env"))).toBe(false);
     } finally { op.finish(); await sockets.close(); }
   }, 180_000);

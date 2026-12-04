@@ -53,10 +53,13 @@ explicit name/path conflicts refuse. Generated names have a bounded retry.
 Published generation ports never drift to match a backend's accidental bind.
 Silo never kills a non-silo listener or treats its response as readiness.
 
-Canonical roots use physical filesystem identity. Symlinks, native case and
-normalization aliases of a root share its project and mutex. Hash collisions
-refuse rather than merging distinct roots. A retired/recreated physical root
-gets a fresh identity; old capabilities remain fenced.
+REQ-ROOT-001: project lookup requires the same canonical path, device and
+inode. Symlinks, native case and normalization aliases of a root share its
+project and mutex. Hash collisions refuse. An inode match at another path
+grants no project authority. Registration can atomically discard a
+conflicting idle record at a missing path. Allocated or locked records keep
+their ownership. Checks: `src/core/lease_store.test.ts`, missing recorded root,
+aliases and prune cases.
 
 ## Lifecycle authority
 
@@ -155,6 +158,17 @@ resources absent and no TCP listener or peerless UDP socket on a declared host
 port; another process's outgoing connection is not a listener. It seals new
 effects during that proof and its consumption, then removes matching owned
 snapshots and releases only that generation's claims. Any uncertainty keeps ownership.
+
+REQ-ROOT-002: successful `down --clean` removes the project record and released
+history in the claim-release transaction. The next allocation gets a fresh
+project ID. Generation-zero records left by older cleanups also get a fresh
+ID when reused. Checks: `src/core/lease_store.test.ts`, retired root case,
+and `src/commands/ci.test.ts`, recovery cases.
+
+REQ-ROOT-003: `silo prune` removes only unallocated, unlocked records whose
+paths are missing. It leaves active ownership to project cleanup, makes no
+backend or snapshot changes, and opens no new store. Check:
+`src/core/lease_store.test.ts`, prune case.
 
 REQ-CLEANUP-009: the listener proof supports Linux and macOS. Linux validates every nonempty
 row of all four `/proc/net/{tcp,udp,tcp6,udp6}` tables in silo's network

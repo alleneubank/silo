@@ -1,5 +1,13 @@
 # @0xbigboss/silo
 
+## 1.4.1
+
+### Patch Changes
+
+- 4121a0c: Match projects by canonical root path, device and inode so a reused inode cannot select a different project's configuration. Successful `silo down --clean` retires the project ID. Run `silo prune --json` to remove unallocated, unlocked records for missing roots and report which projects were removed.
+
+  Install this release from the new npm package, `@alleneubank/silo`. The executable is still `silo`.
+
 ## 1.4.0
 
 ### Minor Changes
