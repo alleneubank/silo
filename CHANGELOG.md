@@ -1,5 +1,11 @@
 # @0xbigboss/silo
 
+## Unreleased
+
+- Add `silo release <id>` to free an unused project lease after its root
+  is deleted. Find the project ID with `silo status --list`. A present root,
+  a live holder, or unresolved cleanup keeps the lease.
+
 ## 1.4.1
 
 ### Patch Changes

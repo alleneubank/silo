@@ -137,6 +137,8 @@ type ProjectRow = {
   operation_token: string | null; operation_pid: number | null; operation_started: string | null;
 };
 type ProjectReference = { projectId: string; root: string };
+type AllocatedProjectReference = ProjectReference & { generation: number };
+type OperationRecord = Pick<ProjectRow, "operation_token" | "operation_pid" | "operation_started">;
 type AllocationRow = { snapshot: string; phase: LifecyclePhase; problem: string | null };
 type JsonRow = { receipt: string };
 
@@ -189,7 +191,7 @@ export interface FileAuthority {
 }
 
 class RetirementProof {
-  constructor(private readonly owner: ProjectOperation, private readonly generation: number, private readonly token: string) {}
+  constructor(private readonly owner: ProjectOperation, private readonly generation: number, private readonly token: string, readonly missingRoot: boolean) {}
   assertFor(owner: ProjectOperation): void {
     owner.assertCurrent();
     if (this.owner !== owner || this.generation !== owner.generation || this.token !== owner.token) throw new SiloError("Retirement proof belongs to another operation", "STALE_OPERATION");
@@ -280,6 +282,20 @@ const pathMissing = (file: string): boolean => {
     if (code === "ENOENT" || code === "ENOTDIR") return true;
     throw error;
   }
+};
+
+const assertRootMissing = ({ id, root }: ProjectRow): void => {
+  if (!pathMissing(root)) {
+    throw new SiloError(`Project ${id} still has a root at ${root}. Run silo down --clean from that project.`, "PROJECT_ROOT_EXISTS");
+  }
+};
+
+const operationAvailable = (row: ProjectRow, recover: boolean): boolean =>
+  row.operation_token === null || (recover && row.operation_pid !== null && processAbsent(row.operation_pid));
+
+const takeOperation = (db: Database, projectId: string, token: string): void => {
+  db.query("UPDATE projects SET operation_token = ?, operation_pid = ?, operation_started = ? WHERE id = ?")
+    .run(token, process.pid, new Date().toISOString(), projectId);
 };
 
 /** Called in the writer transaction after retirement proof or for an idle legacy row. */
@@ -412,12 +428,10 @@ export class ProjectOperation {
           db.query("INSERT INTO projects (id, root, digest, physical_root) VALUES (?, ?, ?, ?)").run(randomUUID(), identity.canonical, identity.hash, identity.physical);
           row = lookupProject(db, identity)!;
         }
-        if (row.operation_token !== null) {
-          if (!options.recover || row.operation_pid === null || !processAbsent(row.operation_pid)) {
-            throw new SiloError(`BUSY: project ${row.root} has operation ${row.operation_token} (pid ${row.operation_pid}). Use status; recover through down only after its owner is absent.`, "BUSY");
-          }
+        if (!operationAvailable(row, options.recover === true)) {
+          throw new SiloError(`BUSY: project ${row.root} has operation ${row.operation_token} (pid ${row.operation_pid}). Use status; recover through down only after its owner is absent.`, "BUSY");
         }
-        db.query("UPDATE projects SET operation_token = ?, operation_pid = ?, operation_started = ? WHERE id = ?").run(token, process.pid, new Date().toISOString(), row.id);
+        takeOperation(db, row.id, token);
         return { ...row, operation_token: token, operation_pid: process.pid };
       }).immediate();
       if (!project) { db.close(); return null; }
@@ -430,6 +444,45 @@ export class ProjectOperation {
     } catch (error) {
       db.close();
       throw error;
+    }
+  }
+
+  /** Lists allocated records by stored identity, even when their roots cannot be opened. */
+  static listAllocated(storePath = accountStorePath()): AllocatedProjectReference[] {
+    if (pathMissing(storePath)) return [];
+    const db = openDatabase(storePath, true);
+    try {
+      return db.query<AllocatedProjectReference, []>(
+        "SELECT id AS projectId, root, generation FROM projects WHERE retired = 0 AND generation > 0 ORDER BY root, id",
+      ).all();
+    } finally { db.close(); }
+  }
+
+  /** Retires the exact missing-root project after proving it has no remaining effects. */
+  static async release(projectId: string, storePath = accountStorePath()): Promise<AllocatedProjectReference> {
+    const notFound = () => new SiloError(`No allocated project lease for ID ${projectId}.`, "LEASE_NOT_FOUND");
+    if (pathMissing(storePath)) throw notFound();
+    const db = openDatabase(storePath, false, false);
+    let owner: ProjectOperation | undefined;
+    let project: ProjectRow | undefined;
+    const token = randomUUID();
+    try {
+      project = db.transaction(() => {
+        const row = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE id = ? AND retired = 0 AND generation > 0").get(projectId);
+        if (!row) throw notFound();
+        assertRootMissing(row);
+        if (!operationAvailable(row, true)) {
+          throw new SiloError(`BUSY: project ${row.id} at ${row.root} has an operation (pid ${row.operation_pid}). Wait for its owner to exit, then retry silo release.`, "BUSY");
+        }
+        takeOperation(db, row.id, token);
+        return row;
+      }).immediate();
+      owner = new ProjectOperation(db, storePath, project, token, import.meta.path, "parent", checkPortListenerAbsent, []);
+      owner.retire(await owner.proveRetirement(true));
+      return { projectId, root: project.root, generation: project.generation };
+    } finally {
+      if (owner && project) owner.finishOperation(project);
+      else db.close();
     }
   }
 
@@ -863,14 +916,20 @@ export class ProjectOperation {
   /** Terminal proof is monotonic: a later reuse of a numeric PID is not this executor. */
   markLaunchTerminal(id: string): void {
     this.assertMutable();
-    this.proveLaunchTerminal(id);
-  }
-
-  private proveLaunchTerminal(id: string): void {
     const launch = this.launches().find(l => l.id === id);
     if (!launch) throw new SiloError("Launch intent not found", "STALE_OPERATION");
+    this.proveLaunchTerminal(launch);
+  }
+
+  private assertLaunchAbsent(launch: Launch): void {
+    if (!launch.terminal && !this.launchIsAbsent(launch)) {
+      throw new SiloError(`CLEANUP_REQUIRED: recorded executor ${launch.id} is live or unknown`, "CLEANUP_REQUIRED");
+    }
+  }
+
+  private proveLaunchTerminal(launch: Launch): void {
     if (launch.terminal) return;
-    if (!this.launchIsAbsent(launch)) throw new SiloError(`CLEANUP_REQUIRED: recorded executor ${id} is live or unknown`, "CLEANUP_REQUIRED");
+    this.assertLaunchAbsent(launch);
     if (launch.phase === "planned") this.storeLaunch({ ...launch, phase: "cancelled", terminal: true, reconciled: true });
     else this.storeLaunch({ ...launch, terminal: true });
   }
@@ -996,18 +1055,18 @@ export class ProjectOperation {
     }
   }
 
-  private async verifyTerminalResources(): Promise<void> {
+  private async verifyTerminalResources(missingRoot = false): Promise<void> {
     this.assertCurrent();
-    for (const launch of this.launches()) this.proveLaunchTerminal(launch.id);
-    const remaining = this.resources();
     const launches = this.launches();
-    if (remaining.length > 0 || launches.some(l =>
-      !l.terminal || l.phase === "granted" ||
-      (l.phase === "exited" && !l.reconciled))) {
+    for (const launch of launches) {
+      if (missingRoot) this.assertLaunchAbsent(launch);
+      else this.proveLaunchTerminal(launch);
+    }
+    if (this.resources().length > 0 || launches.some(l => l.phase === "granted" || (l.phase === "exited" && !l.reconciled))) {
       throw new SiloError("CLEANUP_REQUIRED: resources, process groups or unresolved tool intents remain; claims retained", "CLEANUP_REQUIRED");
     }
     const { proveBackendAbsent } = await import("../backends/ownership");
-    await proveBackendAbsent(this);
+    await proveBackendAbsent(this, missingRoot ? { root: process.cwd() } : this);
     const current = this.current();
     for (const port of Object.values(current?.allocation.state.ports ?? {})) {
       if (!(await this.listenerProbe(port))) throw new SiloError(`CLEANUP_REQUIRED: declared port ${port} still has a TCP or UDP listener; no listener was stopped`, "CLEANUP_REQUIRED");
@@ -1016,13 +1075,17 @@ export class ProjectOperation {
   }
 
   /** Seals backend mutation before any snapshot cleanup can consume the proof. */
-  async prepareRetirement(): Promise<RetirementProof> {
+  prepareRetirement(): Promise<RetirementProof> {
+    return this.proveRetirement(false);
+  }
+
+  private async proveRetirement(missingRoot: boolean): Promise<RetirementProof> {
     this.assertMutable();
     this.mutationState = "proving-retirement";
     try {
-      await this.verifyTerminalResources();
+      await this.verifyTerminalResources(missingRoot);
       this.mutationState = "retiring";
-      return new RetirementProof(this, this.generation, this.token);
+      return new RetirementProof(this, this.generation, this.token, missingRoot);
     } catch (error) { this.mutationState = "active"; throw error; }
   }
 
@@ -1031,20 +1094,29 @@ export class ProjectOperation {
     proof.assertFor(this);
     if (this.mutationState !== "retiring") throw new SiloError("Retirement proof has already been consumed", "STALE_OPERATION");
     this.transaction(() => {
-      this.releaseGenerationClaims([]);
+      if (proof.missingRoot) assertRootMissing(this.project);
+      this.releaseGenerationClaims([], proof.missingRoot);
       discardProject(this.db, this.projectId);
     }, true);
     this.close();
   }
 
   /** A generation may release claims only after every file obligation is discharged or transferred. */
-  private releaseGenerationClaims(transfers: readonly FileReceipt[]): void {
+  private releaseGenerationClaims(transfers: readonly FileReceipt[], missingRoot = false): void {
     if (this.db.query<{ count: number }, [string, number]>("SELECT count(*) AS count FROM sinks WHERE project_id = ? AND generation = ?").get(this.projectId, this.generation)!.count > 0) {
       throw new SiloError("CLEANUP_REQUIRED: interrupted CI append remains uncertain; sink and generation claims retained. Inspect the runner file with its owner; silo cannot undo or replay an uncertain append.", "CLEANUP_REQUIRED");
     }
     const receipts = this.db.query<JsonRow, [string, number]>("SELECT receipt FROM files WHERE project_id = ? AND generation = ?").all(this.projectId, this.generation).map(r => FileReceiptSchema.parse(JSON.parse(r.receipt)));
     for (const receipt of receipts) {
       if (receipt.role === "config") continue;
+      if (missingRoot) {
+        const pending = receipt.pending;
+        const occupied = [receipt.target.path, ...(pending?.action === "publish" ? [pending.temporary] : [])].find(file => !pathMissing(file));
+        if (occupied !== undefined) {
+          throw new SiloError(`CLEANUP_REQUIRED: snapshot file still exists at ${occupied}; claims retained`, "CLEANUP_REQUIRED");
+        }
+        continue;
+      }
       const next = transfers.find(file => file.role === receipt.role);
       if (next) {
         assert(next.target.key === receipt.target.key && next.target.path === receipt.target.path, "Transferred file target is immutable");
@@ -1059,11 +1131,16 @@ export class ProjectOperation {
   }
 
   finish(): void {
+    this.finishOperation(null);
+  }
+
+  private finishOperation(previous: OperationRecord | null): void {
     if (this.closed) return;
     try {
       this.transaction(() => {
         this.sealedInterruptionRow = this.interruptionRow();
-        this.db.query("UPDATE projects SET operation_token = NULL, operation_pid = NULL, operation_started = NULL WHERE id = ? AND generation = ? AND operation_token = ?").run(this.projectId, this.generation, this.token);
+        this.db.query("UPDATE projects SET operation_token = ?, operation_pid = ?, operation_started = ? WHERE id = ? AND generation = ? AND operation_token = ?")
+          .run(previous?.operation_token ?? null, previous?.operation_pid ?? null, previous?.operation_started ?? null, this.projectId, this.generation, this.token);
       }, true);
     } finally { this.close(); }
   }

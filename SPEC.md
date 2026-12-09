@@ -170,6 +170,17 @@ paths are missing. It leaves active ownership to project cleanup, makes no
 backend or snapshot changes, and opens no new store. Check:
 `src/core/lease_store.test.ts`, prune case.
 
+REQ-ROOT-004: `silo release <id>` retires an allocated project by its exact
+project ID when the recorded root is absent. It uses the project operation
+fence and the terminal-resource proof for launches, backend resources and
+listeners. A live or uncertain owner, unresolved request, remaining snapshot
+(including a pending temporary file), or uncertain CI append retains the
+lease. The claim and record deletion transaction rechecks root and file
+absence. Release does not stop processes or delete external files or backend
+objects. `silo status --list` lists allocated project IDs, roots and
+generations read-only, including missing roots. Check: `src/commands/ci.test.ts`,
+missing-root release case, and the native release-by-ID rehearsal.
+
 REQ-CLEANUP-009: the listener proof supports Linux and macOS. Linux validates every nonempty
 row of all four `/proc/net/{tcp,udp,tcp6,udp6}` tables in silo's network
 namespace: TCP state `0A` (LISTEN) and UDP state `07` (no peer) block on any

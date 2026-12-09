@@ -13,11 +13,25 @@ Use `silo help [command]` for options and `silo doc --list` for references.
 | `down --delete-cluster` | Also delete exact owned cluster objects. No name-wide adoption or deletion. |
 | `down --clean` | After terminal cleanup, delete receipted snapshots, release claims and retire the project. A later allocation gets a fresh project ID. |
 | `prune [--json]` | Remove unallocated, unlocked records for missing roots from the account store. |
+| `release <id> [--json]` | Release an unused project lease whose recorded root is missing. |
 | `status [--json]` | Read authoritative ownership without repair. Supervisor liveness is not Tilt resource health. Lists host-wide slot holders and waiters. |
+| `status --list [--json]` | List allocated project IDs, roots and generations, including missing roots. |
 | `run [--slot <name>]... [--wait <dur>] [--timeout <dur>] -- <cmd>` | Wait first in, first out for one unit of every named slot, run `on-acquire` then the command in one supervised group, release when it ends. `--timeout` stops the whole group at a deadline (exit 124). Without `--slot`, no config, store or queue. No project lock, generation or Docker. |
 | `profiles` | List configured profiles. |
 | `doc [topic]` | Print bundled reference; `--list` or `--json` discovers topics. |
 | `version` | Print CLI version. |
+
+Use `silo status --list` to find the full project ID for a deleted checkout.
+Then run `silo release <id>` from an existing directory. Silo releases the
+lease only after it proves the recorded root, holders, remaining snapshots,
+backend resources and declared port listeners are absent, and all recorded
+effects are resolved. For a present root, run `silo down --clean` in that
+project. An unknown or already released ID exits 1.
+
+With `--json`, the listing returns `{schemaVersion: 1, projects: [...]}`.
+A successful release returns `{schemaVersion: 1, changed: true, released: {...}}`.
+Each listed or released project has `projectId`, `root` and `generation`.
+Refusals return `schemaVersion`, `code` and `message`.
 
 `env`, `up` and `ci` accept `--profile` and `--force`. Profile resolution is
 flag, `SILO_PROFILE`, stored profile, then base. `--force` reconfigures only a

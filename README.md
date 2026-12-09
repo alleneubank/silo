@@ -71,6 +71,8 @@ silo down            # Stop environment (stops Tilt, keeps k3d by default)
 silo down --clean    # Retire the project after terminal cleanup
 silo prune           # Remove unallocated project records for missing roots
 silo status          # Show current instance state
+silo status --list   # List allocated project IDs and roots
+silo release <id>    # Release an unused project lease whose root is missing
 silo env [name]      # Generate env file only, don't start anything
 silo ci [name]       # Run Tilt in CI mode (tilt ci) after env + k3d setup
 silo run --slot <name> -- <cmd>  # Run a command while holding host slots
@@ -84,6 +86,11 @@ The first `silo run` on a host upgrades the account store to format 4. After
 that, silo 1.0.0 on the same account refuses the store with
 `LEASE_STORE_UNAVAILABLE` (a newer silo upgraded it): upgrade every silo on
 the host before the first `silo run`.
+
+For a deleted checkout, find its project ID with `silo status --list` and run
+`silo release <id>` from an existing directory. Release requires the recorded
+root to be absent and the lease to have no live or unresolved effects. For a
+checkout that still exists, use `silo down --clean` from that project.
 
 ## Configuration
 
