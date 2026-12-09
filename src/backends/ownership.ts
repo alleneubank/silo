@@ -18,10 +18,10 @@ type CaptureProvenance = { clusterCreated: boolean; registryRequested: boolean; 
 /** The only launch kind that asks k3d to create the claimed registry. */
 export const K3D_CLUSTER_CREATE_KIND = "k3d-cluster-create";
 
-export const assertEngine = async (owner: ProjectOperation): Promise<NonNullable<Allocation["engine"]>> => {
+export const assertEngine = async (owner: ProjectOperation, context: BackendContext = owner): Promise<NonNullable<Allocation["engine"]>> => {
   const current = owner.current();
   if (!current) throw new Error("Backend operation requires an allocation");
-  const engine = await captureEngine(owner);
+  const engine = await captureEngine(context);
   if (current.allocation.engine && (engine.id !== current.allocation.engine.id || engine.endpoint !== current.allocation.engine.endpoint)) {
     throw new SiloError("ENGINE_CHANGED: Docker endpoint or engine ID differs from the allocation; no backend effect permitted", "ENGINE_CHANGED");
   }
@@ -33,11 +33,11 @@ const selected = (entry: NamespaceEntry, claims: Claim[]): boolean => claims.som
 );
 
 /** A cooperating tool must not publish this owner's labels outside its claims. */
-const assertLabelledScope = async (owner: ProjectOperation, entries: NamespaceEntry[]): Promise<void> => {
+const assertLabelledScope = async (owner: ProjectOperation, entries: NamespaceEntry[], context: BackendContext = owner): Promise<void> => {
   const claims = owner.resourceClaims();
   for (const kind of ["container", "network", "volume"] as const) {
     const output = await query(["docker", kind, "ls", ...(kind === "container" ? ["-a"] : []), ...(kind === "volume" ? [] : ["--no-trunc"]),
-      "--filter", `label=io.silo.project=${owner.projectId}`, "--filter", `label=io.silo.generation=${owner.generation}`, "--format", "{{json .}}"], owner);
+      "--filter", `label=io.silo.project=${owner.projectId}`, "--filter", `label=io.silo.generation=${owner.generation}`, "--format", "{{json .}}"], context);
     const lines = output.split("\n").filter(line => line.trim().length > 0);
     if (lines.length > MAX_OBJECTS) throw new SiloError("ENGINE_UNAVAILABLE: owner namespace exceeds enumeration limit", "ENGINE_UNAVAILABLE");
     for (const line of lines) {
@@ -224,12 +224,12 @@ export const findAnonymousLeaks = async (owner: ProjectOperation): Promise<(Anon
   return anonymousLeaks(await enumerate(owner), receipts);
 };
 
-export const proveBackendAbsent = async (owner: ProjectOperation): Promise<void> => {
+export const proveBackendAbsent = async (owner: ProjectOperation, context: BackendContext = owner): Promise<void> => {
   const record = owner.current();
   if (!record?.allocation.engine && owner.resources(true).length === 0) return;
-  await assertEngine(owner);
-  const entries = await enumerate(owner);
-  await assertLabelledScope(owner, entries);
+  await assertEngine(owner, context);
+  const entries = await enumerate(context);
+  await assertLabelledScope(owner, entries, context);
   const leaks = anonymousLeaks(entries, owner.resources(true));
   if (leaks.length > 0) {
     throw new SiloError(`CLEANUP_REQUIRED: leaked anonymous volumes remain (${leaks.map(v => `${v.name} from ${v.parentId}`).join(", ")}). Silo never deletes anonymous volumes by name; resolve this data with its owner. Claims retained.`, "CLEANUP_REQUIRED", {

@@ -29,6 +29,7 @@ Commands:
   up [name]       Start environment (creates k3d if needed, starts Tilt)
   down            Stop environment (stops Tilt, keeps k3d by default)
   prune           Remove unallocated project records for missing roots
+  release <id>    Release an unused project lease whose root is missing
   status          Show current instance state
   env [name]      Generate env file only, don't start anything
   ci [name]       Run Tilt in CI mode (tilt ci) after env + k3d setup
@@ -150,6 +151,7 @@ Stored project fields and fresh launchStatus observations are separate;
 operationOwnerAbsent and cleanupRequired identify recovery through down.
 
 Options:
+  --list          List all allocated projects, including missing roots
   -c, --config    Path to config file (default: silo.toml)
   -v, --verbose   Show verbose output
   -h, --help      Show help
@@ -161,6 +163,16 @@ Records with an allocation or an operation owner are kept.
 
 Options:
   --json          Print the removed project IDs and paths as JSON
+  -h, --help      Show help
+`,
+  release: `silo release <id> [--json]
+
+Release an allocated project and its claims when its recorded root is gone.
+Find the full project ID with silo status --list. A present root, live owner,
+unresolved effects, or unknown ID causes the command to refuse.
+
+Options:
+  --json          Print the released project's ID, root and generation as JSON
   -h, --help      Show help
 `,
   env: `silo env [name] [options]
@@ -515,7 +527,24 @@ const main = async (): Promise<void> => {
         else for (const project of pruned) logger.info(`Pruned ${project.projectId} ${project.root}`);
         return;
       }
+      case "release": {
+        const [id] = args;
+        if (!id || args.length !== 1 || passthroughIndex !== -1) throw new SiloError("Usage: silo release <id> [--json]", "INVALID_ARGUMENT");
+        const { ProjectOperation } = await import("./core/lease_store");
+        const released = await ProjectOperation.release(id);
+        if (values.json) await writeJsonResult({ kind: "result", value: { schemaVersion: 1, changed: true, released } });
+        else logger.info(`Released project ${released.projectId} (generation ${released.generation}) and its claims for ${released.root}.`);
+        return;
+      }
       case "status": {
+        if (values.list) {
+          const { ProjectOperation } = await import("./core/lease_store");
+          const projects = ProjectOperation.listAllocated();
+          if (values.json) await writeJsonResult({ kind: "result", value: { schemaVersion: 1, projects } });
+          else if (projects.length === 0) logger.info("No allocated projects.");
+          else for (const project of projects) logger.info(`${project.projectId} (generation ${project.generation}) ${project.root}`);
+          return;
+        }
         const mod = await import("./commands/status");
         if (values.json) await writeJsonResult({ kind: "result", value: mod.readStatus(values.config) });
         else await mod.status({ config: values.config });

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ProjectOperation, processAbsent } from "../core/lease_store";
@@ -67,6 +67,55 @@ const waitFor = async (condition: () => boolean): Promise<void> => {
     await Bun.sleep(20);
   }
 };
+
+test("releases an allocated project's claims and history after its root is deleted", () => {
+  const root = path.join(base, "release");
+  const config = path.join(root, "silo.toml");
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: account, DOCKER_HOST: "unix:///private-fixture.sock" };
+  const invoke = (...args: string[]) => Bun.spawnSync([process.execPath, path.join(base, "cli.js"), ...args, "--json"], {
+    cwd: base, env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
+  });
+  mkdirSync(root);
+  const canonicalRoot = realpathSync(root);
+  writeFileSync(config, 'version = 1\n[ports]\nTILT_PORT = "random"\n');
+  expect(invoke("env", "release", "--config", config).exitCode).toBe(0);
+  writeFileSync(config, 'version = 1\n[ports]\nTILT_PORT = "random"\n# new configuration\n');
+  const reservation = invoke("env", "release", "--force", "--config", config);
+  expect(reservation.exitCode, reservation.stderr.toString()).toBe(0);
+  const { projectId, generation, allocation } = JSON.parse(reservation.stdout.toString()).project;
+  expect(generation).toBe(2);
+  const port = allocation.state.ports.TILT_PORT;
+  rmSync(root, { recursive: true });
+
+  const down = invoke("down", "--clean", "--config", config);
+  expect(down.exitCode).toBe(1);
+  expect(JSON.parse(down.stdout.toString()).message).toContain("ENOENT");
+  expect(JSON.parse(invoke("prune").stdout.toString())).toMatchObject({ changed: false, pruned: [] });
+
+  const db = new Database(path.join(account, ".silo/leases.sqlite"), { readonly: true });
+  try {
+    const history = () => db.query("SELECT generation FROM allocations WHERE project_id = ? ORDER BY generation").all(projectId);
+    const claims = () => db.query("SELECT resource FROM claims WHERE project_id = ? AND domain = 'host-port'").all(projectId);
+    expect(history()).toEqual([{ generation: 1 }, { generation: 2 }]);
+    expect(claims()).toEqual([{ resource: String(port) }]);
+    const release = invoke("release", projectId);
+    expect(release.exitCode, release.stderr.toString()).toBe(0);
+    expect(release.stdout.toString()).toContain('"released"');
+    expect(JSON.parse(release.stdout.toString())).toEqual({ schemaVersion: 1, changed: true, released: { projectId, root: canonicalRoot, generation } });
+    expect(history()).toEqual([]);
+    expect(claims()).toEqual([]);
+  } finally { db.close(); }
+
+  const listing = JSON.parse(invoke("status", "--list").stdout.toString());
+  expect(listing.projects.some((project: { projectId: string }) => project.projectId === projectId)).toBe(false);
+  mkdirSync(root);
+  writeFileSync(config, `version = 1\n[ports]\nTILT_PORT = ${port}\n`);
+  const reuse = invoke("env", "release", "--config", config);
+  expect(reuse.exitCode, reuse.stderr.toString()).toBe(0);
+  const reused = JSON.parse(reuse.stdout.toString()).project;
+  expect(reused.projectId).not.toBe(projectId);
+  expect(reused.allocation.state.ports.TILT_PORT).toBe(port);
+}, 25_000);
 
 test("large JSON results survive a reader that starts late", async () => {
   const root = path.join(base, "large-output");
