@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { privateAccount } from "../core/fixtures/private_account";
 import { SlotQueue, type QueuedRun } from "../core/slot_store";
 import { kernelEphemeralRange, insideRange } from "../core/port_range";
 import { withTimeout } from "../utils/timeout";
@@ -30,16 +31,7 @@ beforeAll(async () => {
   hostFile = path.join(account, ".silo/host.toml");
   // Any Docker invocation leaves evidence; slot runs must never make one.
   writeFileSync(path.join(bin, "docker"), `#!/bin/sh\necho "$*" >> ${JSON.stringify(path.join(base, "docker-called"))}\nexit 1\n`, { mode: 0o755 });
-  const privateAccount: Bun.BunPlugin = {
-    name: "private-account",
-    setup(build) {
-      build.onLoad({ filter: /\/allocation_domain\.ts$/ }, () => ({
-        contents: `export const accountHome = () => ${JSON.stringify(account)}; export const accountStorePath = () => ${JSON.stringify(storePath)};`,
-        loader: "ts",
-      }));
-    },
-  };
-  const build = await Bun.build({ entrypoints: [path.resolve(import.meta.dir, "../cli.ts")], target: "bun", outdir: base, plugins: [privateAccount] });
+  const build = await Bun.build({ entrypoints: [path.resolve(import.meta.dir, "../cli.ts")], target: "bun", outdir: base, plugins: [privateAccount(account)] });
   if (!build.success) throw new AggregateError(build.logs, "Private CLI build failed");
   cli = path.join(base, "cli.js");
   // Stands in for a terminal or task runner: it leads its own process group,

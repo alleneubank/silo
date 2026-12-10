@@ -4,27 +4,41 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { Launch } from "./lease_types";
+import { privateAccount } from "./fixtures/private_account";
 import { withTimeout } from "../utils/timeout";
 
+type Distribution = "source" | "bundled.js" | "standalone";
 let base: string;
 const fixture = path.join(import.meta.dir, "fixtures", "owned_cli.ts");
+// Each distribution resolves its account home to its own private directory,
+// so these runs never install the bundled Janitor into the real ~/.silo.
+const account = (distribution: Distribution): string => path.join(base, distribution + "-account");
 
 beforeAll(async () => {
   base = mkdtempSync(path.join(os.tmpdir(), "silo-entrypoints-"));
   // A bundle carries asset files (the Janitor binaries), so it needs an output directory.
-  for (const flags of [["--target=bun", "--outdir", path.join(base, "bundle")], ["--compile", "--outfile", path.join(base, "standalone")]]) {
-    const build = Bun.spawn(["nice", "-n", "15", process.execPath, "build", fixture, ...flags], {
-      stdout: "pipe", stderr: "pipe", timeout: 60_000,
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([build.exited, new Response(build.stdout).text(), new Response(build.stderr).text()]);
-    if (exitCode !== 0) throw new Error(`Fixture build failed: ${stdout}\n${stderr}`);
+  const builds: Bun.BuildConfig[] = [
+    {
+      entrypoints: [fixture], target: "bun", outdir: path.join(base, "bundle"),
+      plugins: [privateAccount(account("bundled.js"))],
+    },
+    {
+      entrypoints: [fixture], compile: { outfile: path.join(base, "standalone") },
+      plugins: [privateAccount(account("standalone"))],
+    },
+  ];
+  for (const config of builds) {
+    const build = await Bun.build(config);
+    if (!build.success) throw new AggregateError(build.logs, "Fixture build failed");
   }
+  // A source run loads the same replacement as a runtime plugin.
+  writeFileSync(path.join(base, "private-account.ts"), `import { privateAccount } from ${JSON.stringify(path.join(import.meta.dir, "fixtures", "private_account.ts"))};\nBun.plugin(privateAccount(${JSON.stringify(account("source"))}));\n`);
 }, 90_000);
 
 afterAll(() => { if (base) rmSync(base, { recursive: true }); });
 
-const entrypoint = (distribution: "source" | "bundled.js" | "standalone"): string[] => {
-  if (distribution === "source") return [process.execPath, fixture];
+const entrypoint = (distribution: Distribution): string[] => {
+  if (distribution === "source") return [process.execPath, "--preload", path.join(base, "private-account.ts"), fixture];
   if (distribution === "standalone") return [path.join(base, distribution)];
   return [process.execPath, path.join(base, "bundle", "owned_cli.js")];
 };
@@ -42,7 +56,10 @@ const bundledExecutor = (root: string, timeout: number) => {
 for (const distribution of ["source", "bundled.js", "standalone"] as const) {
   test(`${distribution} executes an owned command through the CLI gate after its durable grant`, async () => {
     const root = path.join(base, distribution + "-project");
-    const proc = Bun.spawn([...entrypoint(distribution), "--exercise-owned-command", root], { stdout: "pipe", stderr: "pipe", timeout: 20_000 });
+    const proc = Bun.spawn([...entrypoint(distribution), "--exercise-owned-command", root], {
+      env: { ...process.env, SILO_JANITOR: "" },
+      stdout: "pipe", stderr: "pipe", timeout: 20_000,
+    });
     const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
     expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
     expect(JSON.parse(stdout)).toEqual({ exitCode: 143, stdout: "tool-output" });
@@ -52,6 +69,7 @@ for (const distribution of ["source", "bundled.js", "standalone"] as const) {
     expect(inspection.launches).toMatchObject([{ phase: "exited", started: true, exitCode: 143, reconciled: true }]);
     // An explicitly injected store journals the result through its parent.
     expect(inspection.completions).toEqual([]);
+    expect(existsSync(path.join(account(distribution), ".silo", "janitor"))).toBe(true);
   }, 30_000);
 }
 

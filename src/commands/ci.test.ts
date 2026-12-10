@@ -6,6 +6,7 @@ import { ProjectOperation, processAbsent } from "../core/lease_store";
 import { withTimeout } from "../utils/timeout";
 import { Database } from "bun:sqlite";
 import { startOwnedCommand } from "../core/owned_command";
+import { privateAccount } from "../core/fixtures/private_account";
 import { resourceReceiptKey } from "../core/lease_types";
 
 let base: string;
@@ -41,20 +42,16 @@ echo $$ > tool.pid; printf ready > ready; exec sleep 60
   // Account lookup uses a private store; status import can pause at an explicit
   // fixture marker to expose the final-result signal window. Other behavior is
   // production code, with shell stand-ins at the Docker and Tilt boundaries.
-  const privateAccount: Bun.BunPlugin = {
-    name: "private-account",
+  const statusDelay: Bun.BunPlugin = {
+    name: "status-delay",
     setup(build) {
-      build.onLoad({ filter: /\/allocation_domain\.ts$/ }, () => ({
-        contents: `export const accountHome = () => ${JSON.stringify(account)}; export const accountStorePath = () => ${JSON.stringify(path.join(account, ".silo/leases.sqlite"))};`,
-        loader: "ts",
-      }));
       build.onLoad({ filter: /\/commands\/status\.ts$/ }, async args => ({
         contents: `import * as fixtureFs from "node:fs"; if (fixtureFs.existsSync("delay-final-status")) { fixtureFs.writeFileSync("final-status-ready", "ready"); await Bun.sleep(3000); }\n${await Bun.file(args.path).text()}`,
         loader: "ts",
       }));
     },
   };
-  const build = await Bun.build({ entrypoints: [path.resolve(import.meta.dir, "../cli.ts")], target: "bun", outdir: base, plugins: [privateAccount] });
+  const build = await Bun.build({ entrypoints: [path.resolve(import.meta.dir, "../cli.ts")], target: "bun", outdir: base, plugins: [privateAccount(account), statusDelay] });
   if (!build.success) throw new AggregateError(build.logs, "Private CLI build failed");
 }, 60_000);
 
