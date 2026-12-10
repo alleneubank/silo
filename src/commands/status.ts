@@ -1,5 +1,5 @@
 import { ProjectOperation, processAbsent, type ProjectInspection } from "../core/lease_store";
-import type { ExecutorCompletion, Launch } from "../core/lease_types";
+import { resourceReceiptKey, type ExecutorCompletion, type Launch } from "../core/lease_types";
 import { runningStackHintLines } from "../utils/breadcrumbs";
 import { logger, logKeyValues } from "../utils/logger";
 import { commandRoot } from "./prepare";
@@ -169,6 +169,15 @@ const logSlots = ({ list: slots, problem }: SlotSection): void => {
 export const resourceLine = (resource: ProjectInspection["resources"][number]): string =>
   `Resource: ${resource.kind}/${resource.name} (${resource.id}), ${resource.createdAt}${resource.deleted ? "; deleted" : ""}`;
 
+const CACHE_RETRY_STEP = "Owned image cache deletion was refused; resolve the problem above with its owner, then rerun down --delete-cluster --clean. Plain down keeps the cache.";
+
+/** Plain down never removes the cache, so a refused removal of a still-active receipt needs explicit cluster deletion again. */
+const cacheDeletionRefused = (project: ProjectInspection): boolean => {
+  const refused = project.launches.flatMap(launch =>
+    launch.phase === "exited" && !launch.started && launch.deletionTarget?.kind === "image-cache" ? [launch.deletionTarget.receiptKey] : []);
+  return project.resources.some(resource => !resource.deleted && refused.includes(resourceReceiptKey(resource)));
+};
+
 export const status = async (options: { config: string }): Promise<void> => {
   const { project, launchStatus, cleanupRequired, operationOwnerAbsent, slots } = readStatus(options.config);
   logSlots(slots);
@@ -184,7 +193,7 @@ export const status = async (options: { config: string }): Promise<void> => {
     const observation = launchStatus[index]!;
     logger.info(`Launch ${launch.id}: ${launch.kind}, stored ${launch.phase}; observed ${observation.state}; ${observation.groupsAbsent ? "recorded groups absent" : "group absence unproven"}`);
   }
-  if (cleanupRequired) logger.warn("Cleanup required; ownership is retained. Run down to reconcile.");
+  if (cleanupRequired) logger.warn(`Cleanup required; ownership is retained. ${cacheDeletionRefused(project) ? CACHE_RETRY_STEP : "Run down to reconcile."}`);
   for (const resource of project.resources) logger.info(resourceLine(resource));
   let tiltLive = false;
   for (const launch of project.launches.filter(l => l.kind === "tilt-up" && !l.terminal)) if (await commandLiveness(launch) === "live") tiltLive = true;

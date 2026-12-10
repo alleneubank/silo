@@ -1,12 +1,12 @@
 import { realpathSync } from "node:fs";
 import { z } from "zod";
-import { MAX_OBJECTS, ListRowSchema, enumerate, inspectObject, query, captureEngine, type BackendContext, type NamespaceEntry, type InspectedObject } from "./docker";
+import { MAX_OBJECTS, ListRowSchema, cacheBorrowed, enumerate, findVolumeBorrower, inspectObject, query, captureEngine, type BackendContext, type NamespaceEntry, type InspectedObject } from "./docker";
 export { captureEngine } from "./docker";
 import { SiloError } from "../utils/errors";
 import type { ProjectOperation } from "../core/lease_store";
-import type { Allocation, AnonymousVolume, BackendReceipt, Claim, Launch, ObservedBackendReceipt } from "../core/lease_types";
+import type { Allocation, AnonymousVolume, BackendReceipt, Claim, Launch, ObservedBackendReceipt, OwnedImageCache } from "../core/lease_types";
 import { isOwnedImageCache, matchesResource, resourceReceiptKey } from "../core/lease_types";
-import { commandFailure, runOwnedCommand, runImageCacheDeletion, startOwnedCommand, type CommandOptions } from "../core/owned_command";
+import { commandFailure, runOwnedCommand, runImageCacheDeletion, startOwnedCommand, type CommandOptions, type OwnedCommandResult } from "../core/owned_command";
 import { K3D_DELETE_TIMEOUT_MS } from "../core/constants";
 
 type FinishedProducer = Extract<Launch, { phase: "exited" }> & {
@@ -259,12 +259,25 @@ const deleteResources = async (owner: ProjectOperation, source: BackendReceipt["
 export const deleteOwnedContainers = (owner: ProjectOperation, source: BackendReceipt["source"]): Promise<void> => deleteResources(owner, source, "container");
 export const deleteOwnedNetworks = (owner: ProjectOperation, source: BackendReceipt["source"]): Promise<void> => deleteResources(owner, source, "network");
 
+/**
+ * An executor that refused before removal (started: false) reports its reason
+ * only as diagnostic text, so a borrower is re-read here and named on its own.
+ */
+const cacheDeletionFailure = async (owner: ProjectOperation, receipt: OwnedImageCache, result: OwnedCommandResult): Promise<SiloError> => {
+  if (!result.launch.started) {
+    const borrower = await findVolumeBorrower(await enumerate(owner), receipt.name, owner);
+    if (borrower) return cacheBorrowed(receipt.name, borrower);
+  }
+  return new SiloError(`CLEANUP_REQUIRED: ${result.launch.kind} failed; receipts and claims retained. ${result.stderr.slice(-4096).trim()}`, "CLEANUP_REQUIRED");
+};
+
 /** Only explicit cluster deletion invokes the store's receipt-bound cache capability. */
 export const deleteOwnedImageCaches = async (owner: ProjectOperation): Promise<void> => {
   for (const receipt of owner.resources().filter(isOwnedImageCache)) {
     if (await verifyResource(owner, receipt)) {
       const capability = owner.authorizeImageCacheDeletion(resourceReceiptKey(receipt));
       const result = await runImageCacheDeletion(owner, capability, K3D_DELETE_TIMEOUT_MS);
+      if (result.exitCode !== 0) throw await cacheDeletionFailure(owner, receipt, result);
       if (await verifyResource(owner, receipt)) throw new SiloError(`CLEANUP_REQUIRED: deletion left image cache ${receipt.name}`, "CLEANUP_REQUIRED");
       owner.markLaunchTerminal(result.launch.id);
     }

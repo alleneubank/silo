@@ -94,17 +94,21 @@ export const inspectObject = async (entry: NamespaceEntry, source: BackendReceip
   return { receipt, publishedPorts, bindings, running: value.State?.Running ?? false, volumeMounts };
 };
 
-/** Every container state can hold a volume reference, including created and stopped. */
-export const assertCacheUnreferenced = async (entries: NamespaceEntry[], name: string, context: BackendContext): Promise<void> => {
+/** The first container referencing the named volume; every container state can hold a reference, including created and stopped. */
+export const findVolumeBorrower = async (entries: NamespaceEntry[], name: string, context: BackendContext): Promise<string | null> => {
   for (const entry of entries.filter(e => e.kind === "container")) {
     const value = z.array(InspectSchema).length(1).parse(JSON.parse(await query(["docker", "container", "inspect", entry.id], context)))[0]!;
     if (value.Id !== entry.id || !value.Mounts) throw new SiloError(`CLEANUP_REQUIRED: incomplete mount inspection for ${entry.id}`, "CLEANUP_REQUIRED");
-    for (const mount of value.Mounts) {
-      if (mount.Type !== "volume") continue;
-      if (mount.Name === name) throw new SiloError(`CLEANUP_REQUIRED: image cache ${name} is referenced by container ${entry.id}`, "CLEANUP_REQUIRED");
-    }
+    if (value.Mounts.some(mount => mount.Type === "volume" && mount.Name === name)) return entry.id;
   }
+  return null;
 };
+
+/** Removing the borrower is its owner's decision; only a rerun of explicit cluster deletion removes the cache. */
+export const cacheBorrowed = (name: string, containerId: string): SiloError => new SiloError(
+  `CLEANUP_REQUIRED: image cache ${name} is referenced by container ${containerId}; receipts and claims retained. Resolve that container with its owner, then rerun down --delete-cluster --clean.`,
+  "CLEANUP_REQUIRED",
+);
 
 /** Anonymous mount handles are audit data, never a volume deletion capability. */
 const captureAnonymousVolumes = async (container: z.infer<typeof InspectSchema>, context: BackendContext): Promise<AnonymousVolume[]> => {

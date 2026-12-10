@@ -143,7 +143,9 @@ Ordinary down retains k3d's image cache. Explicit cluster deletion removes only
 a cache directly created and durably receipted by this allocation, after the
 executor revalidates its active store receipt, exact identity, creation token,
 recorded labels and engine, and proves no container references it. Mismatches
-return CLEANUP_REQUIRED with claims retained. Other named/observed volumes
+return CLEANUP_REQUIRED with claims retained. A container that references the
+cache is named in the error and in `status`'s problem; resolve it with its
+owner, then rerun `down --delete-cluster --clean`. Plain `down` keeps the cache. Other named/observed volumes
 still require their owner. Docker has no conditional volume delete; external
 replacement after the final inspection remains a disclosed API race.
 
