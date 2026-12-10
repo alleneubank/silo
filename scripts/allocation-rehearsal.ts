@@ -323,15 +323,15 @@ async function backend() {
   assert.deepEqual(readFileSync(kubeconfig), kubeconfigBefore);
   await silo(p, ["down", "--clean"]);
   assert(!existsSync(kubeconfig));
-  assert.equal((await silo(p, ["status"])).project?.allocation, null);
+  assert.equal((await silo(p, ["status"])).project, null);
   await silo(p, ["env", name(p), "--force"]);
   const disabled = await state(p);
   assert.equal(disabled.allocation!.state.identity.kubeconfigPath, undefined);
   assert(!disabled.claims.some(c => c.domain === "file-target" && c.resource === kubeconfigClaim));
   await silo(p, ["down", "--clean"]);
   const final = (await silo(p, ["status"])).project;
-  assert.equal(final?.allocation, null); assert.deepEqual(final?.claims, []);
-  log({ scenario: "k3d enabled-to-disabled refuses role removal until recorded kubeconfig cleanup", kubeconfig, snapshotSha256: createHash("sha256").update(kubeconfigBefore).digest("hex"), generation: stopped.generation, refusedGeneration: refused.generation, finalClaims: final?.claims, pass: true });
+  assert.equal(final, null);
+  log({ scenario: "k3d enabled-to-disabled refuses role removal until recorded kubeconfig cleanup", kubeconfig, snapshotSha256: createHash("sha256").update(kubeconfigBefore).digest("hex"), generation: stopped.generation, refusedGeneration: refused.generation, finalProject: final, pass: true });
   writeFileSync(path.join(p, "silo.toml"), clusterConfig);
   for (const receipt of made.resources) {
     const result = await command(root, ["docker", receipt.kind, "inspect", receipt.kind === "volume" ? receipt.name : receipt.id]); assert.notEqual(result.code, 0);
