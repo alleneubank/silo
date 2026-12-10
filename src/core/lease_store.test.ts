@@ -999,12 +999,12 @@ describe("atomic account leases", () => {
           if (failure === "listing error") throw new Error("observation failed");
           return { exitCode: 0, stdout: "p123\0\n", stderr: "" };
         } })
-        : createListenerProbe({ platform: "linux", exists: async () => true, readText: async file => {
+        : createListenerProbe({ platform: "linux", exists: async () => true, readTable: async function* (file) {
           if (failure === "read error") throw new Error("observation failed");
           if ((failure === "tcp6 missing" && file.endsWith("tcp6")) ||
               (failure === "udp6 missing" && file.endsWith("udp6")) ||
               (failure === "both missing" && file.endsWith("6"))) throw Object.assign(new Error("missing"), { code: "ENOENT" });
-          return "sl local_address rem_address st\n" + (failure === "malformed row" ? "0: 0100007F:C350 00000000:0000\n" : "");
+          yield "sl local_address rem_address st\n" + (failure === "malformed row" ? "0: 0100007F:C350 00000000:0000\n" : "");
         } });
       const op = await ProjectOperation.open(root, { storePath, legacyInputs, listenerProbe });
       try {
