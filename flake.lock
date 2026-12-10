@@ -9,11 +9,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1787247584,
-        "narHash": "sha256-7pXBYgIonJjWJiHffrq5+jWBjamTXChxdq0u3sNtwH0=",
+        "lastModified": 1795119737,
+        "narHash": "sha256-9fNtkfxQmkKJS1gWZgsQLj/yeWupFvKNj6KJZAsUGN0=",
         "owner": "alleneubank",
         "repo": "bun-overlay",
-        "rev": "d830601dd496aaa8534c8513f8b3e453ca04f65d",
+        "rev": "f2823fec50984741e454dac19a3f3e00ea314bd4",
         "type": "github"
       },
       "original": {
