@@ -110,8 +110,8 @@ executor's completion fact is in the store, whichever comes first. Supervisor
 exit and EOF on the inherited pipes then get one stop window (Janitor grace plus
 5 s). After it, the owner signals only that launch's own supervisor handle and
 abandons the pipes, keeping the output read so far, and only while Bun has not
-yet recorded the supervisor's exit. Janitor 0.3.1 on macOS can miss its child's
-exit and then waits until its owner dies, and a descendant that leaves the group
+yet recorded the supervisor's exit. A Janitor that misses its child's exit (0.3.1
+on macOS could) waits until its owner dies, and a descendant that leaves the group
 can hold the pipes open; neither holds a finished command to its timeout. Polls
 for the fact back off to 1 s and stay keyed by project, generation and launch.
 The watch outlives the operation that started the launch: interactive `up`
@@ -611,12 +611,12 @@ refuse; non-colliding peer resources remain untouched.
 ## Configuration and distribution
 
 The supported runtime is pinned Bun 1.4.4 (SQLite 3.53.4 in the Linux artifact)
-and Janitor 0.3.1 with process-group-only supervision. The package distributes
+and Janitor 0.3.2 with process-group-only supervision. The package distributes
 `dist/cli.js`, built with `bun build --target=bun`, plus bundled docs, skill
 and Tilt extension. The same built entrypoint executes gated children.
 
 **Bundled Janitor.** silo ships the Janitor release pinned in
-`src/core/janitor_release.ts` (0.3.1; macOS arm64/x86_64, Linux
+`src/core/janitor_release.ts` (0.3.2; macOS arm64/x86_64, Linux
 aarch64/x86_64) as Bun file assets, beside `dist/cli.js` and inside standalone
 executables, and never resolves `janitor` from `PATH`. Owner decision, Allen,
 2026-11-20: "lets build that into silo then rather than requriing another
