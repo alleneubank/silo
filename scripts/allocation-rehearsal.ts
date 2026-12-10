@@ -1255,9 +1255,10 @@ const proc=Bun.spawn([process.env.CACHE_BARRIER_DOCKER,...args],{stdin:'ignore',
       recordResource(`race fixture replacement cache ${receipt.name} token=${token}; fixture-owner exact-snapshot teardown if preserved\n`);
     } finally { writeFileSync(release, "release"); }
     const result = await pending;
+    const response = ResultSchema.parse(JSON.parse(result.stdout));
     assert(replacement);
     if (boundary === "before-inspect") {
-      assert.notEqual(result.code, 0); assert.equal(JSON.parse(result.stdout).code, "CLEANUP_REQUIRED");
+      assert.notEqual(result.code, 0); assert.equal(response.code, "CLEANUP_REQUIRED");
       assert.deepEqual(await fixtureSnapshot("volume", receipt.name), replacement);
       assert.deepEqual((await state(p)).claims, made.claims);
       await docker(["volume", "rm", receipt.name]); cleanupObjects.pop();
@@ -1266,7 +1267,7 @@ const proc=Bun.spawn([process.env.CACHE_BARRIER_DOCKER,...args],{stdin:'ignore',
     } else {
       assert.equal(result.code, 0, result.stdout + result.stderr);
       assert.notEqual((await command(p, ["docker", "volume", "inspect", receipt.name])).code, 0); cleanupObjects.pop();
-      assert.deepEqual(JSON.parse(result.stdout).project.claims, []);
+      assert.equal(response.project, null);
       log({ scenario: "external replacement after final inspect can be removed by Docker's name-addressed API", boundary,
         replacementDeleted: true, atomicReplacementProtection: false, disposition: "permanent external-API atomicity limitation explicitly accepted by approved plan r2; not an isolation pass" });
     }
