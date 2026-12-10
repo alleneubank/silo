@@ -13,6 +13,15 @@
 
   outputs = { self, nixpkgs, bun-overlay, tilt-overlay }:
     let
+      # package.json engines.bun is the single Bun pin.
+      bunVersion = (builtins.fromJSON (builtins.readFile ./package.json)).engines.bun;
+      bunOverlay = _: prev: {
+        bun = (import "${bun-overlay}/default.nix" {
+          inherit bunVersion;
+          pkgs = prev;
+          system = prev.stdenv.hostPlatform.system;
+        }).bun;
+      };
       tiltForkVersion = "0.37.8-fork.20261009.g753c01455";
       tiltForkSystems = [ "x86_64-linux" "x86_64-darwin" "aarch64-darwin" ];
       tiltForkOverlay = _: prev:
@@ -41,7 +50,7 @@
           pkgs = import nixpkgs {
             inherit system;
             overlays = [
-              bun-overlay.overlays.default
+              bunOverlay
               tiltForkOverlay
             ];
           };
