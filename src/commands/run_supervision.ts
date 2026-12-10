@@ -140,6 +140,16 @@ const watch = async (running: RunGate, gate: RunGateLaunch, deadline: Deadline |
 
   const unproved = (cause: Cause["kind"], reason: UnprovedReason): Supervised => ({ end: "unproved", cause, reason, groupId });
 
+  /**
+   * The executor has exited, and with Janitor dead it is an orphan its new
+   * parent reaps on its own schedule. Until that reap, the unreaped executor
+   * alone keeps the group present, so the group is judged once it is reaped.
+   */
+  const afterExecutorExit = async (): Promise<UnprovedReason> => {
+    await waitUntil(() => groupAbsent() || probeProcess(leaderPid) === "absent", KILL_SETTLE_MS);
+    return groupAbsent() ? "supervisor-lost" : "leader-exited";
+  };
+
   /** Without a working Janitor: signal the recorded group directly. Descendants outside it stay unproved. */
   const stopWithoutSupervisor = async (): Promise<UnprovedReason> => {
     running.kill();
@@ -149,7 +159,7 @@ const watch = async (running: RunGate, gate: RunGateLaunch, deadline: Deadline |
       // A group's ID cannot be reused while any member lives; signals go
       // only while that member is the recorded executor itself.
       const state = await executor();
-      if (state === "gone") return "leader-exited";
+      if (state === "gone") return afterExecutorExit();
       if (state === "unknown") return "liveness-unknown";
       logger.warn(`sending ${signal} to process group ${groupId} directly: its supervisor is gone`);
       try { process.kill(-groupId, signal); }
