@@ -14,7 +14,7 @@ import { resourceClaims } from "./resource_claims";
 import { assertNamesAvailable, captureEngine } from "../backends/ownership";
 import { validateK3dArgs } from "../backends/k3d";
 import { SiloError } from "../utils/errors";
-import type { Allocation } from "./lease_types";
+import type { Allocation, LifecyclePhase } from "./lease_types";
 import type { Lockfile, PortConfigValue, ResolvedConfig } from "./types";
 
 const MAX_NAME_ATTEMPTS = 32;
@@ -39,6 +39,20 @@ const fileTargets = (owner: ProjectOperation, config: ResolvedConfig, allocation
     targets.push({ role: "kubeconfig", target: owner.prepareTarget(base, relative, "kubeconfig") });
   }
   return targets;
+};
+
+/**
+ * Decides whether a request that differs from, or forces past, the current
+ * generation may replace it. Only a stopped, reconciled generation reconfigured
+ * with --force may be replaced.
+ */
+export const replacementRefusal = (current: { name: string; phase: LifecyclePhase; live: boolean }, force: boolean): SiloError | null => {
+  const occupied = current.live || current.phase === "running" || current.phase === "retained" || current.phase === "cleanup-required";
+  if (occupied) {
+    return new SiloError("ALREADY_RUNNING: --force cannot disown or retarget a live, retained or uncertain generation. Run down and reconcile first; parallel stacks need separate roots and names.", "ALREADY_RUNNING");
+  }
+  if (!force) return new SiloError("CONFIG_CHANGED: stop/reconcile, then use --force for a stopped generation or clean before changing output paths", "CONFIG_CHANGED");
+  return null;
 };
 
 /** The only allocation path used by env, up and ci. Probes never confer authority. */
@@ -69,10 +83,8 @@ export const allocateProject = async (owner: ProjectOperation, nameArg: string |
     const live = owner.launches().some(l =>
       (l.supervisorPid !== null && !processAbsent(l.supervisorPid)) || (l.groupId !== null && !processAbsent(-l.groupId)),
     );
-    if (live || current.phase === "running" || current.phase === "retained" || current.phase === "cleanup-required") {
-      throw new SiloError("ALREADY_RUNNING: --force cannot disown or retarget a live, retained or uncertain generation. Run down and reconcile first; parallel stacks need separate roots and names.", "ALREADY_RUNNING");
-    }
-    if (!options.force) throw new SiloError("CONFIG_CHANGED: stop/reconcile, then use --force for a stopped generation or clean before changing output paths", "CONFIG_CHANGED");
+    const refusal = replacementRefusal({ name: current.allocation.state.name, phase: current.phase, live }, options.force);
+    if (refusal) throw refusal;
   }
   const portsConfig: Record<string, PortConfigValue> = {
     ...config.ports,
