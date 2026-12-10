@@ -130,10 +130,11 @@ launch paths with `CI=true` and supervised Tilt CI. All errors keep the owned
 state needed for reconciliation. `--force` reconfigures only a stopped,
 reconciled generation; it refuses live, retained and cleanup-required state.
 
-REQ-CLI-001: SIGINT/SIGTERM during public `up`, `ci` or `down`, including setup and final
-status collection, exits 130/143 respectively and names status/down recovery. With
+REQ-CLI-001: SIGINT/SIGTERM/SIGHUP during public `up`, `ci` or `down`, including setup and final
+status collection, exits 130/143/129 respectively and names status/down recovery. SIGHUP is
+what closing the terminal sends. With
 `--json`, it emits one schemaVersion-1 `INTERRUPTED` error with top-level
-`signal` and exits 130/143 respectively. Output is committed once; ordinary
+`signal` and exits 130/143/129 respectively. Output is committed once; ordinary
 results/errors use the same writer. A signal after final JSON emission starts
 does not overwrite that result or its exit status. Cancellation adds no signal or deletion
 authority: one operation signal owner spans every `up` phase; owned commands

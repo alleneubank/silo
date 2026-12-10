@@ -9,7 +9,7 @@ import { assertNoLegacyState } from "./core/legacy_check";
 import { DOC_TOPICS } from "./commands/doc-topics";
 import { VERSION } from "./version";
 import { colors, isInteractive } from "./utils/colors";
-import { OperationInterrupts, interruption, type InterruptSignal } from "./utils/interrupt";
+import { INTERRUPT_EXIT_CODES, LIFECYCLE_INTERRUPTS, OperationInterrupts, RUN_INTERRUPTS, interruption, isInterruptSignal, type InterruptSignal } from "./utils/interrupt";
 
 const VERSION_SILO = `      __               ____  _ _
      /  \\             / ___|| (_) ___
@@ -359,7 +359,7 @@ const errorResult = (error: unknown) => ({
   ...(error instanceof SiloError ? error.details : {}),
 });
 
-const exitWithDiagnostic = (message: string, exitCode: 1 | 130 | 143): never => {
+const exitWithDiagnostic = (message: string, exitCode: 1 | (typeof INTERRUPT_EXIT_CODES)[InterruptSignal]): never => {
   // A stopped diagnostic reader must not hold the exiting CLI open.
   try { process.stderr.write(`silo error: ${message}\n`); }
   finally { process.exit(exitCode); }
@@ -389,7 +389,7 @@ const writeJsonResult = (emission: JsonEmission): Promise<void> | void => {
 const handleCiInterrupts = (): (() => void) => {
   const interrupt = (signal: InterruptSignal) => {
     if (jsonResultStarted) return;
-    const exitCode = signal === "SIGINT" ? 130 : 143;
+    const exitCode = INTERRUPT_EXIT_CODES[signal];
     // Exiting leaves cleanup with Janitor's existing parent watcher. The
     // handler grants no new process signal or resource deletion authority.
     if (jsonOutput) {
@@ -397,11 +397,9 @@ const handleCiInterrupts = (): (() => void) => {
       finally { process.exit(exitCode); }
     } else exitWithDiagnostic(interruption("ci", signal).message, exitCode);
   };
-  const onInt = () => interrupt("SIGINT");
-  const onTerm = () => interrupt("SIGTERM");
-  process.on("SIGINT", onInt);
-  process.on("SIGTERM", onTerm);
-  return () => { process.off("SIGINT", onInt); process.off("SIGTERM", onTerm); };
+  const handlers = new Map(LIFECYCLE_INTERRUPTS.map(signal => [signal, () => interrupt(signal)]));
+  for (const [signal, handler] of handlers) process.on(signal, handler);
+  return () => { for (const [signal, handler] of handlers) process.off(signal, handler); };
 };
 
 const printJsonResult = async (config: string, enabled: boolean, changed: boolean): Promise<void> => {
@@ -469,7 +467,7 @@ const main = async (): Promise<void> => {
 
   if (command === "ci") removeInterruptHandlers = handleCiInterrupts();
   if (command === "up" || command === "down" || command === "run") {
-    operationInterrupts = new OperationInterrupts(command);
+    operationInterrupts = new OperationInterrupts(command, command === "run" ? RUN_INTERRUPTS : LIFECYCLE_INTERRUPTS);
     removeInterruptHandlers = () => operationInterrupts!.close();
   }
 
@@ -623,7 +621,11 @@ const STATUS_CARRYING_ERRORS = new Set(["SLOT_UNAVAILABLE", "SLOT_WAIT_TIMEOUT",
 
 const exitCodeFor = (error: unknown): number => {
   if (!(error instanceof SiloError)) return 1;
-  if (error.code === "INTERRUPTED") return error.details.signal === "SIGINT" ? 130 : 143;
+  if (error.code === "INTERRUPTED") {
+    const { signal } = error.details;
+    if (!isInterruptSignal(signal)) throw new Error(`INTERRUPTED error without a known signal: ${String(signal)}`);
+    return INTERRUPT_EXIT_CODES[signal];
+  }
   const carried = error.details.exitCode;
   if (STATUS_CARRYING_ERRORS.has(error.code) && typeof carried === "number" && Number.isInteger(carried) && carried > 0) return carried;
   return 1;

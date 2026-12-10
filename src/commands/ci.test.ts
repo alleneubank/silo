@@ -147,7 +147,7 @@ test("large JSON results survive a reader that starts late", async () => {
   expect(JSON.parse(stdout).project).toBeNull();
 }, 120_000);
 
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   test(`ci --json emits one complete result on ${signal} and status observes its dead launch without mutating ownership`, async () => {
     const root = path.join(base, signal);
     mkdirSync(root);
@@ -166,7 +166,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
       expect(launch.phase).toBe("granted");
       proc.kill(signal);
       const [exitCode, stdout] = await withTimeout({ result: Promise.all([proc.exited, output]), cancel: () => { if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM"); } }, 15_000, "interrupted CLI output");
-      expect(exitCode).toBe(signal === "SIGINT" ? 130 : 143);
+      expect(exitCode).toBe({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 }[signal]);
       await waitFor(() => processAbsent(launch.supervisorPid!) && processAbsent(-launch.groupId!));
       const before = ProjectOperation.inspect(root, storePath)!;
       const bytes = readFileSync(storePath);
@@ -278,7 +278,7 @@ for (const stage of ["setup", "final-status"] as const) {
 }
 
 for (const phase of ["hook", "k3d-create", "tilt", "tilt-reconcile"] as const) {
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     test(`up ${phase} stops its owned group on first ${signal}, reports interruption and recovers through down`, async () => {
       const root = path.join(base, `up-${phase}-${signal}`);
       mkdirSync(root);
@@ -304,7 +304,7 @@ for (const phase of ["hook", "k3d-create", "tilt", "tilt-reconcile"] as const) {
         process.kill(-proc.pid, signal);
         const [exitCode, stdout] = await withTimeout({ result: Promise.all([proc.exited, output]), cancel: () => { if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL"); } }, 12_000, "up interrupt deadline");
         expect(Date.now() - start).toBeLessThan(11_000);
-        expect(exitCode).toBe(signal === "SIGINT" ? 130 : 143);
+        expect(exitCode).toBe({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 }[signal]);
         expect(JSON.parse(stdout)).toMatchObject({ schemaVersion: 1, code: "INTERRUPTED", signal });
         expect(JSON.parse(stdout).message).toContain("silo down");
         await waitFor(() => processAbsent(launch.supervisorPid!) && processAbsent(-launch.groupId!));
@@ -398,7 +398,7 @@ for (const mode of ["owned", "cluster", "role", "app", "owner", "generation", "m
   }, 45_000);
 }
 
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   test(`down cancelled probe reports ${signal} as INTERRUPTED and retains claims until retry`, async () => {
     const root = path.join(base, `down-probe-${signal}`);
     mkdirSync(root);
@@ -434,7 +434,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
       if (proc.exitCode !== null) throw new Error(`Exited before probe: ${await output}\n${await errors}`);
       process.kill(-proc.pid, signal);
       const [exitCode, stdout] = await Promise.all([proc.exited, output]);
-      expect(exitCode).toBe(signal === "SIGINT" ? 130 : 143);
+      expect(exitCode).toBe({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 }[signal]);
       expect(JSON.parse(stdout)).toMatchObject({ code: "INTERRUPTED", signal });
       expect(stdout).not.toContain("ENGINE_UNAVAILABLE");
       const status = await invoke(["status"]);

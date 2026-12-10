@@ -1,10 +1,10 @@
 import { runCommand } from "../exec";
-import { OperationInterrupts } from "../interrupt";
+import { LIFECYCLE_INTERRUPTS, OperationInterrupts } from "../interrupt";
 import { SiloError } from "../errors";
 
 const [tool, mode] = Bun.argv.slice(2);
 if (!tool || !mode) throw new Error("Expected probe path and mode");
-const scope = new OperationInterrupts("up");
+const scope = new OperationInterrupts("up", LIFECYCLE_INTERRUPTS);
 try {
   await scope.run(async () => {
     // A local observation deadline must not hide the command's interrupt.

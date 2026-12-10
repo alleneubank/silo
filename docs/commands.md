@@ -267,8 +267,8 @@ must be a separate append-only target and cannot alias a generated file.
 and the current project. Errors carry a stable `code` and message, with
 read-only listings for `LEGACY_STATE`. Diagnostics go to stderr.
 
-Interrupting `up`, `ci` or `down` with SIGINT or SIGTERM exits 130 or 143
-and names `status` and `down` as the next steps. With `--json`, it returns one
+Interrupting `up`, `ci` or `down` with SIGINT, SIGTERM or SIGHUP (closing the
+terminal) exits 130, 143 or 129 and names `status` and `down` as the next steps. With `--json`, it returns one
 `INTERRUPTED` error with a top-level `signal` field. The first interrupt stops
 `up` during hooks, k3d setup or Tilt using the same owned-group stop deadline.
 Claims and receipts remain for recovery; an interrupted Docker probe does not
