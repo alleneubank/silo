@@ -25,7 +25,8 @@ export const down = async (options: { config: string; "delete-cluster": boolean;
       return true;
     }
     for (const role of ["env", "lock", "kubeconfig"] as const) if (owner.fileReceipt(role)) owner.file(role).recover();
-    for (const launch of owner.launches()) await stopOwnedCommand(launch);
+    let stoppedProcesses = false;
+    for (const launch of owner.launches()) if (await stopOwnedCommand(launch)) stoppedProcesses = true;
     terminalGroups(owner);
     owner.applyCompletions();
     for (const launch of owner.launches()) {
@@ -75,7 +76,9 @@ export const down = async (options: { config: string; "delete-cluster": boolean;
       logger.info("Retired the project, removed owned snapshots and released its claims.");
     } else {
       writeEnvAndLockfile(owner);
-      logger.info(hasRetainedData ? "Stopped owned processes; resources and claims retained. Inspect status before clean." : "Stopped; allocation remains reserved until down --clean.");
+      const stopped = !stoppedProcesses ? "No owned processes were running" : hasRetainedData ? "Stopped owned processes" : "Stopped";
+      const retention = hasRetainedData ? "resources and claims retained. Inspect status before clean." : "allocation remains reserved until down --clean.";
+      logger.info(`${stopped}; ${retention}`);
     }
     return options.clean || options["delete-cluster"] || effects.length > 0 || initial.phase !== (retained.length > 0 ? "retained" : "stopped");
   } catch (error) {

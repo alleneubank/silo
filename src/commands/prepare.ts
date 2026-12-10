@@ -1,7 +1,7 @@
 import path from "node:path";
 import { loadConfig } from "../core/config";
 import { allocateProject, storedConfig } from "../core/allocation";
-import { buildEnvVars, buildSiloProcessEnv, writeEnvAndLockfile } from "../core/env";
+import { buildEnvVars, buildSiloProcessEnv, refreshEnvAndLockfile, writeEnvAndLockfile } from "../core/env";
 import { ProjectOperation } from "../core/lease_store";
 import { ensureToolsAvailable } from "../utils/validate";
 import { janitorBinary } from "../core/janitor";
@@ -58,7 +58,7 @@ export const prepareTiltEnvironment = async (owner: ProjectOperation): Promise<R
     });
   }
   await runHooks(owner, { hooks: config.hooks["post-up"], env, phase: "post-up" });
-  writeEnvAndLockfile(owner);
+  refreshEnvAndLockfile(owner);
   for (const role of ["env", "lock", ...(config.k3d?.enabled ? ["kubeconfig" as const] : [])] as const) owner.file(role).verify();
   return env;
 };

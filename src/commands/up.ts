@@ -1,6 +1,6 @@
 import { ProjectOperation } from "../core/lease_store";
 import { storedConfig } from "../core/allocation";
-import { writeEnvAndLockfile } from "../core/env";
+import { refreshEnvAndLockfile, writeEnvAndLockfile } from "../core/env";
 import { startTilt } from "../backends/tilt";
 import { captureFinishedProducers } from "../backends/ownership";
 import { logger, logKeyValues } from "../utils/logger";
@@ -32,7 +32,7 @@ export const up = async (name: string | undefined, options: {
     const command = await startTilt(owner, env, config.tilt?.webMode);
     const current = owner.current()!.allocation;
     owner.update({ ...current, state: { ...current.state, tiltPid: command.launch.supervisorPid!, tiltStartedAt: new Date().toISOString() } }, "running");
-    writeEnvAndLockfile(owner);
+    refreshEnvAndLockfile(owner);
     runningStackHintLines({ tiltRunning: true, tiltPort: current.state.ports.TILT_PORT, urls: current.urls, kubeconfigPath: current.state.identity.kubeconfigPath }).forEach(line => logger.info(line));
     return { command, root: owner.root, projectId: owner.projectId, generation: owner.generation };
   });
@@ -57,7 +57,7 @@ export const up = async (name: string | undefined, options: {
     const { tiltPid: _pid, tiltStartedAt: _at, ...state } = current.allocation.state;
     const phase = result.exitCode === 0 ? (owner.resources().length > 0 ? "retained" : "stopped") : "cleanup-required";
     owner.update({ ...current.allocation, state }, phase, result.exitCode === 0 ? null : `Tilt exited ${result.exitCode}; down must reconcile before reuse`);
-    writeEnvAndLockfile(owner);
+    refreshEnvAndLockfile(owner);
   } catch (error) {
     if (owner.current()) owner.noteFailure(error);
     throw error;
