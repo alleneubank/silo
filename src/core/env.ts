@@ -148,7 +148,8 @@ const renderEnvFile = (params: {
   return `${lines.join("\n")}\n`;
 };
 
-export const writeEnvAndLockfile = (owner: ProjectOperation): string => {
+/** Rewrites the env file and lockfile from the current allocation without reporting. */
+export const refreshEnvAndLockfile = (owner: ProjectOperation): string => {
   const current = owner.current();
   if (!current) throw new Error("Cannot export an unallocated project");
   const { state, urls, hostOrder, portOrder, urlOrder, configSource, configPath } = current.allocation;
@@ -168,10 +169,14 @@ export const writeEnvAndLockfile = (owner: ProjectOperation): string => {
 
   owner.file("env").publish(envContent);
   writeLockfile(owner);
+  return envPath;
+};
 
+/** Writes the env file and lockfile and reports them; a command reports its exports once and refreshes after that. */
+export const writeEnvAndLockfile = (owner: ProjectOperation): string => {
+  const envPath = refreshEnvAndLockfile(owner);
   logger.info(`Generated env file at ${envPath}`);
   logger.info("Wrote lockfile");
-
   return envPath;
 };
 

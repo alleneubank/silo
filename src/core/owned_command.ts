@@ -404,11 +404,15 @@ export const commandFailure = (result: OwnedCommandResult, kind: string, generat
   return new SiloError(`${code}: ${kind} exited ${result.exitCode}; owned claims retained. ${output.slice(-4096)}`, code, { details: { launchId: result.launch.id, generation } });
 };
 
-/** Signals only the exact journaled supervisor, after identity and group verification. */
-export const stopOwnedCommand = async (launch: Launch): Promise<void> => {
-  if (launch.terminal) return;
-  if (launch.supervisorPid === null) return;
-  if (!processAbsent(launch.supervisorPid)) {
+/**
+ * Signals only the exact journaled supervisor, after identity and group verification.
+ * Resolves true when it signalled a live supervisor, false when nothing was running.
+ */
+export const stopOwnedCommand = async (launch: Launch): Promise<boolean> => {
+  if (launch.terminal) return false;
+  if (launch.supervisorPid === null) return false;
+  const running = !processAbsent(launch.supervisorPid);
+  if (running) {
     const identity = await supervisorIdentity(launch.supervisorPid);
     if (identity !== launch.supervisorIdentity || !identity?.includes(launch.id)) {
       throw new SiloError(`CLEANUP_REQUIRED: supervisor ${launch.supervisorPid} identity is live or unknown; no signal sent`, "CLEANUP_REQUIRED");
@@ -419,7 +423,7 @@ export const stopOwnedCommand = async (launch: Launch): Promise<void> => {
   while (Date.now() < deadline) {
     const supervisorGone = processAbsent(launch.supervisorPid);
     const groupGone = launch.groupId === null || processAbsent(-launch.groupId);
-    if (supervisorGone && groupGone) return;
+    if (supervisorGone && groupGone) return running;
     await sleep(50);
   }
   throw new SiloError(`CLEANUP_REQUIRED: recorded group ${launch.groupId} is still live or unknown; claims retained`, "CLEANUP_REQUIRED");

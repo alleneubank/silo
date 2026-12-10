@@ -478,3 +478,40 @@ test("up interrupted before final status emission cannot select a success result
     await errors;
   }
 }, 20_000);
+
+for (const startup of ["interrupted", "running"] as const) {
+  test(`down after ${startup === "interrupted" ? "a startup interrupted before Tilt" : "a running up"} reports only what it stopped, and up reports each export once`, async () => {
+    const root = path.join(base, `progress-${startup}`);
+    mkdirSync(root);
+    const hook = startup === "interrupted" ? '[hooks]\npre-up = ["printf ready > ready; exec sleep 60"]\n' : "";
+    writeFileSync(path.join(root, "silo.toml"), `version = 1\n${hook}[ports]\nTILT_PORT = "random"\n`);
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: account, DOCKER_HOST: "unix:///private-fixture.sock" };
+    const command = [process.execPath, path.join(base, "cli.js")];
+    const progress = (text: string) => text.split("\n").filter(line => line.startsWith("silo "));
+    const exported = [`silo info: Generated env file at ${path.join(realpathSync(root), ".localnet.env")}`, "silo info: Wrote lockfile"];
+    const up = Bun.spawn([...command, "up", `progress-${startup}`], { cwd: root, env, detached: true, stdout: "pipe", stderr: "pipe", timeout: 25_000 });
+    const output = new Response(up.stdout).text();
+    const errors = new Response(up.stderr).text();
+    try {
+      await waitFor(() => existsSync(path.join(root, "ready")) || up.exitCode !== null);
+      if (up.exitCode !== null) throw new Error(`up exited early: ${await output}\n${await errors}`);
+      if (startup === "interrupted") {
+        process.kill(-up.pid, "SIGINT");
+        expect(await up.exited).toBe(130);
+      }
+      const down = Bun.spawn([...command, "down"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 25_000 });
+      const [downExit, downOutput, downErrors] = await Promise.all([down.exited, new Response(down.stdout).text(), new Response(down.stderr).text()]);
+      expect(downExit, downErrors).toBe(0);
+      const stopped = startup === "interrupted" ? "No owned processes were running" : "Stopped";
+      expect(progress(downOutput)).toEqual([...exported, `silo info: ${stopped}; allocation remains reserved until down --clean.`]);
+      expect(await up.exited).toBe(startup === "interrupted" ? 130 : 0);
+      expect(progress(await output).filter(line => exported.includes(line))).toEqual(exported);
+      const clean = Bun.spawn([...command, "down", "--clean", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 25_000 });
+      expect(await clean.exited).toBe(0);
+    } finally {
+      if (up.exitCode === null && up.signalCode === null) process.kill(-up.pid, "SIGKILL");
+      await up.exited;
+      await errors;
+    }
+  }, 45_000);
+}
