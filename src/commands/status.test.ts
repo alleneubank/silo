@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { observedLaunch } from "./status";
-import { LaunchSchema } from "../core/lease_types";
+import { observedLaunch, resourceLine } from "./status";
+import { BackendReceiptSchema, LaunchSchema } from "../core/lease_types";
 import type { ExecutorCompletion } from "../core/lease_types";
 import { processAbsent } from "../core/lease_store";
 
@@ -43,4 +43,14 @@ test("a durable completion can precede process-group disappearance", () => {
 test("an ungranted plan has no observable process identity", () => {
   const launch = LaunchSchema.parse({ ...grant(process.pid), phase: "planned", supervisorPid: null, supervisorIdentity: null, leaderPid: null, groupId: null });
   expect(observedLaunch(launch, null)).toEqual({ launchId: launch.id, state: "unconfirmed", groupsAbsent: false, completion: null });
+});
+
+test("text status tells a deleted receipt from an active one with the same name", () => {
+  const receipt = BackendReceiptSchema.parse({ kind: "volume", authority: "observed", source: "k3d", name: "k3d-localnet-guest1-images", id: "k3d-localnet-guest1-images", createdAt: "2026-11-09T00:00:00Z", labels: {} });
+  const replacement = { ...receipt, createdAt: "2026-11-09T00:05:00Z" };
+  const deleted = resourceLine({ ...receipt, deleted: true });
+  const active = resourceLine({ ...replacement, deleted: false });
+  expect(deleted).toContain("k3d-localnet-guest1-images");
+  expect(deleted).toMatch(/\bdeleted\b/);
+  expect(active).not.toMatch(/\bdeleted\b/);
 });
