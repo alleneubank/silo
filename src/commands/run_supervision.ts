@@ -1,5 +1,5 @@
 import { drainWindowMs, startRunGate, type RunGate } from "../core/owned_command";
-import { probeIdentity, probeProcess, type IdentityProbe } from "../core/process_identity";
+import { probeProcess, readIdentity } from "../core/process_identity";
 import { OperationInterrupts } from "../utils/interrupt";
 import { logger } from "../utils/logger";
 import { observe, raceOperations, type Cancellable } from "../utils/timeout";
@@ -10,9 +10,8 @@ const POLL_MS_MAX = 1000;
 const KILL_SETTLE_MS = 5000;
 /** The report's own output window plus margin; see startRunGate. */
 const REPORT_BUDGET_MS = 10_000;
-/** Bound on one `ps` read of the executor's identity, and how many reads an unknown answer gets. */
+/** Bound on one `ps` read of the executor's identity. */
 const PROBE_TIMEOUT_MS = 5000;
-const PROBE_ATTEMPTS = 3;
 /** How often a running command's executor is checked for having exited unreaped. */
 const EXECUTOR_IDENTITY_POLL_MS = 5000;
 
@@ -79,15 +78,6 @@ const aborted = (signal: AbortSignal): Cancellable<"interrupt"> => {
   return { result, cancel: () => signal.removeEventListener("abort", listener) };
 };
 
-/** Reads `pid`'s identity, retrying an unknown answer within a fixed number of bounded reads. */
-const readIdentity = async (pid: number): Promise<IdentityProbe> => {
-  for (let attempt = 1; ; attempt += 1) {
-    const probe = await probeIdentity(pid, PROBE_TIMEOUT_MS);
-    if (probe.kind !== "unknown" || attempt >= PROBE_ATTEMPTS) return probe;
-    await Bun.sleep(POLL_MS_MIN * attempt);
-  }
-};
-
 /**
  * Runs one Janitor-supervised group until the first of: Janitor exits, the
  * executor exits, the deadline passes, or an interrupt arrives. Deadline and
@@ -105,11 +95,12 @@ export const supervise = async (
 
 const watch = async (running: RunGate, gate: RunGateLaunch, deadline: Deadline | null, commandRecorded: () => boolean): Promise<Supervised> => {
   const { leaderPid, groupId } = running.identity;
-  const recorded = await readIdentity(leaderPid);
+  // Read before the grant, while the executor cannot yet have run the command.
+  const recorded = running.leader;
   const groupAbsent = () => probeProcess(-groupId) === "absent";
   const executor = async (): Promise<Executor> => {
     if (recorded.kind !== "present") return recorded.kind === "absent" ? "gone" : "unknown";
-    const now = await readIdentity(leaderPid);
+    const now = await readIdentity(leaderPid, PROBE_TIMEOUT_MS);
     if (now.kind === "unknown") return "unknown";
     // An exited executor that Janitor has not reaped shows a different identity.
     return now.kind === "present" && now.identity === recorded.identity ? "recorded" : "gone";
