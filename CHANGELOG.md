@@ -1,10 +1,11 @@
 # @0xbigboss/silo
 
-## Unreleased
+## 1.4.2
 
-- Add `silo release <id>` to free an unused project lease after its root
-  is deleted. Find the project ID with `silo status --list`. A present root,
-  a live holder, or unresolved cleanup keeps the lease.
+### Patch Changes
+
+- 96f2201: Bundles Janitor 0.3.2, so `silo run` no longer fails with RUN_STOP_INCOMPLETE after a successful task on busy Macs.
+- 1816063: Release a stranded project lease with `silo release <id>` after its root is deleted and its processes and resources are gone. Find the project ID with `silo status --list`.
 
 ## 1.4.1
 
