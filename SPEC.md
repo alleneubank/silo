@@ -196,11 +196,13 @@ IPv6 and non-loopback listeners. Separate accounts remain outside the allocation
 domain. Checks: `src/core/ports.test.ts`, “checkPortListenerAbsent (integration)”,
 and `src/core/lease_store.test.ts`, declared-listener and connected-UDP cases.
 
-REQ-CLEANUP-011: an observation error, malformed or incomplete record, unknown state,
-failed or warning-bearing command, empty macOS listing, more than 1 MiB per
-table/listing, or a 30-second timeout per complete observation refuses before
-claims or snapshots are released. Unsupported platforms refuse. This is an observation, not a socket
-reservation: the accepted later-bind race remains. Allocation keeps its native
+REQ-CLEANUP-011: Linux requires a complete, valid read of the applicable
+socket tables within the existing 30-second observation timeout. A listener on
+a declared port, an observation error, a malformed or incomplete record, an
+unknown state, or a timeout refuses before claims or snapshots are released.
+macOS also refuses a failed or warning-bearing command, an empty listing, or
+a listing over 1 MiB. Unsupported platforms refuse. The observation does not
+reserve sockets, so the later-bind race remains. Allocation keeps its native
 bind availability check. Checks: `src/core/socket_listeners.test.ts` and
 `src/core/lease_store.test.ts`, “retains claims and snapshots” cases.
 
