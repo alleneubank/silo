@@ -1,6 +1,6 @@
 {
   "name": "@alleneubank/silo",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "Isolated local development environments for Tilt and k3d.",
   "author": "0xbigboss <allen@unrulysystems.com>",
   "type": "module",
