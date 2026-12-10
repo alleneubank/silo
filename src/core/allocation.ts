@@ -47,9 +47,15 @@ const fileTargets = (owner: ProjectOperation, config: ResolvedConfig, allocation
  * with --force may be replaced.
  */
 export const replacementRefusal = (current: { name: string; phase: LifecyclePhase; live: boolean }, force: boolean): SiloError | null => {
-  const occupied = current.live || current.phase === "running" || current.phase === "retained" || current.phase === "cleanup-required";
-  if (occupied) {
+  const occupation = current.live || current.phase === "running" ? "is running"
+    : current.phase === "retained" ? "still holds resources from its last run"
+    : current.phase === "cleanup-required" ? "needs cleanup"
+    : null;
+  if (occupation && force) {
     return new SiloError("ALREADY_RUNNING: --force cannot disown or retarget a live, retained or uncertain generation. Run down and reconcile first; parallel stacks need separate roots and names.", "ALREADY_RUNNING");
+  }
+  if (occupation) {
+    return new SiloError(`ALREADY_RUNNING: instance "${current.name}" ${occupation} and this request changes its name, profile or config. Run down and reconcile first; parallel stacks need separate roots and names.`, "ALREADY_RUNNING");
   }
   if (!force) return new SiloError("CONFIG_CHANGED: stop/reconcile, then use --force for a stopped generation or clean before changing output paths", "CONFIG_CHANGED");
   return null;
