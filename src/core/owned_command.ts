@@ -180,13 +180,12 @@ export const startImageCacheCreation = (owner: ProjectOperation, timeoutMs: numb
   return startPlannedCommand(owner, intent, { kind: intent.kind, effect: "create", timeoutMs });
 };
 
+/** Runs the granted deletion and records its durable result; the caller decides what a failure means. */
 export const runImageCacheDeletion = async (owner: ProjectOperation, capability: CacheDeletionCapability, timeoutMs: number): Promise<OwnedCommandResult> => {
   const intent = owner.planImageCacheDeletion(capability);
   const result = await (await startPlannedCommand(owner, intent, { kind: intent.kind, effect: "delete", timeoutMs })).exited;
   const launch = owner.recordCommandResult(result.launch);
-  const completed = { ...result, launch, exitCode: launch.exitCode ?? result.exitCode };
-  if (completed.exitCode !== 0) throw new SiloError(`CLEANUP_REQUIRED: ${intent.kind} failed; receipts and claims retained. ${completed.stderr.slice(-4096)}`, "CLEANUP_REQUIRED");
-  return completed;
+  return { ...result, launch, exitCode: launch.exitCode ?? result.exitCode };
 };
 
 /** The executor group a gate reported and the parent verified, before any grant. */
