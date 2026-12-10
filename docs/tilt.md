@@ -53,7 +53,7 @@ that object. See the [Tilt API reference](https://docs.tilt.dev/api.html#api.doc
 ## Startup
 
 `silo up` starts Tilt in the foreground under
-[Janitor](https://github.com/alleneubank/janitor) 0.3.2, which ships inside
+[Janitor](https://github.com/alleneubank/janitor) 0.3.3, which ships inside
 silo (`<janitor>` below is its copy under `~/.silo/janitor/`):
 
 ```sh
