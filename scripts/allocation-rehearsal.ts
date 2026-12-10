@@ -323,15 +323,15 @@ async function backend() {
   assert.deepEqual(readFileSync(kubeconfig), kubeconfigBefore);
   await silo(p, ["down", "--clean"]);
   assert(!existsSync(kubeconfig));
-  assert.equal((await silo(p, ["status"])).project?.allocation, null);
+  assert.equal((await silo(p, ["status"])).project, null);
   await silo(p, ["env", name(p), "--force"]);
   const disabled = await state(p);
   assert.equal(disabled.allocation!.state.identity.kubeconfigPath, undefined);
   assert(!disabled.claims.some(c => c.domain === "file-target" && c.resource === kubeconfigClaim));
   await silo(p, ["down", "--clean"]);
   const final = (await silo(p, ["status"])).project;
-  assert.equal(final?.allocation, null); assert.deepEqual(final?.claims, []);
-  log({ scenario: "k3d enabled-to-disabled refuses role removal until recorded kubeconfig cleanup", kubeconfig, snapshotSha256: createHash("sha256").update(kubeconfigBefore).digest("hex"), generation: stopped.generation, refusedGeneration: refused.generation, finalClaims: final?.claims, pass: true });
+  assert.equal(final, null);
+  log({ scenario: "k3d enabled-to-disabled refuses role removal until recorded kubeconfig cleanup", kubeconfig, snapshotSha256: createHash("sha256").update(kubeconfigBefore).digest("hex"), generation: stopped.generation, refusedGeneration: refused.generation, finalProject: final, pass: true });
   writeFileSync(path.join(p, "silo.toml"), clusterConfig);
   for (const receipt of made.resources) {
     const result = await command(root, ["docker", receipt.kind, "inspect", receipt.kind === "volume" ? receipt.name : receipt.id]); assert.notEqual(result.code, 0);
@@ -1255,9 +1255,10 @@ const proc=Bun.spawn([process.env.CACHE_BARRIER_DOCKER,...args],{stdin:'ignore',
       recordResource(`race fixture replacement cache ${receipt.name} token=${token}; fixture-owner exact-snapshot teardown if preserved\n`);
     } finally { writeFileSync(release, "release"); }
     const result = await pending;
+    const response = ResultSchema.parse(JSON.parse(result.stdout));
     assert(replacement);
     if (boundary === "before-inspect") {
-      assert.notEqual(result.code, 0); assert.equal(JSON.parse(result.stdout).code, "CLEANUP_REQUIRED");
+      assert.notEqual(result.code, 0); assert.equal(response.code, "CLEANUP_REQUIRED");
       assert.deepEqual(await fixtureSnapshot("volume", receipt.name), replacement);
       assert.deepEqual((await state(p)).claims, made.claims);
       await docker(["volume", "rm", receipt.name]); cleanupObjects.pop();
@@ -1266,7 +1267,7 @@ const proc=Bun.spawn([process.env.CACHE_BARRIER_DOCKER,...args],{stdin:'ignore',
     } else {
       assert.equal(result.code, 0, result.stdout + result.stderr);
       assert.notEqual((await command(p, ["docker", "volume", "inspect", receipt.name])).code, 0); cleanupObjects.pop();
-      assert.deepEqual(JSON.parse(result.stdout).project.claims, []);
+      assert.equal(response.project, null);
       log({ scenario: "external replacement after final inspect can be removed by Docker's name-addressed API", boundary,
         replacementDeleted: true, atomicReplacementProtection: false, disposition: "permanent external-API atomicity limitation explicitly accepted by approved plan r2; not an isolation pass" });
     }
