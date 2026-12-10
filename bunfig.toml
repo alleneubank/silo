@@ -1,0 +1,2 @@
+[test]
+preload = ["./src/core/fixtures/test_account.ts"]
