@@ -54,10 +54,10 @@ outside the allocation domain. A successful nonempty listing is required.
 Cleanup observes each declared port once, serially, with a maximum of
 `SOCKET_TABLE_TIMEOUT_MS` (30,000 ms) per observation. Execution errors,
 warnings, missing fields, unknown states, malformed or incomplete output,
-output over 1 MiB, and an observation that does not finish within that bound
-refuse cleanup and replacement before ownership is released. Linux observations
-use the same size and time bounds. A single missing IPv6 table refuses; both
-missing IPv6 tables also refuse when `/proc/sys/net/ipv6` exists or cannot be
+and observations that exceed the time limit refuse cleanup and replacement
+before ownership is released. macOS also refuses listings over 1 MiB. Linux
+requires complete table reads within the same time limit. A single missing IPv6
+table refuses. Both missing IPv6 tables also refuse when `/proc/sys/net/ipv6` exists or cannot be
 observed. Both missing tables are accepted when that sysctl directory is absent,
 indicating a kernel without IPv6. Unsupported platforms refuse the proof. A
 successful empty macOS listing refuses the proof as well.

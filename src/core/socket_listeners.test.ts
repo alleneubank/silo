@@ -4,12 +4,16 @@ import { createListenerProbe } from "./socket_listeners";
 const HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n";
 const ROW = "   0: 0100007F:C350 00000000:0000 0A 00000000:00000000 00:00000000 00000000 501 0 1234\n";
 const absent = () => Object.assign(new Error("missing observation"), { code: "ENOENT" });
+// Streams like the kernel's seq_file: rows may straddle chunk boundaries.
+async function* chunks(text: string) {
+  for (let start = 0; start < text.length; start += 4096) yield text.slice(start, start + 4096);
+}
 const linux = (overrides: Record<string, string | Error> = {}, ipv6Available = true) => createListenerProbe({
   platform: "linux",
-  readText: async file => {
+  readTable: async function* (file) {
     const value = overrides[file] ?? HEADER;
     if (value instanceof Error) throw value;
-    return value;
+    yield* chunks(value);
   },
   exists: async () => ipv6Available,
 });
@@ -17,7 +21,7 @@ const linux = (overrides: Record<string, string | Error> = {}, ipv6Available = t
 describe("Linux listener observation", () => {
   test("a hung table read refuses at the observation deadline", async () => {
     const probe = createListenerProbe({
-      platform: "linux", readText: () => new Promise(() => {}), exists: async () => true,
+      platform: "linux", readTable: async function* () { yield* chunks(await new Promise<string>(() => {})); }, exists: async () => true,
     }, 25);
     await expect(probe(50000)).rejects.toThrow("Timed out after 25ms");
   }, 60_000);
@@ -25,9 +29,9 @@ describe("Linux listener observation", () => {
   for (const listening of [false, true]) test(`a slow complete observation preserves ${listening ? "presence" : "absence"}`, async () => {
     const probe = createListenerProbe({
       platform: "linux",
-      readText: async file => {
+      readTable: async function* (file) {
         await Bun.sleep(2200);
-        return HEADER + (listening && file === "/proc/net/tcp" ? ROW : "");
+        yield* chunks(HEADER + (listening && file === "/proc/net/tcp" ? ROW : ""));
       },
       exists: async () => true,
     });
@@ -72,7 +76,7 @@ describe("Linux listener observation", () => {
   test("read errors and failed IPv6 availability observations propagate", async () => {
     await expect(linux({ "/proc/net/tcp": new Error("permission denied") })(50000)).rejects.toThrow("permission denied");
     const probe = createListenerProbe({
-      platform: "linux", readText: async file => { if (file.endsWith("6")) throw absent(); return HEADER; },
+      platform: "linux", readTable: async function* (file) { if (file.endsWith("6")) throw absent(); yield HEADER; },
       exists: async () => { throw new Error("sysctl observation failed"); },
     });
     await expect(probe(50000)).rejects.toThrow("sysctl observation failed");
@@ -86,6 +90,47 @@ describe("Linux listener observation", () => {
     ROW.trimEnd(),
   ]) test(`malformed row refuses: ${JSON.stringify(row.trim())}`, async () => {
     await expect(linux({ "/proc/net/tcp": HEADER + row })(50000)).rejects.toThrow("Cannot prove listener absence");
+  });
+
+  // A busy shared host: tens of thousands of other tenants' connections on
+  // unrelated ports, far beyond 1 MiB (issue #78).
+  const busy = (tail = "") => {
+    const rows = Array.from({ length: 30_000 }, (_, slot) =>
+      ROW.replace("   0:", `${String(slot).padStart(5)}:`).replace("C350", "1F90").replace(" 0A ", slot % 2 ? " 01 " : " 06 "));
+    const table = HEADER + rows.join("") + tail;
+    expect(table.length).toBeGreaterThan(2 * 1024 * 1024);
+    return table;
+  };
+
+  test("a busy table larger than 1 MiB with no listener on the port proves absence", async () => {
+    expect(await linux({ "/proc/net/tcp": busy(), "/proc/net/tcp6": HEADER })(50000)).toBe(true);
+  });
+
+  test("a busy table larger than 1 MiB with a listener on the port refuses", async () => {
+    expect(await linux({ "/proc/net/tcp": busy(ROW.replace("   0:", "30000:")) })(50000)).toBe(false);
+  });
+
+  test("a truncated busy table refuses", async () => {
+    const table = busy();
+    await expect(linux({ "/proc/net/tcp": table.slice(0, -40) })(50000)).rejects.toThrow("Cannot prove listener absence");
+  });
+
+  test("a read that fails partway through a busy table refuses", async () => {
+    const probe = createListenerProbe({
+      platform: "linux",
+      readTable: async function* (file) {
+        if (file !== "/proc/net/tcp") { yield HEADER; return; }
+        yield busy().slice(0, 1024 * 1024);
+        throw new Error("read failed partway");
+      },
+      exists: async () => true,
+    });
+    await expect(probe(50000)).rejects.toThrow("read failed partway");
+  });
+
+  test("an empty table and an unterminated row refuse", async () => {
+    await expect(linux({ "/proc/net/tcp": "" })(50000)).rejects.toThrow("incomplete table");
+    await expect(linux({ "/proc/net/tcp": HEADER + "0".repeat(8192) })(50000)).rejects.toThrow("oversized row");
   });
 
   test("an unexpected header and an incomplete IPv6 row refuse", async () => {
