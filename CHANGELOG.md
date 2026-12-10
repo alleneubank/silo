@@ -1,5 +1,18 @@
 # @0xbigboss/silo
 
+## 1.4.3
+
+### Patch Changes
+
+- 0eac6de: A run waiting for a slot no longer fails with ACCOUNT_UNAVAILABLE when directory services briefly answer without the account. silo resolves the account home once per process instead of on every poll, and asks again twice (after 100 ms and 400 ms) when an answer is missing. An answer that stays missing, an ambiguous answer, or a failed query still refuses.
+- d23f7c7: `silo up` and `silo env` with a different name, profile or config while the instance is still running, retained or awaiting cleanup now name the instance and its state instead of blaming a `--force` flag the user did not pass. With `--force`, the message is unchanged. The `ALREADY_RUNNING` code is unchanged.
+- 742eb5e: `down --delete-cluster --clean` now reports a container that still uses the owned image cache in one message that names the container and says to resolve it with its owner, then rerun the command. The JSON message no longer ends in a newline, and `status` no longer suggests plain `down` while the cache deletion is refused.
+- f674281: `silo down` no longer says it stopped anything when no owned process was running, such as after a startup interrupted before Tilt launched. `silo up` reports the env file and lockfile once instead of three times.
+- 5147677: `silo run --timeout` no longer reports a timeout (exit 124) for a command that exited before its deadline while a process it left behind was still draining. silo now records the executor's start identity before granting it the command, so an executor that has already exited is never taken for the running command.
+- 98b7dbc: `up`, `ci` and `down` treat SIGHUP, which closing the terminal sends, like SIGINT and SIGTERM: they report `interrupted by SIGHUP`, record cleanup-required, and exit 129. `silo run` keeps SIGHUP's default behavior.
+- 9a8a63f: Text `silo status` marks deleted resource receipts with `; deleted`, so an old receipt and its same-name replacement are distinguishable without `--json`. JSON output is unchanged.
+- a803620: `down --clean` and `up --force` no longer refuse with "Cannot prove listener absence: tcp: incomplete or oversized table" on busy Linux hosts whose `/proc/net/tcp` or `/proc/net/tcp6` exceeds 1 MiB. Silo now streams each socket table row by row instead of reading it whole under a 1 MiB cap; every row is still validated, and a table that ends mid-row or fails to read still refuses.
+
 ## 1.4.2
 
 ### Patch Changes
