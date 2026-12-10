@@ -1,7 +1,17 @@
 import { SiloError } from "./errors";
 import { AsyncLocalStorage } from "node:async_hooks";
 
-export type InterruptSignal = "SIGINT" | "SIGTERM";
+/** Each interrupt's exit status: 128 plus the signal number, as a shell reports it. */
+export const INTERRUPT_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
+export type InterruptSignal = keyof typeof INTERRUPT_EXIT_CODES;
+
+/** Signals that interrupt up, ci and down. Closing their terminal sends SIGHUP. */
+export const LIFECYCLE_INTERRUPTS: readonly InterruptSignal[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+/** `silo run` leaves SIGHUP at its default: silo exits and Janitor's watch drains the group. */
+export const RUN_INTERRUPTS: readonly InterruptSignal[] = ["SIGINT", "SIGTERM"];
+
+export const isInterruptSignal = (value: unknown): value is InterruptSignal =>
+  typeof value === "string" && Object.hasOwn(INTERRUPT_EXIT_CODES, value);
 
 type InterruptionTarget = {
   storePath: string;
@@ -23,12 +33,11 @@ export class OperationInterrupts {
   readonly signal = this.controller.signal;
   private target: InterruptionTarget | undefined;
   private recordFailure: unknown;
-  private readonly onInt = () => this.interrupt("SIGINT");
-  private readonly onTerm = () => this.interrupt("SIGTERM");
+  private readonly handlers: ReadonlyMap<InterruptSignal, () => void>;
 
-  constructor(private readonly command: string) {
-    process.on("SIGINT", this.onInt);
-    process.on("SIGTERM", this.onTerm);
+  constructor(private readonly command: string, signals: readonly InterruptSignal[]) {
+    this.handlers = new Map(signals.map(signal => [signal, () => this.interrupt(signal)]));
+    for (const [signal, handler] of this.handlers) process.on(signal, handler);
   }
 
   static current(): OperationInterrupts | undefined { return this.scope.getStore(); }
@@ -71,8 +80,7 @@ export class OperationInterrupts {
   }
 
   close(): void {
-    process.off("SIGINT", this.onInt);
-    process.off("SIGTERM", this.onTerm);
+    for (const [signal, handler] of this.handlers) process.off(signal, handler);
   }
 }
 
