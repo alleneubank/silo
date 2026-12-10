@@ -113,7 +113,7 @@ When silo launches child processes (Tilt, hooks, k3d, kubectl), it injects:
 ## Process supervision
 
 All mutating tools use durable gated groups under
-[Janitor](https://github.com/alleneubank/janitor) 0.3.2, a process-group
+[Janitor](https://github.com/alleneubank/janitor) 0.3.3, a process-group
 supervisor that ships inside silo (no separate install), with `--pgroup-only`;
 `silo run` also ends descendants that left its group.
 Owner loss drains the recorded group; uncertain effects retain ownership.

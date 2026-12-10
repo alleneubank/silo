@@ -181,7 +181,7 @@ arguments and profile names. `--config` selects the project through the
 config's directory. `silo init` refuses an existing config.
 
 `LAUNCH_FAILED` includes the supervisor's exit status and diagnostic when it
-exits before the grant handshake. silo runs its own Janitor 0.3.2 and never
+exits before the grant handshake. silo runs its own Janitor 0.3.3 and never
 looks for `janitor` on PATH. On first use it copies that binary to
 `~/.silo/janitor/<version>-<digest>/janitor` in the account's home; a
 `LAUNCH_FAILED` naming that path means the copy could not be written there.
