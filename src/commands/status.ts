@@ -165,8 +165,9 @@ const logSlots = ({ list: slots, problem }: SlotSection): void => {
   if (hostFile) logger.info(`Host caps: ${hostFile}`);
 };
 
+/** A tombstone stays listed as history; an active receipt is not a fresh presence check. */
 export const resourceLine = (resource: ProjectInspection["resources"][number]): string =>
-  `Resource: ${resource.kind}/${resource.name} (${resource.id}), ${resource.createdAt}`;
+  `Resource: ${resource.kind}/${resource.name} (${resource.id}), ${resource.createdAt}${resource.deleted ? "; deleted" : ""}`;
 
 export const status = async (options: { config: string }): Promise<void> => {
   const { project, launchStatus, cleanupRequired, operationOwnerAbsent, slots } = readStatus(options.config);
