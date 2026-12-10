@@ -19,6 +19,7 @@ let storePath: string;
 let hostFile: string;
 let caller: string;
 let fakeJanitor: string;
+let slowIdentity: string;
 
 beforeAll(async () => {
   // silo records resolved project roots; macOS TMPDIR sits behind the /var symlink.
@@ -55,6 +56,13 @@ process.exit(await child.exited);
 `);
   fakeJanitor = path.join(fakeDir, "janitor");
   writeFileSync(fakeJanitor, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fake)} "$@"\n`, { mode: 0o755 });
+  // A `ps` whose start-identity reads (the only ones asking for lstart) answer
+  // late, as on a busy host; other reads stay prompt.
+  slowIdentity = path.join(base, "slow-identity");
+  mkdirSync(slowIdentity);
+  const ps = Bun.which("ps");
+  if (ps === null) throw new Error("ps is not on PATH");
+  writeFileSync(path.join(slowIdentity, "ps"), `#!/bin/sh\ncase "$*" in *lstart*) sleep 0.4 ;; esac\nexec ${JSON.stringify(ps)} "$@"\n`, { mode: 0o755 });
 }, 60_000);
 
 afterAll(() => { if (base) rmSync(base, { recursive: true }); });
@@ -247,7 +255,11 @@ test("--timeout also ends a descendant that left the group with setsid", async (
 test("a command whose own process exits before the deadline is not timed out while a straggler drains", async () => {
   const root = bareDirectory();
   const straggler = `${recordGroup("group")}; sh -c 'trap "" TERM; exec sleep 600' & exit 0`;
-  const result = await runCli(root, ["run", "--timeout", "1s", "--kill-after", "3s", "--json", "--", "sh", "-c", straggler]);
+  // Slow identity reads let the executor exit, unreaped while Janitor drains
+  // the straggler, before silo could read its identity after the grant. The
+  // deadline then lands inside the drain.
+  const running = start(root, ["run", "--timeout", "3s", "--kill-after", "5s", "--json", "--", "sh", "-c", straggler], { PATH: `${slowIdentity}:${bin}:${process.env.PATH}` });
+  const result = await settle(running, "run with a draining straggler");
   expect(result.exitCode).toBe(0);
   expect(JSON.parse(result.stdout)).toMatchObject({ run: { exitCode: 0, timedOut: false } });
   expect(result.stderr).not.toContain("reached");

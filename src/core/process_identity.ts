@@ -39,7 +39,7 @@ export type IdentityProbe = { kind: "present"; identity: string } | { kind: "abs
  * cannot end the read and pass for the process being gone. Absence is only
  * ever ESRCH.
  */
-export const probeIdentity = async (pid: number, timeoutMs: number): Promise<IdentityProbe> => {
+const probeIdentity = async (pid: number, timeoutMs: number): Promise<IdentityProbe> => {
   if (probeProcess(pid) === "absent") return { kind: "absent" };
   let value = "";
   try {
@@ -50,6 +50,23 @@ export const probeIdentity = async (pid: number, timeoutMs: number): Promise<Ide
   }
   if (value.length > 0) return { kind: "present", identity: value };
   return probeProcess(pid) === "absent" ? { kind: "absent" } : { kind: "unknown" };
+};
+
+const IDENTITY_READ_ATTEMPTS = 3;
+const IDENTITY_RETRY_MS = 50;
+
+/**
+ * Reads `pid`'s identity, retrying an unknown answer within a fixed number of
+ * reads, each bounded by `timeoutMs` and all by `deadlineMs` when given.
+ */
+export const readIdentity = async (pid: number, timeoutMs: number, deadlineMs = Number.POSITIVE_INFINITY): Promise<IdentityProbe> => {
+  for (let attempt = 1; ; attempt += 1) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) return { kind: "unknown" };
+    const probe = await probeIdentity(pid, Math.min(timeoutMs, remaining));
+    if (probe.kind !== "unknown" || attempt >= IDENTITY_READ_ATTEMPTS) return probe;
+    await Bun.sleep(IDENTITY_RETRY_MS * attempt);
+  }
 };
 
 export type Liveness = "absent" | "live" | "unknown";

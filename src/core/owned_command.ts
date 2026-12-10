@@ -1,6 +1,6 @@
 import { ProjectOperation, processAbsent, type CacheDeletionCapability, type CompletionKey } from "./lease_store";
 import type { DockerDeletionTarget, ExecutorCompletion, Launch } from "./lease_types";
-import { processIdentity } from "./process_identity";
+import { processIdentity, readIdentity, type IdentityProbe } from "./process_identity";
 import { SiloError } from "../utils/errors";
 import { withTimeout, observe, raceOperations, type Cancellable } from "../utils/timeout";
 import { sleep } from "../utils/sleep";
@@ -229,6 +229,12 @@ type RunningGate<Fact> = { identity: GateIdentity; exited: Promise<GateResult<Fa
 type OpenGate = {
   proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
   identity: GateIdentity;
+  /**
+   * The executor's identity read before its grant, while it can only be
+   * waiting for that grant. A later read that differs means it exited, even
+   * while its supervisor has not reaped it.
+   */
+  leader: IdentityProbe;
   stdout: Cancellable<string>;
   stderr: Cancellable<string>;
   /** The supervisor's exit status and both output streams. */
@@ -279,7 +285,10 @@ const openGate = async (gate: GateLaunch): Promise<OpenGate> => {
     if (parts?.[1] !== gate.id || !Number.isSafeInteger(leaderPid) || leaderPid <= 1 || groupId !== leaderPid) {
       throw new SiloError("Launch gate did not report its actual group leader", "LAUNCH_FAILED");
     }
-    const supervisor = await supervisorIdentity(proc.pid, startupRemaining());
+    // Concurrent, so the executor's read adds no time to the startup budget.
+    const [supervisor, leader] = await Promise.all([
+      supervisorIdentity(proc.pid, startupRemaining()), readIdentity(leaderPid, startupRemaining(), startupDeadline),
+    ]);
     if (!supervisor?.includes(gate.id)) throw new SiloError("Cannot verify launch supervisor", "LAUNCH_FAILED");
     startupRemaining();
     gate.signal?.throwIfAborted();
@@ -288,7 +297,7 @@ const openGate = async (gate: GateLaunch): Promise<OpenGate> => {
     proc.stdin.end();
     stdout = drain(stdoutReader, gate.capture, gate.output);
     const finished = Promise.all([proc.exited, stdout.result, stderr.result]);
-    return { proc, identity, stdout, stderr, finished, signalSupervisor, stopAndDrain, stopTimeoutMs };
+    return { proc, identity, leader, stdout, stderr, finished, signalSupervisor, stopAndDrain, stopTimeoutMs };
   } catch (error) {
     proc.stdin.end();
     await stopAndDrain();
@@ -343,6 +352,8 @@ const REPORT_WINDOW_MS = 5000;
  */
 export type RunGate = {
   identity: GateIdentity;
+  /** The executor's identity before its grant; see OpenGate. */
+  leader: IdentityProbe;
   supervisorEnd: Promise<SupervisorEnd>;
   /** The supervisor's exit status and the command's output. */
   report: Promise<{ exitCode: number; stderr: string }>;
@@ -353,7 +364,7 @@ export type RunGate = {
 };
 
 export const startRunGate = async (gate: Omit<GateLaunch, "timeoutMs">): Promise<RunGate> => {
-  const { proc, identity, stdout, stderr, finished, signalSupervisor } = await openGate({ ...gate, timeoutMs: null });
+  const { proc, identity, leader, stdout, stderr, finished, signalSupervisor } = await openGate({ ...gate, timeoutMs: null });
   const supervisorEnd = proc.exited.then((): SupervisorEnd => ({ code: proc.exitCode, signal: proc.signalCode }));
   const report = proc.exited.then(async exitCode => {
     // A descendant that escaped the group may still hold the inherited pipes.
@@ -361,7 +372,7 @@ export const startRunGate = async (gate: Omit<GateLaunch, "timeoutMs">): Promise
     const [, , stderrText] = await finished;
     return { exitCode, stderr: stderrText };
   });
-  return { identity, supervisorEnd, report, stop: () => signalSupervisor("SIGTERM"), kill: () => signalSupervisor("SIGKILL") };
+  return { identity, leader, supervisorEnd, report, stop: () => signalSupervisor("SIGTERM"), kill: () => signalSupervisor("SIGKILL") };
 };
 
 const startPlannedCommand = async (owner: ProjectOperation, intent: Extract<Launch, { phase: "planned" }>, options: CommandOptions): Promise<RunningCommand> => {
