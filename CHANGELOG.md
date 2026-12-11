@@ -1,5 +1,12 @@
 # @0xbigboss/silo
 
+## 1.4.4
+
+### Patch Changes
+
+- b4efe55: Bundles Janitor 0.3.3, so `silo run --timeout` on Linux still ends a descendant that left the command's process group when one `/proc` entry answers without an inode. Janitor 0.3.2 lost its whole descendant snapshot in that case and drained only the original group.
+- 1523a28: `silo run`: when Janitor is lost after the command's executor exited, the run now waits (up to 5 seconds) for the orphaned executor to be reaped before naming the reason, so a group with no remaining member reports `supervisor-lost` instead of sometimes `leader-exited`.
+
 ## 1.4.3
 
 ### Patch Changes
