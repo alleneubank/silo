@@ -10,7 +10,7 @@ outside it. Silo does not create a private runtime, network daemon or proxy.
 ## Atomic allocation
 
 The authoritative store is `<native-account-home>/.silo/leases.sqlite`,
-independent of invoking `HOME`. The qualified Bun 1.4.4 runtime was observed
+independent of invoking `HOME`. The qualified Bun 1.4.5 runtime was observed
 to make `os.userInfo().homedir` follow HOME, contrary to its documented API;
 the implementation queries `getent passwd <effective-uid>` on Linux and
 `dscacheutil -q user -a uid <effective-uid>` on macOS, refusing missing or
@@ -613,7 +613,7 @@ refuse; non-colliding peer resources remain untouched.
 
 ## Configuration and distribution
 
-The supported runtime is pinned Bun 1.4.4 (SQLite 3.53.4 in the Linux artifact)
+The supported runtime is pinned Bun 1.4.5 (SQLite 3.54.1 in the Linux artifact)
 and Janitor 0.3.3 with process-group-only supervision. The package distributes
 `dist/cli.js`, built with `bun build --target=bun`, plus bundled docs, skill
 and Tilt extension. The same built entrypoint executes gated children.
