@@ -19,13 +19,13 @@ export TMPDIR="$PWD/../silo-allocation-macos-tmp"
 mkdir -p "$TMPDIR/fixtures" "$TMPDIR/legacy/0.9.0" "$TMPDIR/legacy/0.5.9"
 # Select native installations before invoking Bun, including from fixture roots.
 # These are the paths qualified on pixelproton; adjust for another installation.
-native_bun_dir="$HOME/.local/share/mise/installs/bun/1.4.4/bin"
+native_bun_dir="$HOME/.local/share/mise/installs/bun/1.4.5/bin"
 native_janitor_dir="$HOME/.local/share/mise/installs/github-alleneubank-janitor/0.3.1"
 test -x "$native_bun_dir/bun" && test -x "$native_janitor_dir/janitor"
 export PATH="$native_bun_dir:$native_janitor_dir:$PATH"
 # An inherited shell function can shadow PATH. This changes only this shell.
 unset -f bun 2>/dev/null || true
-bun --version                    # exactly 1.4.4
+bun --version                    # exactly 1.4.5
 janitor version                  # 0.3.1; help must offer --pgroup-only
 janitor --help
 sw_vers
@@ -50,7 +50,7 @@ shasum -a 256 dist/cli.js
 
 Record exact tool versions and the filesystem identity/case behavior; different
 k3d/Tilt versions are a qualification input, not an automatic pass. Bun uses
-native account lookup because 1.4.4's `os.userInfo().homedir` was observed to
+native account lookup because 1.4.5's `os.userInfo().homedir` was observed to
 follow HOME on Linux. Confirm the regression under macOS:
 
 ```sh
