@@ -1,5 +1,11 @@
 # @0xbigboss/silo
 
+## 1.4.5
+
+### Patch Changes
+
+- 7618209: Qualifies and pins Bun 1.4.5 as the supported runtime (SQLite 3.54.1 in the Linux artifact), updating `engines.bun`, CI/release workflows, and documentation.
+
 ## 1.4.4
 
 ### Patch Changes
