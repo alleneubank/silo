@@ -20,7 +20,7 @@ const nativeQuery = (): AccountQuery => {
 let resolvedHome: string | undefined;
 
 /**
- * Bun 1.4.4 userInfo().homedir follows HOME; query the native account database.
+ * Bun 1.4.5 userInfo().homedir follows HOME; query the native account database.
  * The answer is fixed for the process, so a run waiting for a slot reuses it
  * instead of asking directory services again on every poll.
  */

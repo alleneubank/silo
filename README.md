@@ -10,7 +10,7 @@ Isolated local development environments. silo solves instance isolation and k3d 
 
 ## Requirements
 
-- Bun 1.4.4 (qualified runtime)
+- Bun 1.4.5 (qualified runtime)
 - Docker with a local Unix endpoint
 - Tilt
 - k3d (optional, only if `k3d.enabled = true`)

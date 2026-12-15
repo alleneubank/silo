@@ -2,7 +2,7 @@
 
 ## Development
 
-Requires [Bun](https://bun.sh) 1.4.4, [Tilt](https://tilt.dev), Docker, and
+Requires [Bun](https://bun.sh) 1.4.5, [Tilt](https://tilt.dev), Docker, and
 `tar` and `unzip`. k3d is optional unless the project under test enables it.
 `bun install` runs `scripts/fetch-janitor.ts`, which downloads the pinned
 [Janitor](https://github.com/alleneubank/janitor) release binaries into
@@ -17,7 +17,7 @@ bun run lint
 ```
 
 Nix users can enter the development tools with `nix develop` (or direnv, via
-the tracked `.envrc`). Verify Bun 1.4.4 before qualification.
+the tracked `.envrc`). Verify Bun 1.4.5 before qualification.
 
 The portable allocation rehearsal requires a disposable native account or
 filesystem view. Follow [macos-rehearsal.md](macos-rehearsal.md) for its

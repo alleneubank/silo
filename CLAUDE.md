@@ -6,7 +6,7 @@ Isolated local development environments. Solves instance isolation and k3d boots
 
 ## Stack
 
-- Runtime: Bun (latest stable)
+- Runtime: Bun (pinned in `package.json` `engines.bun`)
 - Language: TypeScript (strict mode)
 - Config: TOML (`silo.toml`)
 - Linting: oxlint, oxformat
