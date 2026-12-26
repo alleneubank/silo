@@ -112,33 +112,49 @@ export const rebindDevice = (identity: string, oldDevice: string, newDevice: str
   return parsed?.device === oldDevice ? `${newDevice}/${parsed.inode}` : identity;
 };
 
-/** Walks literal non-symlink components from base to parent; returns null when missing or altered. */
-export const literalParentStat = (target: FileTarget): BigIntStats | null => {
+type ParentStatus =
+  | { status: "ok"; stat: BigIntStats }
+  | { status: "missing"; missingPath: string; existingAncestor: string }
+  | { status: "changed"; path: string }
+  | { status: "identity-changed"; stat: BigIntStats };
+
+/** Walks literal non-symlink components from base to parent and classifies parent state. */
+export const inspectFileParent = (target: FileTarget): ParentStatus => {
   const relative = path.relative(target.base, target.parent);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
+  if (relative.startsWith("..") || path.isAbsolute(relative)) return { status: "changed", path: target.parent };
   let current = target.base;
   try {
-    const baseStat = statSync(current, { bigint: true });
-    if (!baseStat.isDirectory()) return null;
-    for (const component of relative ? relative.split(path.sep) : []) {
-      current = path.join(current, component);
-      const part = lstatSync(current);
-      if (!part.isDirectory() || part.isSymbolicLink()) return null;
-    }
-    const stat = statSync(target.parent, { bigint: true });
-    return stat.isDirectory() ? stat : null;
+    if (!statSync(current, { bigint: true }).isDirectory()) return { status: "changed", path: current };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    if (code === "ENOENT") return { status: "missing", missingPath: current, existingAncestor: path.dirname(current) };
+    if (code === "ENOTDIR") return { status: "changed", path: current };
     throw error;
   }
+  for (const component of relative ? relative.split(path.sep) : []) {
+    const next = path.join(current, component);
+    let part;
+    try { part = lstatSync(next); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return { status: "missing", missingPath: next, existingAncestor: current };
+      if (code === "ENOTDIR") return { status: "changed", path: current };
+      throw error;
+    }
+    if (!part.isDirectory() || part.isSymbolicLink()) return { status: "changed", path: next };
+    current = next;
+  }
+  const stat = statSync(target.parent, { bigint: true });
+  return String(stat.dev) === target.parentDevice && String(stat.ino) === target.parentInode
+    ? { status: "ok", stat }
+    : { status: "identity-changed", stat };
 };
 
 /** When literal parent path and parent inode match and only st_dev changed, returns the rebound target. */
 export const refreshTargetDevice = (target: FileTarget): { target: FileTarget; oldDevice: string; newDevice: string } | null => {
-  const stat = literalParentStat(target);
-  if (!stat || String(stat.ino) !== target.parentInode) return null;
-  const newDevice = String(stat.dev);
+  const state = inspectFileParent(target);
+  if (state.status !== "identity-changed" || String(state.stat.ino) !== target.parentInode) return null;
+  const newDevice = String(state.stat.dev);
   if (newDevice === target.parentDevice) return null;
   const prefix = `${target.parentDevice}/${target.parentInode}/`;
   if (!target.key.startsWith(prefix)) return null;
@@ -151,17 +167,9 @@ export const refreshTargetDevice = (target: FileTarget): { target: FileTarget; o
 };
 
 export const verifyFileParent = (target: FileTarget): void => {
-  const relative = path.relative(target.base, target.parent);
-  let current = target.base;
-  for (const component of relative ? relative.split(path.sep) : []) {
-    current = path.join(current, component);
-    const part = lstatSync(current);
-    if (!part.isDirectory() || part.isSymbolicLink()) {
-      throw new SiloError(`PATH_CHANGED: output parent changed: ${current}`, "PATH_CHANGED");
-    }
-  }
-  const stat = statSync(target.parent, { bigint: true });
-  if (String(stat.dev) !== target.parentDevice || String(stat.ino) !== target.parentInode) {
-    throw new SiloError(`PATH_CHANGED: output parent identity changed: ${target.parent}`, "PATH_CHANGED");
-  }
+  const state = inspectFileParent(target);
+  if (state.status === "ok") return;
+  if (state.status === "changed") throw new SiloError(`PATH_CHANGED: output parent changed (symlink or non-directory): ${state.path}. Remove the link or unexpected entry and retry.`, "PATH_CHANGED");
+  if (state.status === "missing") throw new SiloError(`PATH_CHANGED: output parent is missing: ${state.missingPath}`, "PATH_CHANGED");
+  throw new SiloError(`PATH_CHANGED: output parent identity changed: ${target.parent}`, "PATH_CHANGED");
 };

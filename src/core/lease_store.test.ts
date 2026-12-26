@@ -1136,6 +1136,7 @@ describe("volume device-number recovery (#108)", () => {
 
     const oldSt = fs.statSync(root, { bigint: true });
     rmSync(root, { recursive: true });
+    await Bun.sleep(5);
     mkdirSync(root, { recursive: true });
     writeFileSync(path.join(root, "silo.toml"), 'version = 1\n[ports]\nAPP_PORT = 4101\n');
     const newSt = fs.statSync(root, { bigint: true });
@@ -1150,7 +1151,7 @@ describe("volume device-number recovery (#108)", () => {
     try {
       db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${newSt.dev + 55n}/${newSt.ino}`, first.projectId);
     } finally { db.close(); }
-    await expect(open(root)).rejects.toThrow(/no recorded snapshot file could be verified.*permanently gives up.*PATH_CONFLICT/s);
+    await expect(open(root)).rejects.toThrow(/none of its generated files could be verified.*permanently gives up.*PATH_CONFLICT/s);
     expect(() => ProjectOperation.inspect(root, storePath)).toThrow("ROOT_CONFLICT");
     expect(ProjectOperation.listAllocated(storePath)).toEqual([{ projectId: first.projectId, root: fs.realpathSync(root), generation: 1 }]);
   });
@@ -1519,14 +1520,14 @@ describe("volume device-number recovery (#108)", () => {
       if (form === "missing" || form === "file-target-only") {
         renameSync(b, bSaved);
       } else if (form === "recloned") {
-        rmSync(b, { recursive: true });
+        renameSync(b, bSaved);
         mkdirSync(b, { recursive: true });
         writeFileSync(path.join(b, "silo.toml"), 'version = 1\n[ports]\nAPP_PORT = 4299\n');
       } else if (form === "unprovable") {
         rmSync(path.join(b, ".localnet.env"));
         rmSync(path.join(b, ".silo.lock"));
       } else if (form === "file-at-path") {
-        rmSync(b, { recursive: true });
+        renameSync(b, bSaved);
         writeFileSync(b, "now a regular file\n");
       }
 
@@ -1942,5 +1943,915 @@ describe("volume device-number recovery (#108)", () => {
     expect(msg2).toContain("ROOT_CONFLICT");
     expect(msg2).toContain(`save any edits you want to keep and remove ${kubeTarget.path}`);
     expect(msg2).not.toContain("any default kubeconfig in ~/.kube");
+  });
+});
+
+describe("missing and edited generated files (#111)", () => {
+  const rewriteStoredDevice = (oldDev: string, newDev: string, projectId: string) => {
+    const db = new Database(storePath);
+    try {
+      const p = db.query<{ physical_root: string }, [string]>("SELECT physical_root FROM projects WHERE id = ?").get(projectId)!;
+      db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${newDev}/${p.physical_root.slice(oldDev.length + 1)}`, projectId);
+      for (const f of db.query<{ generation: number; role: string; receipt: string }, [string]>("SELECT generation, role, receipt FROM files WHERE project_id = ?").all(projectId)) {
+        const r = JSON.parse(f.receipt) as FileReceipt;
+        if (r.target.parentDevice === oldDev) {
+          r.target.parentDevice = newDev;
+          r.target.key = `${newDev}/${r.target.key.slice(oldDev.length + 1)}`;
+        }
+        if (r.published?.identity.startsWith(`${oldDev}/`)) {
+          r.published.identity = `${newDev}/${r.published.identity.slice(oldDev.length + 1)}`;
+        }
+        db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(r), projectId, f.generation, f.role);
+      }
+      for (const c of db.query<{ resource: string; generation: number }, [string]>("SELECT resource, generation FROM claims WHERE domain = 'file-target' AND project_id = ?").all(projectId)) {
+        if (c.resource.startsWith(`${oldDev}/`)) {
+          db.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?")
+            .run(`${newDev}/${c.resource.slice(oldDev.length + 1)}`, c.resource, projectId, c.generation);
+        }
+      }
+    } finally { db.close(); }
+  };
+
+  const stripBirthTime = (projectId: string) => {
+    const db = new Database(storePath);
+    try {
+      const row = db.query<{ snapshot: string }, [string]>("SELECT snapshot FROM allocations WHERE project_id = ?").get(projectId)!;
+      const parsed = JSON.parse(row.snapshot) as Record<string, unknown>;
+      delete parsed.rootBirthtimeNs;
+      db.query("UPDATE allocations SET snapshot = ? WHERE project_id = ?").run(JSON.stringify(parsed), projectId);
+    } finally { db.close(); }
+  };
+
+  test("deleted generated files can be republished, reallocated, and cleaned while verify stays strict and role-aware", async () => {
+    const root = project("missing-files");
+    const op = await open(root);
+    try {
+      await op.allocate(allocation(root, "mf", 4401), claims("mf", 4401), [
+        ...targets(root), { role: "kubeconfig", target: prepareFileTarget(root, ".localnet/kubeconfig", "kubeconfig") },
+      ]);
+      writeEnvAndLockfile(op);
+      op.file("kubeconfig").publish("apiVersion: v1\n");
+      const envPath = path.join(root, ".localnet.env");
+      const lockPath = path.join(root, ".silo.lock");
+      const kubePath = path.join(root, ".localnet/kubeconfig");
+
+      rmSync(envPath);
+      rmSync(lockPath);
+      rmSync(kubePath);
+
+      // Read-only verify stays strict, uses plain language, and distinguishes kubeconfig (up) from env/lock (env)
+      let envVerifyMsg = "";
+      try { op.file("env").verify(); } catch (error) { envVerifyMsg = (error as Error).message; }
+      expect(envVerifyMsg).toContain("PATH_CHANGED");
+      expect(envVerifyMsg).toContain("silo env");
+      expect(envVerifyMsg).not.toMatch(/\b(receipt|unreceipted|claims)\b/i);
+
+      let kubeVerifyMsg = "";
+      try { op.file("kubeconfig").verify(); } catch (error) { kubeVerifyMsg = (error as Error).message; }
+      expect(kubeVerifyMsg).toContain("PATH_CHANGED");
+      expect(kubeVerifyMsg).toContain("silo up");
+      expect(kubeVerifyMsg).not.toContain("Run silo env to recreate");
+
+      // Dropping a missing kubeconfig role still refuses CLEANUP_REQUIRED without claiming the file "remains at" disk
+      let dropMsg = "";
+      try { await op.allocate(allocation(root, "mf", 4402), claims("mf", 4402), targets(root)); }
+      catch (error) { dropMsg = (error as Error).message; }
+      expect(dropMsg).toContain("CLEANUP_REQUIRED");
+      expect(dropMsg).not.toContain("remains at");
+
+      // Republish recreates env/lock cleanly
+      writeEnvAndLockfile(op);
+      expect(existsSync(envPath)).toBe(true);
+      expect(existsSync(lockPath)).toBe(true);
+
+      // Reallocate (env --force) while generated files are missing transfers them as unpublished
+      rmSync(envPath);
+      rmSync(lockPath);
+      await op.allocate(allocation(root, "mf", 4402), claims("mf", 4402), [
+        ...targets(root), { role: "kubeconfig", target: prepareFileTarget(root, ".localnet/kubeconfig", "kubeconfig") },
+      ]);
+      expect(op.fileReceipt("env")?.published).toBeNull();
+      expect(op.fileReceipt("lock")?.published).toBeNull();
+      writeEnvAndLockfile(op);
+
+      // Remove and retire succeed when generated files are already deleted
+      rmSync(envPath);
+      rmSync(lockPath);
+      const proof = await op.prepareRetirement();
+      op.file("env").remove();
+      op.file("lock").remove();
+      op.file("kubeconfig").remove();
+      op.retire(proof);
+      expect(ProjectOperation.inspect(root, storePath)).toBeNull();
+    } finally { op.finish(); }
+  });
+
+  test("Finding 1: deleted output folders (build/.localnet.env and .localnet/kubeconfig) recover on same and changed st_dev, while replaced folders still refuse", async () => {
+    const root = project("nested-deleted");
+    const op = await open(root);
+    let id = "";
+    try {
+      id = op.projectId;
+      await op.allocate(allocation(root, "nd", 4410), claims("nd", 4410), [
+        ...targets(root).filter(t => t.role !== "env"),
+        { role: "env", target: prepareFileTarget(root, "build/.localnet.env", "env") },
+        { role: "kubeconfig", target: prepareFileTarget(root, ".localnet/kubeconfig", "kubeconfig") },
+      ]);
+      writeEnvAndLockfile(op);
+      // Leave kubeconfig unpublished (like after `silo env`), delete both folders and lockfile (`git clean -fdx`)
+      rmSync(path.join(root, "build"), { recursive: true });
+      rmSync(path.join(root, ".localnet"), { recursive: true });
+      rmSync(path.join(root, ".silo.lock"));
+
+      // Recover on unpublished missing-parent kubeconfig does not throw ENOENT or recreate .localnet/
+      op.file("kubeconfig").recover();
+      expect(existsSync(path.join(root, ".localnet"))).toBe(false);
+
+      // Publish recreates build/ and rebinds the target atomically; .localnet/kubeconfig also rebinds on publish
+      writeEnvAndLockfile(op);
+      expect(existsSync(path.join(root, "build/.localnet.env"))).toBe(true);
+      op.file("kubeconfig").publish("apiVersion: v1\n");
+      expect(existsSync(path.join(root, ".localnet/kubeconfig"))).toBe(true);
+
+      // Delete everything again + shift st_dev -> rootBirthtimeNs proves root, env & down --clean both succeed
+      rmSync(path.join(root, "build"), { recursive: true });
+      rmSync(path.join(root, ".localnet"), { recursive: true });
+      rmSync(path.join(root, ".silo.lock"));
+    } finally { op.finish(); }
+
+    const st = fs.statSync(root, { bigint: true });
+    rewriteStoredDevice(String(st.dev), String(st.dev + 77n), id);
+    expect(ProjectOperation.inspect(root, storePath)?.projectId).toBe(id);
+
+    const rec = await open(root);
+    try {
+      writeEnvAndLockfile(rec);
+      expect(existsSync(path.join(root, "build/.localnet.env"))).toBe(true);
+      expect(existsSync(path.join(root, ".silo.lock"))).toBe(true);
+
+      // Delete build/ and .localnet/ again -> remove() & retire() succeed WITHOUT recreating missing dirs
+      rmSync(path.join(root, "build"), { recursive: true });
+      rmSync(path.join(root, ".silo.lock"));
+      const proof = await rec.prepareRetirement();
+      rec.file("env").remove();
+      rec.file("kubeconfig").remove();
+      rec.file("lock").remove();
+      rec.retire(proof);
+      expect(existsSync(path.join(root, "build"))).toBe(false);
+      expect(existsSync(path.join(root, ".localnet"))).toBe(false);
+      expect(ProjectOperation.inspect(root, storePath)).toBeNull();
+    } finally { rec.finish(); }
+  });
+
+  test("Finding 2: modern record with recorded Docker resources or unfinished launch recovers after git clean + st_dev change; 1.4.x record stays refused with working steps", async () => {
+    const modern = project("modern-resources");
+    const opM = await open(modern);
+    let idM = "";
+    try {
+      idM = opM.projectId;
+      await opM.allocate(allocation(modern, "mr", 4411), claims("mr", 4411), targets(modern));
+      writeEnvAndLockfile(opM);
+      // Record a retained Docker resource (e.g. from Compose/k3d) and an unfinished granted launch in the database
+      const cid = "a".repeat(64);
+      const createdAt = "2026-01-01T00:00:00Z";
+      const db = new Database(storePath);
+      try {
+        const res = { kind: "container", source: "compose", name: "mr-web", id: cid, createdAt, labels: { "io.silo.project": idM }, anonymousVolumes: [] };
+        const receiptKey = JSON.stringify(["container", cid, createdAt]);
+        db.query("INSERT INTO resources (project_id, generation, kind, name, id, created_at, receipt_key, receipt, deleted) VALUES (?, 1, 'container', 'mr-web', ?, ?, ?, ?, 0)")
+          .run(idM, cid, createdAt, receiptKey, JSON.stringify(res));
+        const launch = { id: "launch-mr-1", kind: "tilt-up", command: ["tilt", "up"], effect: "workload", phase: "granted", supervisorPid: 999991, supervisorIdentity: "dead", leaderPid: 999992, groupId: 999992, exitCode: null, terminal: false, reconciled: false };
+        db.query("INSERT INTO launches (project_id, generation, id, receipt) VALUES (?, 1, ?, ?)")
+          .run(idM, launch.id, JSON.stringify(launch));
+      } finally { db.close(); }
+    } finally { opM.finish(); }
+
+    rmSync(path.join(modern, ".localnet.env"));
+    rmSync(path.join(modern, ".silo.lock"));
+    const stM = fs.statSync(modern, { bigint: true });
+    rewriteStoredDevice(String(stM.dev), String(stM.dev + 81n), idM);
+
+    // Modern record proves root via rootBirthtimeNs even with recorded Docker resources and unfinished launch
+    expect(ProjectOperation.inspect(modern, storePath)?.projectId).toBe(idM);
+    const recM = await open(modern);
+    try {
+      expect(recM.resources()).toHaveLength(1);
+      expect(recM.launches()).toHaveLength(1);
+      recM.file("env").recover();
+      recM.file("lock").recover();
+      expect(recM.fileReceipt("env")?.published).toBeNull();
+    } finally { recM.finish(); }
+
+    // 1.4.x record (no rootBirthtimeNs) with all files deleted stays refused on BOTH changed and same st_dev
+    const legacy = project("legacy-all-gone");
+    const opL = await open(legacy);
+    let idL = "";
+    try {
+      idL = opL.projectId;
+      await opL.allocate(allocation(legacy, "lg", 4412), claims("lg", 4412), targets(legacy));
+      writeEnvAndLockfile(opL);
+    } finally { opL.finish(); }
+    stripBirthTime(idL);
+    rmSync(path.join(legacy, ".localnet.env"));
+    rmSync(path.join(legacy, ".silo.lock"));
+
+    // Same st_dev, 1.4.x record, no intact file -> inspect works (Rule 1), clearing receipt refuses ROOT_CONFLICT with working steps
+    expect(ProjectOperation.inspect(legacy, storePath)?.projectId).toBe(idL);
+    const sameDevOp = await open(legacy);
+    let sameDevMsg = "";
+    try {
+      try { sameDevOp.file("env").publish("new\n"); } catch (error) { sameDevMsg = (error as Error).message; }
+    } finally { sameDevOp.finish(); }
+    expect(sameDevMsg).toContain("ROOT_CONFLICT");
+    expect(sameDevMsg).toContain(`silo release ${idL}`);
+    expect(sameDevMsg).not.toContain("Only if the original directory was permanently deleted");
+    expect(sameDevMsg).not.toContain("any default kubeconfig in ~/.kube");
+
+    // Changed st_dev, 1.4.x record, no intact file -> stays refused
+    const stL = fs.statSync(legacy, { bigint: true });
+    rewriteStoredDevice(String(stL.dev), String(stL.dev + 82n), idL);
+    await expect(open(legacy)).rejects.toThrow(new RegExp(`ROOT_CONFLICT.*silo release ${idL}`, "s"));
+  });
+
+  test("Finding 4: another directory with the SAME st_dev and SAME inode is refused and leaves the original project untouched", async () => {
+    const volA = project("same-dev-vol-a");
+    await Bun.sleep(5);
+    const volB = project("same-dev-vol-b");
+    writeFileSync(path.join(volB, "silo.toml"), readFileSync(path.join(volA, "silo.toml")));
+
+    const opA = await open(volA);
+    let idA = "";
+    try {
+      idA = opA.projectId;
+      await opA.allocate(allocation(volA, "sva", 4413), claims("sva", 4413), targets(volA));
+      writeEnvAndLockfile(opA);
+    } finally { opA.finish(); }
+
+    const aReal = fs.realpathSync(volA);
+    const aSt = fs.statSync(aReal, { bigint: true });
+    const bSt = fs.statSync(volB, { bigint: true });
+    expect(bSt.birthtimeNs).not.toBe(aSt.birthtimeNs);
+
+    // Mount volB at volA's path with the EXACT SAME dev and ino (different birthtimeNs, no generated files)
+    const aAside = `${volA}-ejected`;
+    renameSync(volA, aAside);
+    renameSync(volB, volA);
+
+    const realStatSync = fs.statSync;
+    const sameDevSpy = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      const res = realStatSync(p, opts as Parameters<typeof fs.statSync>[1]);
+      if (String(p) === aReal && typeof res === "object" && "dev" in res && "ino" in res) {
+        return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: aSt.dev, ino: aSt.ino });
+      }
+      return res;
+    }) as typeof fs.statSync);
+    try {
+      expect(() => ProjectOperation.inspect(volA, storePath)).toThrow("ROOT_CONFLICT");
+      await expect(open(volA)).rejects.toThrow("ROOT_CONFLICT");
+      expect(existsSync(path.join(volA, ".localnet.env"))).toBe(false);
+    } finally { sameDevSpy.mockRestore(); }
+
+    // Bring volA back -> its receipts, ports, and files are completely intact
+    renameSync(volA, volB);
+    renameSync(aAside, volA);
+    const aBack = await open(volA);
+    try {
+      expect(aBack.projectId).toBe(idA);
+      aBack.file("env").verify();
+      aBack.file("lock").verify();
+      aBack.file("env").remove();
+      aBack.file("lock").remove();
+      await retire(aBack);
+    } finally { aBack.finish(); }
+  });
+
+  test("Finding 5: swapping a sub-mountpoint output folder to another empty disk refuses without clearing or writing", async () => {
+    const root = project("submount-swap");
+    const op = await open(root);
+    let id = "";
+    try {
+      id = op.projectId;
+      await op.allocate(allocation(root, "sm", 4414), claims("sm", 4414), [
+        ...targets(root).filter(t => t.role !== "env"),
+        { role: "env", target: prepareFileTarget(root, "out/.localnet.env", "env") },
+      ]);
+      writeEnvAndLockfile(op);
+    } finally { op.finish(); }
+
+    const outDir = fs.realpathSync(path.join(root, "out"));
+    const rootSt = fs.statSync(root, { bigint: true });
+    const fakeDiskA = rootSt.dev + 300n;
+    const fakeDiskB = rootSt.dev + 301n;
+
+    // Record out/ as a separate sub-mountpoint volume (fakeDiskA)
+    const db = new Database(storePath);
+    try {
+      const f = db.query<{ receipt: string }, [string]>("SELECT receipt FROM files WHERE project_id = ? AND role = 'env'").get(id)!;
+      const r = JSON.parse(f.receipt) as FileReceipt;
+      const oldKey = r.target.key;
+      r.target.parentDevice = String(fakeDiskA);
+      r.target.key = `${fakeDiskA}/${r.target.parentInode}/.localnet.env`;
+      r.published!.identity = `${fakeDiskA}/${r.published!.identity.split("/")[1]}`;
+      db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND role = 'env'").run(JSON.stringify(r), id);
+      db.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ?").run(r.target.key, oldKey, id);
+    } finally { db.close(); }
+
+    // Swap disk A for empty disk B (different device fakeDiskB, same inode, file absent)
+    rmSync(path.join(outDir, ".localnet.env"));
+    const realStatSync = fs.statSync;
+    const diskBSpy = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      const res = realStatSync(p, opts as Parameters<typeof fs.statSync>[1]);
+      if (String(p) === outDir && typeof res === "object" && "dev" in res) {
+        return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: fakeDiskB });
+      }
+      return res;
+    }) as typeof fs.statSync);
+    try {
+      const swapped = await open(root);
+      try {
+        expect(() => swapped.file("env").publish("must not write to disk B\n")).toThrow("PATH_CHANGED");
+        expect(() => swapped.file("env").remove()).toThrow("PATH_CHANGED");
+        expect(existsSync(path.join(outDir, ".localnet.env"))).toBe(false);
+        expect(swapped.fileReceipt("env")?.target.parentDevice).toBe(String(fakeDiskA));
+      } finally { swapped.finish(); }
+    } finally { diskBSpy.mockRestore(); }
+
+    // Also test same-device swap (fakeDiskA reused on empty disk B): still refuses because root's birth time does not prove sub-mountpoint volume
+    const sameDiskSpy = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      const res = realStatSync(p, opts as Parameters<typeof fs.statSync>[1]);
+      if (String(p) === outDir && typeof res === "object" && "dev" in res) {
+        return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: fakeDiskA });
+      }
+      return res;
+    }) as typeof fs.statSync);
+    try {
+      const sameDisk = await open(root);
+      try {
+        expect(() => sameDisk.file("env").publish("must not write\n")).toThrow("PATH_CHANGED");
+        expect(() => sameDisk.file("env").remove()).toThrow("PATH_CHANGED");
+        expect(existsSync(path.join(outDir, ".localnet.env"))).toBe(false);
+      } finally { sameDisk.finish(); }
+    } finally { sameDiskSpy.mockRestore(); }
+  });
+
+  test("Finding 6: foreign file appearing just before exclusive publish is never overwritten, and two-link recovery handles crash cleanly", async () => {
+    const root = project("exclusive-publish");
+    const op = await open(root);
+    try {
+      await op.allocate(allocation(root, "ep", 4415), claims("ep", 4415), targets(root));
+      const envPath = path.join(root, ".localnet.env");
+
+      // Race: foreign file appears right before linkSync executes on first/absent publish
+      const realLinkSync = fs.linkSync;
+      let raced = false;
+      const raceSpy = spyOn(fs, "linkSync").mockImplementation((existingPath, newPath) => {
+        if (!raced && String(newPath) === envPath) {
+          raced = true;
+          writeFileSync(envPath, "USER_RESTORED=1\n");
+        }
+        return realLinkSync(existingPath, newPath);
+      });
+      try {
+        let raceMsg = "";
+        try { op.file("env").publish("silo generated\n"); }
+        catch (error) { raceMsg = (error as Error).message; }
+        expect(raced).toBe(true);
+        expect(raceMsg).toContain("PATH_CHANGED");
+        expect(raceMsg).toContain(envPath);
+        expect(readFileSync(envPath, "utf8")).toBe("USER_RESTORED=1\n");
+      } finally { raceSpy.mockRestore(); }
+
+      // Once user removes the restored file, the pending publish completes cleanly and reports changed=true
+      rmSync(envPath);
+      expect(op.file("env").publish("silo generated\n")).toBe(true);
+      expect(readFileSync(envPath, "utf8")).toBe("silo generated\n");
+      expect(op.fileReceipt("env")?.pending).toBeNull();
+
+      // Crash between linkSync and unlinkSync(temporary) leaves a two-link pair -> recover() completes unlink
+      rmSync(envPath);
+      op.file("env").recover();
+      const tempPath = path.join(root, ".silo-twolink.tmp");
+      writeFileSync(tempPath, "two-link content\n");
+      const tempId = fileIdentity(tempPath)!;
+      injectReceipt(op, {
+        ...op.fileReceipt("env")!,
+        published: null,
+        pending: { action: "publish", temporary: tempPath, identity: tempId, hash: digest("two-link content\n") },
+      });
+      linkSync(tempPath, envPath);
+      expect(fs.lstatSync(envPath).nlink).toBe(2);
+      op.file("env").recover();
+      expect(existsSync(tempPath)).toBe(false);
+      expect(fs.lstatSync(envPath).nlink).toBe(1);
+      expect(readFileSync(envPath, "utf8")).toBe("two-link content\n");
+      expect(op.fileReceipt("env")?.pending).toBeNull();
+
+      // A third hardlink (nlink === 3) refuses with PATH_CONFLICT
+      rmSync(envPath);
+      op.file("env").recover();
+      const tempPath3 = path.join(root, ".silo-threelink.tmp");
+      writeFileSync(tempPath3, "three-link\n");
+      const tempId3 = fileIdentity(tempPath3)!;
+      injectReceipt(op, {
+        ...op.fileReceipt("env")!,
+        published: null,
+        pending: { action: "publish", temporary: tempPath3, identity: tempId3, hash: digest("three-link\n") },
+      });
+      linkSync(tempPath3, envPath);
+      linkSync(envPath, path.join(root, "extra-link"));
+      expect(() => op.file("env").recover()).toThrow("PATH_CONFLICT");
+    } finally { op.finish(); }
+  });
+
+  test("edited, copied, or foreign generated files refuse without data loss and interrupted-write errors name the temporary path", async () => {
+    const root = project("edited-and-temp");
+    const op = await open(root);
+    try {
+      await op.allocate(allocation(root, "et", 4416), claims("et", 4416), targets(root));
+      writeEnvAndLockfile(op);
+      const envPath = path.join(root, ".localnet.env");
+      const original = readFileSync(envPath, "utf8");
+
+      // In-place edit refuses without losing user text
+      writeFileSync(envPath, original + "MY_FLAG=1\n");
+      let editErr = "";
+      try { op.file("env").publish(original); } catch (error) { editErr = (error as Error).message; }
+      expect(editErr).toContain("PATH_CHANGED");
+      expect(editErr).toContain("silo env");
+      expect(editErr).toContain("silo down --clean");
+      expect(editErr).not.toMatch(/\b(receipt|unreceipted|claims)\b/i);
+      expect(readFileSync(envPath, "utf8")).toContain("MY_FLAG=1");
+
+      // Distinct-inode byte-for-byte copy refuses
+      const copyTmp = path.join(root, "copy.env");
+      writeFileSync(copyTmp, original);
+      rmSync(envPath);
+      renameSync(copyTmp, envPath);
+      expect(() => op.file("env").publish(original)).toThrow("PATH_CHANGED");
+      expect(() => op.file("env").remove()).toThrow("PATH_CHANGED");
+
+      // Interrupted publish with foreign temp file names the exact temporary file path
+      rmSync(envPath);
+      op.file("env").recover();
+      const badTemp = path.join(root, ".silo-bad-temp.tmp");
+      writeFileSync(badTemp, "temp-v1\n");
+      const badId = fileIdentity(badTemp)!;
+      injectReceipt(op, { ...op.fileReceipt("env")!, pending: { action: "publish", temporary: badTemp, identity: badId, hash: digest("temp-v1\n") } });
+      writeFileSync(badTemp, "tampered-temp\n");
+      let tempErr = "";
+      try { op.file("env").recover(); } catch (error) { tempErr = (error as Error).message; }
+      expect(tempErr).toContain("PATH_CHANGED");
+      expect(tempErr).toContain(badTemp);
+      expect(tempErr).not.toMatch(/\b(receipt|unreceipted|claims)\b/i);
+    } finally { op.finish(); }
+  });
+
+  test("B1: unpublished out-of-root kubeconfig rebinds when both project disk and home disk change st_dev", async () => {
+    const root = project("b1-ext-k3d");
+    const fakeKubeDir = path.join(base, "b1-home-kube");
+    mkdirSync(fakeKubeDir, { recursive: true });
+    const kubeTarget = prepareFileTarget(fakeKubeDir, "silo-b1", "kubeconfig");
+    const op = await open(root);
+    let id = "";
+    try {
+      id = op.projectId;
+      await op.allocate(allocation(root, "b1", 4420), claims("b1", 4420), [
+        ...targets(root), { role: "kubeconfig", target: kubeTarget },
+      ]);
+      writeEnvAndLockfile(op);
+      // kubeconfig stays unpublished (published: null), as after `silo env` before `silo up`
+      expect(op.fileReceipt("kubeconfig")?.published).toBeNull();
+    } finally { op.finish(); }
+
+    const st = fs.statSync(root, { bigint: true });
+    const oldDev = String(st.dev);
+    const fakeRootDev = String(st.dev + 901n);
+    const fakeHomeDev = String(st.dev + 902n);
+    const db = new Database(storePath);
+    try {
+      db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${fakeRootDev}/${st.ino}`, id);
+      for (const f of db.query<{ role: string; receipt: string }, [string]>("SELECT role, receipt FROM files WHERE project_id = ?").all(id)) {
+        const r = JSON.parse(f.receipt) as FileReceipt;
+        const dev = f.role === "kubeconfig" ? fakeHomeDev : fakeRootDev;
+        const oldKey = r.target.key;
+        r.target.parentDevice = dev;
+        r.target.key = r.target.key.replace(`${oldDev}/`, `${dev}/`);
+        if (r.published?.identity.startsWith(`${oldDev}/`)) r.published.identity = r.published.identity.replace(`${oldDev}/`, `${dev}/`);
+        db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND role = ?").run(JSON.stringify(r), id, f.role);
+        db.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND project_id = ? AND resource = ?").run(r.target.key, id, oldKey);
+      }
+    } finally { db.close(); }
+
+    const rec = await open(root);
+    try {
+      expect(rec.fileReceipt("kubeconfig")?.target.parentDevice).toBe(oldDev);
+      rec.file("kubeconfig").recover();
+      rec.file("kubeconfig").publish("apiVersion: v1\n");
+      expect(existsSync(kubeTarget.path)).toBe(true);
+      const proof = await rec.prepareRetirement();
+      rec.file("env").remove();
+      rec.file("lock").remove();
+      rec.file("kubeconfig").remove();
+      rec.retire(proof);
+    } finally { rec.finish(); }
+  });
+
+  test("B2: shared folder recreated with a new inode (by env or another tool) rebinds all roles, while a foreign file inside still refuses", async () => {
+    const root = project("b2-shared-dir");
+    const op = await open(root);
+    try {
+      await op.allocate(allocation(root, "b2", 4421), claims("b2", 4421), [
+        ...targets(root).filter(t => t.role !== "env"),
+        { role: "env", target: prepareFileTarget(root, ".localnet/.localnet.env", "env") },
+        { role: "kubeconfig", target: prepareFileTarget(root, ".localnet/kubeconfig", "kubeconfig") },
+      ]);
+      writeEnvAndLockfile(op);
+      const sharedDir = path.join(root, ".localnet");
+      const oldIno = fs.statSync(sharedDir, { bigint: true }).ino;
+
+      // Move old folder aside so recreating .localnet gets a guaranteed distinct inode on ext4
+      renameSync(sharedDir, path.join(root, ".localnet-hold-inode"));
+      rmSync(path.join(root, ".silo.lock"));
+
+      // env recreates .localnet -> must rebind BOTH env and kubeconfig
+      writeEnvAndLockfile(op);
+      const newIno = fs.statSync(sharedDir, { bigint: true }).ino;
+      expect(newIno).not.toBe(oldIno);
+      expect(op.fileReceipt("kubeconfig")?.target.parentInode).toBe(String(newIno));
+      op.file("kubeconfig").recover();
+      op.file("kubeconfig").publish("apiVersion: v1\n");
+
+      // Another tool deletes and recreates .localnet empty (guaranteed distinct inode)
+      renameSync(sharedDir, path.join(root, ".localnet-hold-inode-2"));
+      mkdirSync(sharedDir);
+      const thirdIno = fs.statSync(sharedDir, { bigint: true }).ino;
+      expect(thirdIno).not.toBe(newIno);
+    } finally { op.finish(); }
+
+    // Reopening rebinds every empty role sharing the recreated folder
+    const rec = await open(root);
+    try {
+      writeEnvAndLockfile(rec);
+      rec.file("kubeconfig").publish("apiVersion: v1\n");
+      // Recreating the folder WITH a foreign file at target still refuses PATH_CHANGED
+      renameSync(path.join(root, ".localnet"), path.join(root, ".localnet-hold-inode-3"));
+      mkdirSync(path.join(root, ".localnet"));
+      writeFileSync(path.join(root, ".localnet/.localnet.env"), "FOREIGN=1\n");
+      expect(() => rec.file("env").remove()).toThrow("PATH_CHANGED");
+      expect(readFileSync(path.join(root, ".localnet/.localnet.env"), "utf8")).toBe("FOREIGN=1\n");
+    } finally { rec.finish(); }
+  });
+
+  test("B3 & B4: 1.4.x record keeps read-only inspect on same st_dev, and uncompleted launch refuses ROOT_CONFLICT without offering release", async () => {
+    const root = project("b3-legacy-launch");
+    const op = await open(root);
+    let id = "";
+    try {
+      id = op.projectId;
+      await op.allocate(allocation(root, "b3", 4422), claims("b3", 4422), targets(root));
+      writeEnvAndLockfile(op);
+      const db = new Database(storePath);
+      try {
+        const launch = { id: "l-b3-open", kind: "tilt-up", command: ["tilt", "up"], effect: "workload", phase: "granted", supervisorPid: 999921, supervisorIdentity: "dead", leaderPid: 999922, groupId: 999922, exitCode: null, terminal: false, reconciled: false };
+        db.query("INSERT INTO launches (project_id, generation, id, receipt) VALUES (?, 1, ?, ?)").run(id, launch.id, JSON.stringify(launch));
+      } finally { db.close(); }
+    } finally { op.finish(); }
+    stripBirthTime(id);
+    rmSync(path.join(root, ".localnet.env"));
+    rmSync(path.join(root, ".silo.lock"));
+
+    // Rule 1: read-only inspect on same st_dev still works for 1.4.x record (as on 9041cad)
+    expect(ProjectOperation.inspect(root, storePath)?.projectId).toBe(id);
+
+    // After st_dev change, ROOT_CONFLICT must name the uncompleted launch and must NOT offer `silo release`
+    const st = fs.statSync(root, { bigint: true });
+    rewriteStoredDevice(String(st.dev), String(st.dev + 911n), id);
+    let msg = "";
+    try { await open(root); } catch (error) { msg = (error as Error).message; }
+    expect(msg).toContain("ROOT_CONFLICT");
+    expect(msg).toContain("tilt-up/l-b3-open");
+    expect(msg).not.toContain(`run silo release ${id}`);
+  });
+
+  test("B5: filesystem without hard links falls back to O_EXCL publish, never overwrites a racing file, and clean discards pending temp", async () => {
+    const root = project("b5-exfat");
+    const op = await open(root);
+    try {
+      await op.allocate(allocation(root, "b5", 4423), claims("b5", 4423), targets(root));
+      const envPath = path.join(root, ".localnet.env");
+
+      const enotsupSpy = spyOn(fs, "linkSync").mockImplementation(() => {
+        throw Object.assign(new Error("Operation not supported"), { code: "ENOTSUP" });
+      });
+      try {
+        expect(op.file("env").publish("exfat-bytes\n")).toBe(true);
+        expect(readFileSync(envPath, "utf8")).toBe("exfat-bytes\n");
+        expect(op.fileReceipt("env")?.pending).toBeNull();
+
+        // Racing file before O_EXCL fallback must NOT be overwritten
+        rmSync(envPath);
+        op.file("env").recover();
+        const realOpenSync = fs.openSync;
+        let raced = false;
+        const openSpy = spyOn(fs, "openSync").mockImplementation(((p: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
+          if (!raced && String(p) === envPath) {
+            raced = true;
+            writeFileSync(envPath, "RACING_FOREIGN=1\n");
+          }
+          return realOpenSync(p, flags as fs.OpenMode, mode);
+        }) as typeof fs.openSync);
+        try {
+          expect(() => op.file("env").publish("must not overwrite\n")).toThrow("PATH_CHANGED");
+          expect(raced).toBe(true);
+          expect(readFileSync(envPath, "utf8")).toBe("RACING_FOREIGN=1\n");
+        } finally { openSpy.mockRestore(); }
+
+        // Pending temp discarded directly on remove(clean) without calling linkSync
+        rmSync(envPath);
+        const pendingRec = op.fileReceipt("env")?.pending;
+        const pendingTmp = pendingRec?.action === "publish" ? pendingRec.temporary : "";
+        expect(pendingTmp).not.toBe("");
+        expect(existsSync(pendingTmp)).toBe(true);
+        op.file("env").recover(true);
+        expect(existsSync(pendingTmp)).toBe(false);
+        expect(existsSync(envPath)).toBe(false);
+        expect(op.fileReceipt("env")?.pending).toBeNull();
+      } finally { enotsupSpy.mockRestore(); }
+    } finally { op.finish(); }
+  });
+
+  test("B6: deleted file on attached sub-mountpoint names unmount + move-aside + release + remount + env steps", async () => {
+    const root = project("b6-submount-msg");
+    const op = await open(root);
+    let id = "";
+    try {
+      id = op.projectId;
+      await op.allocate(allocation(root, "b6", 4424), claims("b6", 4424), [
+        ...targets(root).filter(t => t.role !== "env"),
+        { role: "env", target: prepareFileTarget(root, "out/.localnet.env", "env") },
+      ]);
+      writeEnvAndLockfile(op);
+    } finally { op.finish(); }
+
+    const outDir = fs.realpathSync(path.join(root, "out"));
+    const rootSt = fs.statSync(root, { bigint: true });
+    const fakeSubDev = rootSt.dev + 950n;
+    const db = new Database(storePath);
+    try {
+      const f = db.query<{ receipt: string }, [string]>("SELECT receipt FROM files WHERE project_id = ? AND role = 'env'").get(id)!;
+      const r = JSON.parse(f.receipt) as FileReceipt;
+      const oldKey = r.target.key;
+      r.target.parentDevice = String(fakeSubDev);
+      r.target.key = `${fakeSubDev}/${r.target.parentInode}/.localnet.env`;
+      r.published!.identity = `${fakeSubDev}/${r.published!.identity.split("/")[1]}`;
+      db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND role = 'env'").run(JSON.stringify(r), id);
+      db.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ?").run(r.target.key, oldKey, id);
+    } finally { db.close(); }
+
+    rmSync(path.join(outDir, ".localnet.env"));
+    const realStatSync = fs.statSync;
+    const subSpy = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      const res = realStatSync(p, opts as Parameters<typeof fs.statSync>[1]);
+      if (String(p) === outDir && typeof res === "object" && "dev" in res) {
+        return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: fakeSubDev });
+      }
+      return res;
+    }) as typeof fs.statSync);
+    try {
+      const reopened = await open(root);
+      try {
+        let msg = "";
+        try { reopened.file("env").publish("retry\n"); } catch (error) { msg = (error as Error).message; }
+        expect(msg).toContain("PATH_CHANGED");
+        expect(msg).toContain(`save any edits you want to keep and remove ${path.join(fs.realpathSync(root), ".silo.lock")}`);
+        expect(msg).not.toContain(`remove ${path.join(outDir, ".localnet.env")}`);
+        expect(msg).toContain(`unmount ${outDir}`);
+        expect(msg).toContain(`silo release ${id}`);
+        expect(msg).toContain("silo env");
+        // When .silo.lock is also gone, no removable file is named
+        rmSync(path.join(root, ".silo.lock"));
+        let msgNoLock = "";
+        try { reopened.file("env").publish("retry\n"); } catch (error) { msgNoLock = (error as Error).message; }
+        expect(msgNoLock).toContain("PATH_CHANGED");
+        expect(msgNoLock).not.toContain("save any edits you want to keep and remove");
+        expect(msgNoLock).toContain(`unmount ${outDir}`);
+        expect(msgNoLock).toContain(`silo release ${id}`);
+      } finally { reopened.finish(); }
+    } finally { subSpy.mockRestore(); }
+  });
+
+  test("Audit regressions: 1.4.x mid-clean missing unpublished dir, missing ~/.kube, Row 8 foreign file on --force, Row 18/19 sub-mountpoint, prepareTarget no-mkdir, release delete launch", async () => {
+    // Defect 1 (Row 14): 1.4.x record, .localnet.env intact, unpublished .localnet/kubeconfig with .localnet/ deleted -> clean retires
+    const d1 = project("audit-d1-legacy-clean");
+    const op1 = await open(d1);
+    let id1 = "";
+    try {
+      id1 = op1.projectId;
+      await op1.allocate(allocation(d1, "d1", 4430), claims("d1", 4430), [
+        ...targets(d1),
+        { role: "kubeconfig", target: prepareFileTarget(d1, ".localnet/kubeconfig", "kubeconfig") },
+      ]);
+      writeEnvAndLockfile(op1);
+    } finally { op1.finish(); }
+    stripBirthTime(id1);
+    rmSync(path.join(d1, ".localnet"), { recursive: true });
+    rmSync(path.join(d1, ".silo.lock"));
+    const clean1 = await open(d1);
+    try {
+      const proof = await clean1.prepareRetirement();
+      clean1.file("env").remove();
+      clean1.file("kubeconfig").remove();
+      clean1.file("lock").remove();
+      clean1.retire(proof);
+      expect(ProjectOperation.inspect(d1, storePath)).toBeNull();
+    } finally { clean1.finish(); }
+
+    // Defect 2 (Row 17): unpublished ~/.kube/<cluster> when ~/.kube itself is missing -> remove() skips without mkdir, publish() recreates
+    const d2 = project("audit-d2-missing-kube");
+    const kubeHome = path.join(base, "audit-d2-home");
+    mkdirSync(path.join(kubeHome, ".kube"), { recursive: true });
+    const kubeTarget = prepareFileTarget(kubeHome, ".kube/silo-d2", "kubeconfig");
+    const op2 = await open(d2);
+    try {
+      await op2.allocate(allocation(d2, "d2", 4431), claims("d2", 4431), [
+        ...targets(d2), { role: "kubeconfig", target: kubeTarget },
+      ]);
+      writeEnvAndLockfile(op2);
+      rmSync(path.join(kubeHome, ".kube"), { recursive: true });
+      op2.file("kubeconfig").recover(true);
+      expect(existsSync(path.join(kubeHome, ".kube"))).toBe(false);
+      op2.file("kubeconfig").publish("apiVersion: v1\n");
+      expect(existsSync(kubeTarget.path)).toBe(true);
+    } finally { op2.finish(); }
+
+    // Defect 3 (Row 8): recreated nested folder WITH foreign file at target -> both recover() and allocate(--force) throw PATH_CHANGED with steps
+    const d3 = project("audit-d3-foreign-in-recreated");
+    const op3 = await open(d3);
+    try {
+      await op3.allocate(allocation(d3, "d3", 4432), claims("d3", 4432), [
+        ...targets(d3).filter(t => t.role !== "env"),
+        { role: "env", target: prepareFileTarget(d3, "out/.localnet.env", "env") },
+      ]);
+      writeEnvAndLockfile(op3);
+      renameSync(path.join(d3, "out"), path.join(d3, "out-saved"));
+      mkdirSync(path.join(d3, "out"));
+      writeFileSync(path.join(d3, "out/.localnet.env"), "FOREIGN=1\n");
+      let recMsg = "";
+      try { op3.file("env").remove(); } catch (e) { recMsg = (e as Error).message; }
+      expect(recMsg).toContain("PATH_CHANGED");
+      expect(recMsg).toContain("Save any edits");
+      let forceMsg = "";
+      try {
+        await op3.allocate(allocation(d3, "d3", 4433), claims("d3", 4433), [
+          ...targets(d3).filter(t => t.role !== "env"),
+          { role: "env", target: prepareFileTarget(d3, "out/.localnet.env", "env") },
+        ]);
+      } catch (e) { forceMsg = (e as Error).message; }
+      expect(forceMsg).toContain("PATH_CHANGED");
+      expect(forceMsg).toContain("Save any edits");
+    } finally { op3.finish(); }
+
+    // Defect 4 & 5 (Row 18 & Row 19): sub-mountpoint intact + lock deleted + root st_dev changed succeeds; sub-mountpoint deleted + lock deleted gives B6 unmount steps
+    const d4 = project("audit-d4-submount");
+    const op4 = await open(d4);
+    let id4 = "";
+    try {
+      id4 = op4.projectId;
+      await op4.allocate(allocation(d4, "d4", 4434), claims("d4", 4434), [
+        ...targets(d4).filter(t => t.role !== "env"),
+        { role: "env", target: prepareFileTarget(d4, "out/.localnet.env", "env") },
+      ]);
+      writeEnvAndLockfile(op4);
+    } finally { op4.finish(); }
+    const out4 = fs.realpathSync(path.join(d4, "out"));
+    const root4St = fs.statSync(d4, { bigint: true });
+    const fakeSub4 = root4St.dev + 960n;
+    const fakeSub4B = root4St.dev + 961n;
+    const db4 = new Database(storePath);
+    try {
+      const f = db4.query<{ receipt: string }, [string]>("SELECT receipt FROM files WHERE project_id = ? AND role = 'env'").get(id4)!;
+      const r = JSON.parse(f.receipt) as FileReceipt;
+      const oldKey = r.target.key;
+      r.target.parentDevice = String(fakeSub4);
+      r.target.key = `${fakeSub4}/${r.target.parentInode}/.localnet.env`;
+      r.published!.identity = `${fakeSub4}/${r.published!.identity.split("/")[1]}`;
+      db4.query("UPDATE files SET receipt = ? WHERE project_id = ? AND role = 'env'").run(JSON.stringify(r), id4);
+      db4.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ?").run(r.target.key, oldKey, id4);
+    } finally { db4.close(); }
+    rmSync(path.join(d4, ".silo.lock"));
+    rewriteStoredDevice(String(root4St.dev), String(root4St.dev + 962n), id4);
+    const realStat4 = fs.statSync;
+    const realLstat4 = fs.lstatSync;
+    const statSpy4 = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      const res = realStat4(p, opts as Parameters<typeof fs.statSync>[1]);
+      if (String(p) === out4 && typeof res === "object" && "dev" in res) return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: fakeSub4 });
+      return res;
+    }) as typeof fs.statSync);
+    const lstatSpy4 = spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      const res = realLstat4(p, opts as Parameters<typeof fs.lstatSync>[1]);
+      if (String(p) === path.join(out4, ".localnet.env") && typeof res === "object" && "dev" in res) return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: fakeSub4 });
+      return res;
+    }) as typeof fs.lstatSync);
+    try {
+      // Row 18: sub-mountpoint intact + lock deleted + root st_dev changed -> root proves via birthtimeNs, sub-mountpoint intact
+      expect(ProjectOperation.inspect(d4, storePath)?.projectId).toBe(id4);
+      // Row 19: delete sub-mountpoint file too -> still B6 PATH_CHANGED naming unmount (not ROOT_CONFLICT!)
+      rmSync(path.join(out4, ".localnet.env"));
+      const op4b = await open(d4);
+      try {
+        let msg = "";
+        try { op4b.file("env").publish("x\n"); } catch (e) { msg = (e as Error).message; }
+        expect(msg).toContain("PATH_CHANGED");
+        expect(msg).toContain(`unmount ${out4}`);
+      } finally { op4b.finish(); }
+    } finally { statSpy4.mockRestore(); lstatSpy4.mockRestore(); }
+    // Row 19 swapped empty disk B (different st_dev fakeSub4B) -> B6 PATH_CHANGED naming unmount
+    const swapSpy4 = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      const res = realStat4(p, opts as Parameters<typeof fs.statSync>[1]);
+      if (String(p) === out4 && typeof res === "object" && "dev" in res) return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: fakeSub4B });
+      return res;
+    }) as typeof fs.statSync);
+    try {
+      const op4c = await open(d4);
+      try {
+        let msg = "";
+        try { op4c.file("env").remove(); } catch (e) { msg = (e as Error).message; }
+        expect(msg).toContain("PATH_CHANGED");
+        expect(msg).toContain(`unmount ${out4}`);
+      } finally { op4c.finish(); }
+    } finally { swapSpy4.mockRestore(); }
+
+    // Defect 6 (Row 15): prepareTarget refuses 1.4.x missing dir BEFORE mkdirSync
+    const d6 = project("audit-d6-no-mkdir");
+    const op6 = await open(d6);
+    let id6 = "";
+    try {
+      id6 = op6.projectId;
+      await op6.allocate(allocation(d6, "d6", 4435), claims("d6", 4435), [
+        ...targets(d6).filter(t => t.role !== "env"),
+        { role: "env", target: prepareFileTarget(d6, "build/.localnet.env", "env") },
+      ]);
+      writeEnvAndLockfile(op6);
+    } finally { op6.finish(); }
+    stripBirthTime(id6);
+    renameSync(path.join(d6, "build"), path.join(d6, "build-aside"));
+    rmSync(path.join(d6, ".silo.lock"));
+    const op6b = await open(d6);
+    try {
+      expect(() => op6b.prepareTarget(d6, "build/.localnet.env", "env")).toThrow("ROOT_CONFLICT");
+      expect(existsSync(path.join(d6, "build"))).toBe(false);
+    } finally { op6b.finish(); }
+
+    // Defect 7 (Row 24): samePathLegacyNoSnapshotConflict with uncompleted launch withholds release
+    const d7 = project("audit-d7-legacy-uncompleted");
+    const op7 = await open(d7);
+    let id7 = "";
+    try {
+      id7 = op7.projectId;
+      await op7.allocate(allocation(d7, "d7", 4436), claims("d7", 4436), targets(d7));
+      const db7 = new Database(storePath);
+      try {
+        const launch = { id: "l-d7-open", kind: "tilt-up", command: ["tilt", "up"], effect: "workload", phase: "granted", supervisorPid: 999931, supervisorIdentity: "dead", leaderPid: 999932, groupId: 999932, exitCode: null, terminal: false, reconciled: false };
+        db7.query("INSERT INTO launches (project_id, generation, id, receipt) VALUES (?, 1, ?, ?)").run(id7, launch.id, JSON.stringify(launch));
+      } finally { db7.close(); }
+    } finally { op7.finish(); }
+    stripBirthTime(id7);
+    const st7 = fs.statSync(d7, { bigint: true });
+    rewriteStoredDevice(String(st7.dev), String(st7.dev + 970n), id7);
+    let msg7 = "";
+    try { await open(d7); } catch (e) { msg7 = (e as Error).message; }
+    expect(msg7).toContain("ROOT_CONFLICT");
+    expect(msg7).toContain("tilt-up/l-d7-open");
+    expect(msg7).not.toContain(`run silo release ${id7}`);
+
+    // Parked-peer normalization: a parked modern root (stale:<id>:<origDev>) with deleted in-root files still recovers via rootBirthtimeNs
+    const d8 = project("audit-d8-parked-deleted");
+    const op8 = await open(d8);
+    let id8 = "";
+    try {
+      id8 = op8.projectId;
+      await op8.allocate(allocation(d8, "d8", 4437), claims("d8", 4437), targets(d8));
+      writeEnvAndLockfile(op8);
+    } finally { op8.finish(); }
+    const st8 = fs.statSync(d8, { bigint: true });
+    const db8 = new Database(storePath);
+    try {
+      db8.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`stale:${id8}:${st8.dev + 980n}/${st8.ino}`, id8);
+      for (const f of db8.query<{ role: string; receipt: string }, [string]>("SELECT role, receipt FROM files WHERE project_id = ?").all(id8)) {
+        const r = JSON.parse(f.receipt) as FileReceipt;
+        const oldKey = r.target.key;
+        r.target.parentDevice = String(st8.dev + 980n);
+        r.target.key = `${st8.dev + 980n}/${r.target.parentInode}/${path.basename(r.target.path).toLowerCase()}`;
+        db8.query("UPDATE files SET receipt = ? WHERE project_id = ? AND role = ?").run(JSON.stringify(r), id8, f.role);
+        db8.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ?").run(r.target.key, oldKey, id8);
+      }
+    } finally { db8.close(); }
+    rmSync(path.join(d8, ".localnet.env"));
+    rmSync(path.join(d8, ".silo.lock"));
+    const op8b = await open(d8);
+    try {
+      writeEnvAndLockfile(op8b);
+      expect(existsSync(path.join(d8, ".localnet.env"))).toBe(true);
+    } finally { op8b.finish(); }
   });
 });

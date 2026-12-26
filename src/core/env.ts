@@ -148,37 +148,29 @@ const renderEnvFile = (params: {
   return `${lines.join("\n")}\n`;
 };
 
-/** Rewrites the env file and lockfile from the current allocation without reporting. */
-export const refreshEnvAndLockfile = (owner: ProjectOperation): string => {
+const exportEnvAndLockfile = (owner: ProjectOperation): { envPath: string; changed: boolean } => {
   const current = owner.current();
   if (!current) throw new Error("Cannot export an unallocated project");
   const { state, urls, hostOrder, portOrder, urlOrder, configSource, configPath } = current.allocation;
-  const base = parseConfig(configSource, configPath);
-  const config = state.profile ? applyProfile(base, state.profile) : base;
-  const envPath = owner.file("env").path;
-  const envContent = renderEnvFile({
-    state,
-    config,
-    urls,
-    hostOrder,
-    portOrder,
-    urlOrder,
-    projectId: owner.projectId,
-    generation: owner.generation,
-  });
+  const config = state.profile ? applyProfile(parseConfig(configSource, configPath), state.profile) : parseConfig(configSource, configPath);
+  const envChanged = owner.file("env").publish(renderEnvFile({ state, config, urls, hostOrder, portOrder, urlOrder, projectId: owner.projectId, generation: owner.generation }));
+  const lockChanged = writeLockfile(owner);
+  return { envPath: owner.file("env").path, changed: envChanged || lockChanged };
+};
 
-  owner.file("env").publish(envContent);
-  writeLockfile(owner);
-  return envPath;
+/** Rewrites the env file and lockfile from the current allocation without reporting. */
+export const refreshEnvAndLockfile = (owner: ProjectOperation): string => exportEnvAndLockfile(owner).envPath;
+
+/** Writes the env file and lockfile, reports them, and returns whether either file was written. */
+export const publishEnvAndLockfile = (owner: ProjectOperation): { envPath: string; changed: boolean } => {
+  const result = exportEnvAndLockfile(owner);
+  logger.info(`Generated env file at ${result.envPath}`);
+  logger.info("Wrote lockfile");
+  return result;
 };
 
 /** Writes the env file and lockfile and reports them; a command reports its exports once and refreshes after that. */
-export const writeEnvAndLockfile = (owner: ProjectOperation): string => {
-  const envPath = refreshEnvAndLockfile(owner);
-  logger.info(`Generated env file at ${envPath}`);
-  logger.info("Wrote lockfile");
-  return envPath;
-};
+export const writeEnvAndLockfile = (owner: ProjectOperation): string => publishEnvAndLockfile(owner).envPath;
 
 export const appendGithubEnv = (owner: ProjectOperation, githubEnvPath: string): void => {
   const current = owner.current();

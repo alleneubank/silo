@@ -1,5 +1,5 @@
 import { ProjectOperation } from "../core/lease_store";
-import { writeEnvAndLockfile } from "../core/env";
+import { publishEnvAndLockfile } from "../core/env";
 import { deleteCluster } from "../backends/k3d";
 import { assertEngine, assertNamesAvailable, captureFinishedProducers, deleteOwnedContainers, deleteOwnedNetworks, findAnonymousLeaks, verifyResource } from "../backends/ownership";
 import { stopOwnedCommand } from "../core/owned_command";
@@ -24,7 +24,7 @@ export const down = async (options: { config: string; "delete-cluster": boolean;
       logger.info("Retired the unallocated project.");
       return true;
     }
-    for (const role of ["env", "lock", "kubeconfig"] as const) if (owner.fileReceipt(role)) owner.file(role).recover();
+    for (const role of ["env", "lock", "kubeconfig"] as const) if (owner.fileReceipt(role)) owner.file(role).recover(options.clean);
     let stoppedProcesses = false;
     for (const launch of owner.launches()) if (await stopOwnedCommand(launch)) stoppedProcesses = true;
     terminalGroups(owner);
@@ -68,6 +68,7 @@ export const down = async (options: { config: string; "delete-cluster": boolean;
     const retained = owner.resources();
     const hasRetainedData = retained.length > 0 || leaks.length > 0;
     owner.update({ ...current.allocation, state }, retained.length > 0 ? "retained" : "stopped", leakProblem);
+    let filesChanged = false;
     if (options.clean) {
       if (retained.length > 0) throw new SiloError(`CLEANUP_REQUIRED: retained resources (${retained.map(r => `${r.kind}/${r.name}`).join(", ")}); ownership snapshots and claims kept. down --delete-cluster --clean removes owned cluster containers/networks and receipt-verified image caches. Resolve other retained named volumes with their owner.`, "CLEANUP_REQUIRED");
       const proof = await owner.prepareRetirement();
@@ -75,12 +76,12 @@ export const down = async (options: { config: string; "delete-cluster": boolean;
       owner.retire(proof);
       logger.info("Retired the project, removed owned snapshots and released its claims.");
     } else {
-      writeEnvAndLockfile(owner);
+      filesChanged = publishEnvAndLockfile(owner).changed;
       const stopped = !stoppedProcesses ? "No owned processes were running" : hasRetainedData ? "Stopped owned processes" : "Stopped";
       const retention = hasRetainedData ? "resources and claims retained. Inspect status before clean." : "allocation remains reserved until down --clean.";
       logger.info(`${stopped}; ${retention}`);
     }
-    return options.clean || options["delete-cluster"] || effects.length > 0 || initial.phase !== (retained.length > 0 ? "retained" : "stopped");
+    return options.clean || options["delete-cluster"] || effects.length > 0 || filesChanged || initial.phase !== (retained.length > 0 ? "retained" : "stopped");
   } catch (error) {
     const current = owner.current();
     if (current) owner.noteFailure(error);

@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import path from "node:path";
 import { z } from "zod";
 import { MAX_OBJECTS, ListRowSchema, cacheBorrowed, enumerate, findVolumeBorrower, inspectObject, query, captureEngine, type BackendContext, type NamespaceEntry, type InspectedObject } from "./docker";
 export { captureEngine } from "./docker";
@@ -85,7 +86,7 @@ export const assertNamesAvailable = async (claims: Claim[], context: BackendCont
 };
 
 /** k3d tools omit runtime labels; its cluster label and owned cache bind the generation. */
-const toolsFromClusterCreate = async (owner: ProjectOperation, current: InspectedObject, provenance: CaptureProvenance): Promise<boolean> => {
+const toolsFromClusterCreate = async (owner: ProjectOperation, current: InspectedObject, provenance: CaptureProvenance, context: BackendContext = owner): Promise<boolean> => {
   const { receipt, volumeMounts } = current;
   const cluster = owner.current()!.allocation.state.identity.k3dClusterName;
   if (!provenance.clusterCreated || !cluster || receipt.source !== "k3d" || receipt.kind !== "container" || receipt.name !== `k3d-${cluster}-tools`) return false;
@@ -95,12 +96,12 @@ const toolsFromClusterCreate = async (owner: ProjectOperation, current: Inspecte
   const cache = owner.resources().filter(isOwnedImageCache).find(resource => resource.cluster === cluster &&
     volumeMounts.some(mount => mount.name === resource.name && mount.destination === "/k3d/images"));
   // A mount name cannot promote an observed cache or a replaced creation result.
-  return cache !== undefined && await verifyResource(owner, cache);
+  return cache !== undefined && await verifyResource(owner, cache, context);
 };
 
 /** Records only this generation's creation results, with its declared namespace and provenance. */
-const captureOwnedResources = async (owner: ProjectOperation, source: BackendReceipt["source"], provenance: CaptureProvenance): Promise<ObservedBackendReceipt[]> => {
-  await assertEngine(owner);
+const captureOwnedResources = async (owner: ProjectOperation, source: BackendReceipt["source"], provenance: CaptureProvenance, context: BackendContext = owner): Promise<ObservedBackendReceipt[]> => {
+  await assertEngine(owner, context);
   const allocation = owner.current()!.allocation;
   const cluster = allocation.state.identity.k3dClusterName;
   const registry = allocation.state.identity.k3dRegistryName?.split(":")[0];
@@ -123,8 +124,8 @@ const captureOwnedResources = async (owner: ProjectOperation, source: BackendRec
     (entry.kind === "network" && entry.name === `k3d-${cluster}`) ||
     (entry.kind === "volume" && entry.name === `k3d-${cluster}-images`)
   );
-  const namespace = await enumerate(owner);
-  await assertLabelledScope(owner, namespace);
+  const namespace = await enumerate(context);
+  await assertLabelledScope(owner, namespace, context);
   const entries = namespace.filter(e => selected(e, owner.resourceClaims()) && isK3d(e) === (source === "k3d"));
   // An absent immutable object remains in audit history, but cannot reserve a
   // name against the next creation result. No deletion occurs during capture.
@@ -137,7 +138,7 @@ const captureOwnedResources = async (owner: ProjectOperation, source: BackendRec
   const captured: ObservedBackendReceipt[] = [];
   for (const entry of entries) {
     const existing = prior.find(r => r.kind === entry.kind && r.name === entry.name);
-    const current = await inspectObject(entry, existing?.source ?? source, owner);
+    const current = await inspectObject(entry, existing?.source ?? source, context);
     if (existing) {
       assertResourceMatch(existing, current.receipt, entry);
       validatePublications(current);
@@ -150,10 +151,12 @@ const captureOwnedResources = async (owner: ProjectOperation, source: BackendRec
       entry.kind === "container" && entry.name === registry &&
       labels["k3d.cluster"] === allocation.state.identity.k3dClusterName;
     const composeRoot = labels["com.docker.compose.project.working_dir"];
+    const sameComposeRoot = composeRoot !== undefined && (() => {
+      try { return realpathSync(composeRoot) === owner.root; } catch { return path.resolve(composeRoot) === owner.root; }
+    })();
     const composeFromOwnedLaunch = source === "compose" && entry.kind === "container" &&
-      labels["com.docker.compose.project"] === allocation.state.identity.composeName && composeRoot !== undefined &&
-      realpathSync(composeRoot) === owner.root && provenance.composeLaunched;
-    if (!projectLabel && !registryFromClusterCreate && !composeFromOwnedLaunch && !await toolsFromClusterCreate(owner, current, provenance)) conflict(entry);
+      labels["com.docker.compose.project"] === allocation.state.identity.composeName && sameComposeRoot && provenance.composeLaunched;
+    if (!projectLabel && !registryFromClusterCreate && !composeFromOwnedLaunch && !await toolsFromClusterCreate(owner, current, provenance, context)) conflict(entry);
     validatePublications(current);
     captured.push(current.receipt);
   }
@@ -162,7 +165,7 @@ const captureOwnedResources = async (owner: ProjectOperation, source: BackendRec
 };
 
 /** Seals finished producers' recording before any cleanup effect can begin. */
-export const captureFinishedProducers = async (owner: ProjectOperation): Promise<void> => {
+export const captureFinishedProducers = async (owner: ProjectOperation, context: BackendContext = owner): Promise<void> => {
   const pending = owner.launches().filter((launch): launch is FinishedProducer =>
     launch.phase === "exited" && launch.started && launch.exitCode !== null && !launch.reconciled &&
     (launch.effect === "create" || launch.effect === "workload" || launch.effect === "hook"));
@@ -182,8 +185,8 @@ export const captureFinishedProducers = async (owner: ProjectOperation): Promise
   };
   // Direct creators operate on k3d's claimed namespace. Hooks and workloads can
   // also create Compose objects, whose root/launch provenance remains required.
-  await captureOwnedResources(owner, "k3d", provenance);
-  if (provenance.composeLaunched) await captureOwnedResources(owner, "compose", provenance);
+  await captureOwnedResources(owner, "k3d", provenance, context);
+  if (provenance.composeLaunched) await captureOwnedResources(owner, "compose", provenance, context);
   for (const launch of pending) owner.checkpointLaunch({ ...launch, terminal: true, reconciled: true });
 };
 
@@ -202,12 +205,12 @@ export const runProducerCommand = async (owner: ProjectOperation, command: strin
 };
 
 /** Revalidates exact IDs and creation identities before any deletion capability is used. */
-export const verifyResource = async (owner: ProjectOperation, receipt: BackendReceipt): Promise<boolean> => {
-  await assertEngine(owner);
-  const entries = await enumerate(owner);
+export const verifyResource = async (owner: ProjectOperation, receipt: BackendReceipt, context: BackendContext = owner): Promise<boolean> => {
+  await assertEngine(owner, context);
+  const entries = await enumerate(context);
   const entry = entries.find(e => e.kind === receipt.kind && (receipt.kind === "volume" ? e.name === receipt.name : e.id === receipt.id));
   if (!entry) return false;
-  const current = await inspectObject(entry, receipt.source, owner);
+  const current = await inspectObject(entry, receipt.source, context);
   assertResourceMatch(receipt, current.receipt, entry);
   return true;
 };

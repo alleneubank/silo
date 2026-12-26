@@ -115,19 +115,29 @@ and names the project ID and what it observed:
   `silo release <id>` from another directory (this permanently gives up its
   ports, names and ID), move the directory back, and rerun `silo env` or
   `silo up`.
-- **Moved, edited, or deleted directory/snapshots:** restore the original
-  directory or snapshots and run `silo down --clean`. Only if the original
-  directory was permanently deleted: move any replacement directory aside,
-  save any edits you want to keep and remove only the exact leftover generated
-  file paths listed in the error (for a k3d project using the default kubeconfig
-  location, that is `~/.kube/<cluster-name>`, never `~/.kube/config`), and run
-  `silo release <id>` — release permanently gives up the project's ports, names
-  and ID, and leftover generated files moved back fail with `PATH_CONFLICT`
-  until removed. On macOS APFS, backdating a project root's timestamps (such as
-  `touch -t`) also moves its birth time back, so a project with no exported
-  snapshots refuses after a device change and needs the same move-aside and
-  `silo release <id>` step. Run `silo prune --json` to remove unallocated,
-  unlocked records for missing roots.
+- **Moved, edited, or deleted directory or generated files:** if the project
+  folder is proved by an intact generated file in the root or by its recorded
+  directory creation time, deleting generated files or their nested output
+  folders (such as via `git clean -fdx`) does not lock the project — even after
+  a device-number change (`silo env` recreates `.localnet.env` and `.silo.lock`,
+  `silo up` writes kubeconfig, and `silo down --clean` retires the project).
+  Older 1.4.0–1.4.5 records have no stored directory creation time and stay
+  refused with `ROOT_CONFLICT` when no generated file remains on disk; a
+  different directory or volume with a different creation time is also refused.
+  When `ROOT_CONFLICT` occurs: attach any unmounted disk first; if you moved or
+  edited the original generated files and can put them back, restore them and
+  run `silo down --clean`. Otherwise: move the directory aside, save any edits
+  you want to keep and remove only the exact leftover generated file paths
+  listed in the error (for a k3d project using the default kubeconfig location,
+  that is `~/.kube/<cluster-name>`, never `~/.kube/config`), run
+  `silo release <id>` from another directory (release permanently gives up the
+  project's ports, names, and ID; remove any remaining Docker resources named
+  by `release` if prompted), move the directory back, and run `silo env`
+  (leftover generated files moved back fail with `PATH_CONFLICT` until removed).
+  On macOS APFS, backdating a project root's timestamps (such as `touch -t`)
+  also moves its birth time back, so a project with no intact generated files
+  refuses and needs the same move-aside and `silo release <id>` step. Run
+  `silo prune --json` to remove unallocated, unlocked records for missing roots.
 
 ## NAME_CONFLICT / PATH_CONFLICT / PATH_CHANGED
 
@@ -139,9 +149,22 @@ or choose a different project name. Never delete a peer object to proceed.
 Output and custom kubeconfig paths must be literal ASCII project-relative
 files. Separate roles cannot alias the same physical target, including case
 variants. Symlinks, hardlinks, traversal, config files and control paths
-refuse. A replaced snapshot or parent directory is not deleted. Restore the
-owner's original recorded object only when its identity is understood; do not
-edit `.silo.lock` or the SQLite store to manufacture permission.
+refuse. Deleting generated files or their nested output folders (such as
+`.localnet.env`, `.silo.lock`, `build/.localnet.env`, or `.localnet/kubeconfig`
+via `git clean -fdx`), or recreating those folders empty, does not lock a
+proved project on its own disk: `silo env` recreates the env file and lockfile,
+`silo up` writes kubeconfig, and `silo down --clean` retires the project
+without recreating deleted folders. A published file missing on a separate
+mounted sub-volume refuses with `PATH_CHANGED` naming both attaching the
+original volume and the release steps when the original volume is already
+attached (save any edits and remove remaining listed generated files, unmount
+the sub-volume, move the project aside, `silo release <id>`, move it back,
+remount, `silo env`). If a generated file was edited, copied to a
+new inode, or replaced outside silo, silo refuses with `PATH_CHANGED` so your
+text is not silently overwritten or deleted: save any edits you want to keep,
+remove that file, and rerun `silo env` or `silo down --clean`. A replaced
+parent directory containing a file is never deleted. Do not edit `.silo.lock`
+or the SQLite store to manufacture permission.
 
 ## PORT_BIND_CONFLICT
 
