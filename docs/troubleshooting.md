@@ -118,14 +118,16 @@ and names the project ID and what it observed:
 - **Moved, edited, or deleted directory/snapshots:** restore the original
   directory or snapshots and run `silo down --clean`. Only if the original
   directory was permanently deleted: move any replacement directory aside,
-  remove any recorded snapshot files still on disk (including any default
-  kubeconfig in `~/.kube`), and run `silo release <id>` — release permanently
-  gives up the project's ports, names and ID, and leftover snapshot files moved
-  back fail with `PATH_CONFLICT` until removed. On macOS APFS, backdating a
-  project root's timestamps (such as `touch -t`) also moves its birth time back,
-  so a project with no exported snapshots refuses after a device change and
-  needs the same move-aside and `silo release <id>` step. Run
-  `silo prune --json` to remove unallocated, unlocked records for missing roots.
+  save any edits you want to keep and remove only the exact leftover generated
+  file paths listed in the error (for a k3d project using the default kubeconfig
+  location, that is `~/.kube/<cluster-name>`, never `~/.kube/config`), and run
+  `silo release <id>` — release permanently gives up the project's ports, names
+  and ID, and leftover generated files moved back fail with `PATH_CONFLICT`
+  until removed. On macOS APFS, backdating a project root's timestamps (such as
+  `touch -t`) also moves its birth time back, so a project with no exported
+  snapshots refuses after a device change and needs the same move-aside and
+  `silo release <id>` step. Run `silo prune --json` to remove unallocated,
+  unlocked records for missing roots.
 
 ## NAME_CONFLICT / PATH_CONFLICT / PATH_CHANGED
 

@@ -285,35 +285,79 @@ export const openDatabase = (storePath: string, readonly: boolean, create = !rea
 
 const unallocatedAndUnlocked = (row: ProjectRow): boolean => row.generation === 0 && row.operation_token === null;
 
-const RELEASE_WARNING = "release permanently gives up the project's ports, names, and ID, and any leftover snapshot files moved back will fail with PATH_CONFLICT until removed";
+const pathMissing = (file: string): boolean => {
+  try { lstatSync(file); return false; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return true;
+    throw error;
+  }
+};
 
-const samePathInodeConflict = (canonical: string, row: ProjectRow): SiloError =>
-  new SiloError(
-    `ROOT_CONFLICT: ${canonical} has a different directory inode than recorded for project ${row.id}. If this project lives on a separate disk that is not mounted, attach that disk first. If the original directory was moved, restore it and run silo down --clean. Only if the original directory was permanently deleted: move this directory aside, remove any recorded snapshot files still on disk (including any default kubeconfig in ~/.kube), and run silo release ${row.id} — ${RELEASE_WARNING}.`,
+const pathExistsOrUnreadable = (file: string): boolean => {
+  try { lstatSync(file); return true; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
+};
+
+const existingRecordedFilePaths = (db: Database, row: Pick<ProjectRow, "id" | "generation">): string[] => {
+  if (row.generation <= 0) return [];
+  const receipts = db.query<JsonRow, [string, number]>(
+    "SELECT receipt FROM files WHERE project_id = ? AND generation = ?",
+  ).all(row.id, row.generation).map(r => FileReceiptSchema.parse(JSON.parse(r.receipt)));
+  const found = new Set<string>();
+  for (const receipt of receipts) {
+    if (receipt.role === "config") continue;
+    if (pathExistsOrUnreadable(receipt.target.path)) found.add(receipt.target.path);
+    if (receipt.pending?.action === "publish" && pathExistsOrUnreadable(receipt.pending.temporary)) {
+      found.add(receipt.pending.temporary);
+    }
+  }
+  return [...found];
+};
+
+const removeExistingFilesStep = (existing: readonly string[]): string =>
+  existing.length === 0 ? "" : `save any edits you want to keep and remove ${existing.join(", ")}, `;
+
+const RELEASE_WARNING = "release permanently gives up the project's ports, names, and ID, and any leftover generated files moved back will fail with PATH_CONFLICT until removed";
+
+const samePathInodeConflict = (db: Database, canonical: string, row: ProjectRow): SiloError => {
+  const removeStep = removeExistingFilesStep(existingRecordedFilePaths(db, row));
+  return new SiloError(
+    `ROOT_CONFLICT: ${canonical} has a different directory inode than recorded for project ${row.id}. If this project lives on a separate disk that is not mounted, attach that disk first. If the original directory was moved, restore it and run silo down --clean. Only if the original directory was permanently deleted: move this directory aside, ${removeStep}run silo release ${row.id} — ${RELEASE_WARNING}.`,
     "ROOT_CONFLICT",
     { details: { projectId: row.id, root: row.root } },
   );
+};
 
-const samePathLegacyNoSnapshotConflict = (canonical: string, row: ProjectRow): SiloError =>
-  new SiloError(
-    `ROOT_CONFLICT: ${canonical} matched project ${row.id}'s path and inode after a device-number change, but no recorded snapshot file remains on disk and this older record has no stored directory birth time. Nothing is exported on disk for this allocation (only reserved ports and names are held). If this project lives on a separate disk that is not mounted, attach that disk first. Otherwise, to release the reservation and reallocate: move ${canonical} aside, run silo release ${row.id} from another directory (release permanently gives up the project's ports, names, and ID), move the directory back, and rerun silo env or silo up.`,
+const samePathLegacyNoSnapshotConflict = (db: Database, canonical: string, row: ProjectRow): SiloError => {
+  const removeStep = removeExistingFilesStep(existingRecordedFilePaths(db, row));
+  return new SiloError(
+    `ROOT_CONFLICT: ${canonical} matched project ${row.id}'s path and inode after a device-number change, but no recorded snapshot file remains on disk and this older record has no stored directory birth time. Nothing is exported on disk for this allocation (only reserved ports and names are held). If this project lives on a separate disk that is not mounted, attach that disk first. Otherwise, to release the reservation and reallocate: move ${canonical} aside, ${removeStep}run silo release ${row.id} from another directory (release permanently gives up the project's ports, names, and ID), move the directory back, and rerun silo env or silo up.`,
     "ROOT_CONFLICT",
     { details: { projectId: row.id, root: row.root } },
   );
+};
 
-const samePathProofConflict = (canonical: string, row: ProjectRow, observation: string): SiloError =>
-  new SiloError(
-    `ROOT_CONFLICT: ${canonical} matched project ${row.id}'s path and inode after a device-number change, but ${observation}. If this project lives on a separate disk that is not mounted, attach that disk first. If the original directory or snapshots were moved, edited, or deleted, restore them and run silo down --clean. Only if the original directory was permanently deleted: move this directory aside, remove any recorded snapshot files still on disk (including any default kubeconfig in ~/.kube), and run silo release ${row.id} — ${RELEASE_WARNING}.`,
+const samePathProofConflict = (db: Database, canonical: string, row: ProjectRow, observation: string): SiloError => {
+  const removeStep = removeExistingFilesStep(existingRecordedFilePaths(db, row));
+  return new SiloError(
+    `ROOT_CONFLICT: ${canonical} matched project ${row.id}'s path and inode after a device-number change, but ${observation}. If this project lives on a separate disk that is not mounted, attach that disk first. If the original directory or snapshots were moved, edited, or deleted, restore them and run silo down --clean. Only if the original directory was permanently deleted: move this directory aside, ${removeStep}run silo release ${row.id} — ${RELEASE_WARNING}.`,
     "ROOT_CONFLICT",
     { details: { projectId: row.id, root: row.root } },
   );
+};
 
-const differentPathConflict = (canonical: string, row: ProjectRow): SiloError =>
-  new SiloError(
-    `ROOT_CONFLICT: ${canonical} conflicts with recorded root ${row.root} (project ${row.id}). If ${row.root} lives on a separate disk that is not mounted, attach that disk first and run a writable silo command there before retrying. If ${row.root} was moved here, move it back before running silo down --clean. Only if ${row.root} was permanently deleted: remove any remaining recorded snapshot files (including any default kubeconfig in ~/.kube) and run silo release ${row.id} — release permanently gives up that project's ports, names, and ID.`,
+const differentPathConflict = (db: Database, canonical: string, row: ProjectRow): SiloError => {
+  const removeStep = removeExistingFilesStep(existingRecordedFilePaths(db, row));
+  return new SiloError(
+    `ROOT_CONFLICT: ${canonical} conflicts with recorded root ${row.root} (project ${row.id}). If ${row.root} lives on a separate disk that is not mounted, attach that disk first and run a writable silo command there before retrying. If ${row.root} was moved here, move it back before running silo down --clean. Only if ${row.root} was permanently deleted: ${removeStep}run silo release ${row.id} — release permanently gives up that project's ports, names, and ID.`,
     "ROOT_CONFLICT",
     { details: { projectId: row.id, root: row.root } },
   );
+};
 
 const busyPeerConflict = (canonical: string, physical: string, peer: ProjectRow): SiloError =>
   new SiloError(
@@ -322,20 +366,13 @@ const busyPeerConflict = (canonical: string, physical: string, peer: ProjectRow)
     { details: { projectId: peer.id, root: peer.root } },
   );
 
-const unprovablePeerConflict = (canonical: string, physical: string, peer: ProjectRow, reason: string): SiloError =>
-  new SiloError(
-    `ROOT_CONFLICT: ${canonical} cannot claim device/inode ${physical} because project ${peer.id} (${peer.root}) still holds it and could not be proved at a new device number (${reason}). If ${peer.root} lives on a separate disk that is not mounted, attach that disk first. Otherwise resolve project ${peer.id} in ${peer.root} (restore its directory or snapshots and run silo down --clean, or only if ${peer.root} was permanently deleted, remove its remaining snapshot files and run silo release ${peer.id}, which permanently gives up its ports, names, and ID).`,
+const unprovablePeerConflict = (db: Database, canonical: string, physical: string, peer: ProjectRow, reason: string): SiloError => {
+  const removeStep = removeExistingFilesStep(existingRecordedFilePaths(db, peer));
+  return new SiloError(
+    `ROOT_CONFLICT: ${canonical} cannot claim device/inode ${physical} because project ${peer.id} (${peer.root}) still holds it and could not be proved at a new device number (${reason}). If ${peer.root} lives on a separate disk that is not mounted, attach that disk first. Otherwise resolve project ${peer.id} in ${peer.root} (restore its directory or generated files and run silo down --clean, or move ${peer.root} aside, ${removeStep}run silo release ${peer.id}, which permanently gives up its ports, names, and ID).`,
     "ROOT_CONFLICT",
     { details: { projectId: peer.id, root: peer.root } },
   );
-
-const pathMissing = (file: string): boolean => {
-  try { lstatSync(file); return false; }
-  catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return true;
-    throw error;
-  }
 };
 
 const fileMatchesInodeAndHash = (filePath: string, expectedDevice: string, expectedInode: string, expectedHash: string): boolean => {
@@ -419,16 +456,16 @@ const verifyRootContinuity = (db: Database, row: ProjectRow, identity: RootIdent
 const lookupProject = (db: Database, root: RootIdentity): ProjectRow | null => {
   const row = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND digest = ?").get(root.hash);
   if (!row) return null;
-  if (row.root !== root.canonical) throw differentPathConflict(root.canonical, row);
+  if (row.root !== root.canonical) throw differentPathConflict(db, root.canonical, row);
   if (row.physical_root !== root.physical) {
     if (unallocatedAndUnlocked(row)) return null;
     const parsed = parsePhysicalId(row.physical_root);
-    if (!parsed || parsed.inode !== root.inode) throw samePathInodeConflict(root.canonical, row);
+    if (!parsed || parsed.inode !== root.inode) throw samePathInodeConflict(db, root.canonical, row);
     if (row.generation > 0) {
       const proof = verifyRootContinuity(db, row, root);
       if (!proof.ok) {
-        if (proof.kind === "legacy-no-snapshot") throw samePathLegacyNoSnapshotConflict(root.canonical, row);
-        throw samePathProofConflict(root.canonical, row, proof.observation);
+        if (proof.kind === "legacy-no-snapshot") throw samePathLegacyNoSnapshotConflict(db, root.canonical, row);
+        throw samePathProofConflict(db, root.canonical, row, proof.observation);
       }
     }
   }
@@ -633,7 +670,7 @@ const clearRootConflicts = (db: Database, root: RootIdentity): void => {
   // Discard idle rows for this canonical path first.
   const sameDigest = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND digest = ?").all(root.hash);
   for (const row of sameDigest) {
-    if (!unallocatedAndUnlocked(row)) throw differentPathConflict(root.canonical, row);
+    if (!unallocatedAndUnlocked(row)) throw differentPathConflict(db, root.canonical, row);
     discardProject(db, row.id);
   }
   const occupant = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND physical_root = ?").get(root.physical);
@@ -642,29 +679,29 @@ const clearRootConflicts = (db: Database, root: RootIdentity): void => {
   const probe = tryRootIdentity(occupant.root);
   if (!probe.ok) {
     if (unallocatedAndUnlocked(occupant)) { discardProject(db, occupant.id); return; }
-    throw probe.missing ? differentPathConflict(root.canonical, occupant) : unprovablePeerConflict(root.canonical, root.physical, occupant, probe.reason);
+    throw probe.missing ? differentPathConflict(db, root.canonical, occupant) : unprovablePeerConflict(db, root.canonical, root.physical, occupant, probe.reason);
   }
   if (probe.identity.canonical !== occupant.root) {
     if (unallocatedAndUnlocked(occupant)) { discardProject(db, occupant.id); return; }
-    throw unprovablePeerConflict(root.canonical, root.physical, occupant, "its recorded path now resolves elsewhere");
+    throw unprovablePeerConflict(db, root.canonical, root.physical, occupant, "its recorded path now resolves elsewhere");
   }
   if (probe.identity.physical === occupant.physical_root) {
-    throw differentPathConflict(root.canonical, occupant);
+    throw differentPathConflict(db, root.canonical, occupant);
   }
   if (unallocatedAndUnlocked(occupant)) { discardProject(db, occupant.id); return; }
   if (peerDeviceBusy(occupant)) throw busyPeerConflict(root.canonical, root.physical, occupant);
   const parsed = parsePhysicalId(occupant.physical_root);
   if (!parsed || parsed.inode !== probe.identity.inode) {
-    throw unprovablePeerConflict(root.canonical, root.physical, occupant, "its directory inode differs");
+    throw unprovablePeerConflict(db, root.canonical, root.physical, occupant, "its directory inode differs");
   }
   if (occupant.generation > 0) {
     let proof: ContinuityResult;
     try { proof = verifyRootContinuity(db, occupant, probe.identity); }
     catch (error) {
       const code = error instanceof Error && "code" in error ? String(error.code) : "unreadable";
-      throw unprovablePeerConflict(root.canonical, root.physical, occupant, `its recorded files could not be read (${code})`);
+      throw unprovablePeerConflict(db, root.canonical, root.physical, occupant, `its recorded files could not be read (${code})`);
     }
-    if (!proof.ok) throw unprovablePeerConflict(root.canonical, root.physical, occupant, proof.observation);
+    if (!proof.ok) throw unprovablePeerConflict(db, root.canonical, root.physical, occupant, proof.observation);
   }
   refreshProvenProject(db, occupant, probe.identity.physical);
 };

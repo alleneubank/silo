@@ -1888,4 +1888,59 @@ describe("volume device-number recovery (#108)", () => {
       for (const restore of restorePerms.reverse()) restore();
     }
   });
+
+  test("ROOT_CONFLICT prints only exact existing recorded file paths and never a generic ~/.kube default", async () => {
+    // Project with NO kubeconfig and NO generated files left on disk -> omits removal clause and never mentions ~/.kube
+    const noFiles = project("conflict-no-files");
+    const op1 = await open(noFiles);
+    try {
+      await op1.allocate(allocation(noFiles, "cnf", 4360), claims("cnf", 4360), targets(noFiles));
+      writeEnvAndLockfile(op1);
+    } finally { op1.finish(); }
+    rmSync(path.join(noFiles, ".localnet.env"));
+    rmSync(path.join(noFiles, ".silo.lock"));
+    const st1 = fs.statSync(noFiles, { bigint: true });
+    // Simulate a 1.4.x record (no rootBirthtimeNs) across a device-number change
+    const dbNoBirth = new Database(storePath);
+    try {
+      const row = dbNoBirth.query<{ snapshot: string }, [string]>("SELECT snapshot FROM allocations WHERE project_id = ?").get(op1.projectId)!;
+      const parsed = JSON.parse(row.snapshot) as Record<string, unknown>;
+      delete parsed.rootBirthtimeNs;
+      dbNoBirth.query("UPDATE allocations SET snapshot = ? WHERE project_id = ?").run(JSON.stringify(parsed), op1.projectId);
+    } finally { dbNoBirth.close(); }
+    rewriteStoredDevice(String(st1.dev), String(st1.dev + 501n), op1.projectId);
+
+    let msg1 = "";
+    try { await open(noFiles); } catch (error) { msg1 = (error as Error).message; }
+    expect(msg1).toContain("ROOT_CONFLICT");
+    expect(msg1).not.toContain("~/.kube");
+    expect(msg1).not.toContain("default kubeconfig");
+    expect(msg1).not.toContain("save any edits you want to keep and remove");
+
+    // Project WITH an existing external kubeconfig file -> prints that exact path, advises saving edits, never generic ~/.kube
+    const withKube = project("conflict-with-kube");
+    const kubeDir = path.join(base, "exact-kube-dir");
+    mkdirSync(kubeDir, { recursive: true });
+    const kubeTarget = prepareFileTarget(kubeDir, "silo-mycluster", "kubeconfig");
+    const op2 = await open(withKube);
+    try {
+      await op2.allocate(allocation(withKube, "cwk", 4361), claims("cwk", 4361), [
+        ...targets(withKube), { role: "kubeconfig", target: kubeTarget },
+      ]);
+      writeEnvAndLockfile(op2);
+      op2.file("kubeconfig").publish("apiVersion: v1\n");
+    } finally { op2.finish(); }
+    rmSync(path.join(withKube, ".localnet.env"));
+    rmSync(path.join(withKube, ".silo.lock"));
+    // Simulate a replaced directory inode so samePathInodeConflict fires
+    renameSync(withKube, `${withKube}-aside`);
+    mkdirSync(withKube, { recursive: true });
+    writeFileSync(path.join(withKube, "silo.toml"), 'version = 1\n[ports]\nAPP_PORT = 4361\n');
+
+    let msg2 = "";
+    try { await open(withKube); } catch (error) { msg2 = (error as Error).message; }
+    expect(msg2).toContain("ROOT_CONFLICT");
+    expect(msg2).toContain(`save any edits you want to keep and remove ${kubeTarget.path}`);
+    expect(msg2).not.toContain("any default kubeconfig in ~/.kube");
+  });
 });
