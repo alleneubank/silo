@@ -946,9 +946,9 @@ esac
   expect(b3EnvAfter.exitCode, `${b3EnvAfter.stdout.toString()}\n${b3EnvAfter.stderr.toString()}`).toBe(0);
   expect(invoke(b3, "down", "--clean").exitCode).toBe(0);
 
-  // 6. Word-for-word `silo release` follow-through for every release-offering state-table cell (Rows 4, 12, 13, 15/16 with external file, 19/B6)
+  // 6. Word-for-word `silo release` follow-through for every release-offering state-table cell (Rows 4, 12, 13, 15/16 with external file)
   const followReleaseSteps = (dir: string, message: string, id: string, expectFiles: string[]) => {
-    const match = message.match(/save any edits you want to keep and remove (.+?), (?:unmount |move |run silo release )/);
+    const match = message.match(/save any edits you want to keep and remove (.+?), (?:move |run silo release )/);
     if (expectFiles.length === 0) {
       expect(match).toBeNull();
     } else {
@@ -1018,7 +1018,7 @@ esac
   expect(row16Err.code).toBe("ROOT_CONFLICT");
   followReleaseSteps(row16, row16Err.message, row16Id, [row16Kube]);
 
-  // Row 19 (B6): deleted file on separate-volume external target (~/.kube) with .localnet.env + .silo.lock still intact -> names both files -> release -> env succeeds
+  // Row 19 (B6): deleted file on separate-volume external target (~/.kube) -> refuses, keeps the project, and offers neither removal nor release
   const row19 = path.join(base, "rel-row19");
   mkdirSync(row19);
   writeFileSync(path.join(row19, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n[k3d]\nenabled = true\n');
@@ -1038,5 +1038,7 @@ esac
   } finally { db19.close(); }
   const row19Err = JSON.parse(invoke(row19, "down", "--clean").stdout.toString());
   expect(row19Err.code).toBe("PATH_CHANGED");
-  followReleaseSteps(row19, row19Err.message, row19Id, [path.join(realpathSync(row19), ".localnet.env"), path.join(realpathSync(row19), ".silo.lock")]);
+  expect(row19Err.message).toContain("cannot tell a deleted file from a missing disk");
+  expect(row19Err.message).not.toMatch(/\bremove\b|silo release/i);
+  expect(JSON.parse(invoke(row19, "status").stdout.toString()).project.projectId).toBe(row19Id);
 }, 60_000);

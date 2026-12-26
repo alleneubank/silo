@@ -114,7 +114,8 @@ export const rebindDevice = (identity: string, oldDevice: string, newDevice: str
 
 type ParentStatus =
   | { status: "ok"; stat: BigIntStats }
-  | { status: "missing"; missingPath: string; existingAncestor: string }
+  /** `stat` is the nearest folder on the path that exists. */
+  | { status: "missing"; missingPath: string; stat: BigIntStats }
   | { status: "changed"; path: string }
   | { status: "identity-changed"; stat: BigIntStats };
 
@@ -123,22 +124,13 @@ export const inspectFileParent = (target: FileTarget): ParentStatus => {
   const relative = path.relative(target.base, target.parent);
   if (relative.startsWith("..") || path.isAbsolute(relative)) return { status: "changed", path: target.parent };
   let current = target.base;
-  try {
-    if (!statSync(current, { bigint: true }).isDirectory()) return { status: "changed", path: current };
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return { status: "missing", missingPath: current, existingAncestor: path.dirname(current) };
-    if (code === "ENOTDIR") return { status: "changed", path: current };
-    throw error;
-  }
+  if (directoryIdentity(current) === null) return { status: "changed", path: current };
   for (const component of relative ? relative.split(path.sep) : []) {
     const next = path.join(current, component);
     let part;
     try { part = lstatSync(next); }
     catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") return { status: "missing", missingPath: next, existingAncestor: current };
-      if (code === "ENOTDIR") return { status: "changed", path: current };
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing", missingPath: next, stat: statSync(current, { bigint: true }) };
       throw error;
     }
     if (!part.isDirectory() || part.isSymbolicLink()) return { status: "changed", path: next };
@@ -167,9 +159,5 @@ export const refreshTargetDevice = (target: FileTarget): { target: FileTarget; o
 };
 
 export const verifyFileParent = (target: FileTarget): void => {
-  const state = inspectFileParent(target);
-  if (state.status === "ok") return;
-  if (state.status === "changed") throw new SiloError(`PATH_CHANGED: output parent changed (symlink or non-directory): ${state.path}. Remove the link or unexpected entry and retry.`, "PATH_CHANGED");
-  if (state.status === "missing") throw new SiloError(`PATH_CHANGED: output parent is missing: ${state.missingPath}`, "PATH_CHANGED");
-  throw new SiloError(`PATH_CHANGED: output parent identity changed: ${target.parent}`, "PATH_CHANGED");
+  if (inspectFileParent(target).status !== "ok") throw new SiloError(`PATH_CHANGED: output parent changed: ${target.parent}`, "PATH_CHANGED");
 };

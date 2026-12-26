@@ -53,8 +53,8 @@ explicit name/path conflicts refuse. Generated names have a bounded retry.
 Published generation ports never drift to match a backend's accidental bind.
 Silo never kills a non-silo listener or treats its response as readiness.
 
-REQ-ROOT-001: project lookup matches the canonical path and directory inode
-and proves the folder by either an intact in-root silo-authored snapshot on the
+REQ-ROOT-001: project lookup matches the canonical path and directory inode and
+proves the folder by either an intact in-root silo-authored snapshot on the
 root's own device (matching its literal parent inode, file inode and SHA-256
 digest) or, when every expected in-root snapshot is absent (including a missing
 subdirectory below the root on the root's own device, or a pending delete whose
@@ -66,25 +66,30 @@ records without `rootBirthtimeNs` and filesystems reporting no birth time
 (`0n`) refuse with `ROOT_CONFLICT` when no in-root snapshot remains rather than
 matching on age or config bytes. A raw block-level copy or `ditto` preserving
 path, inode and birth time is outside the threat model. Symlinks, native case
-and normalization aliases of a root share its project and mutex. Hash collisions
-refuse. An inode match at another path grants no project authority. `status`
-verifies read-only without writing. A writable operation refreshes the verified
-project's `st_dev` across `projects`, `files`, `sinks` and `file-target`
-`claims` in one `BEGIN IMMEDIATE` transaction while keeping `<dev>/<ino>` and
-store formats 3/4, without reading any peer's disk. Independent volumes
-(sub-mountpoints or separate `~/.kube` volumes) are rebound only when at least
-one snapshot on that device matches on disk. Any peer holding a colliding
-`physical_root` or distinct-path `file-target` key has only that colliding entry
-moved onto its own unique `stale:<id>:<dev>` placeholder (preserving its inode,
-ports, names, resources and operation token; refused by released 1.4.x clients
-until the peer next runs a command and passes its own proof). A peer holding the
-same canonical parent and folded leaf remains `PATH_CONFLICT`. A brand-new
-project without an existing record discards a stale/missing idle peer, refreshes
-a provably stale non-live peer, and otherwise refuses with `ROOT_CONFLICT`
-naming the peer (including when the peer's path or files cannot be read).
-Allocated or locked records keep their ownership. Checks:
-`src/core/lease_store.test.ts` and `src/commands/ci.test.ts`, volume
-device-number recovery, missing recorded root, aliases and prune cases.
+and normalization aliases of a root share its project and mutex. Hash
+collisions refuse. An inode match at another path grants no project authority.
+`status` verifies read-only without writing. A writable operation refreshes the
+verified project's `st_dev` across `projects`, `files`, `sinks` and
+`file-target` `claims` in one `BEGIN IMMEDIATE` transaction while keeping
+`<dev>/<ino>` and store formats 3/4, without reading any peer's disk. A record
+that shares the root's stored number is renumbered with it, and no other record
+ever starts to share it: a record of another disk that holds the root's new
+number is marked `stale:<id>:other-disk:<dev>` in that transaction. A record of
+another disk follows a new number only when its file is intact there or no file
+is expected there. A live `file-target` key is claimed only for a folder that
+exists; the record of a missing folder keeps its own placeholder. Any peer
+holding a colliding `physical_root` or distinct-path `file-target` key has only
+that colliding entry moved onto its own unique `stale:<id>:<dev>` placeholder
+(preserving its inode, ports, names, resources and operation token; refused by
+released 1.4.x clients until the peer next runs a command and passes its own
+proof). A peer holding the same canonical parent and folded leaf remains
+`PATH_CONFLICT`. A brand-new project without an existing record discards a
+stale/missing idle peer, refreshes a provably stale non-live peer, and
+otherwise refuses with `ROOT_CONFLICT` naming the peer (including when the
+peer's path or files cannot be read). Allocated or locked records keep their
+ownership. Checks: `src/core/lease_store.test.ts` and
+`src/commands/ci.test.ts`, volume device-number recovery, missing recorded
+root, aliases and prune cases.
 
 ## Lifecycle authority
 
@@ -373,37 +378,36 @@ No arbitrary path writer or deletion grant bypasses the owned-file capability.
 
 Exports use exclusive temporary files, fsync, durable pending inode/hash
 receipts, atomic publication and parent fsync. Publishing into an absent target
-uses `link` followed by `unlink` of the temporary file so a foreign file
-appearing before publication fails with `EEXIST` and is never overwritten;
-recovery recognizes silo's own two-link state (`nlink === 2` on the recorded
-inode and digest) and completes the temporary unlink while rejecting any third
-link. Where the filesystem does not support hard links (`ENOTSUP`/`EPERM`/etc.,
-such as ExFAT or FUSE), publication falls back to exclusive create (`O_EXCL |
-O_NOFOLLOW`), write, fsync and temporary unlink. `down --clean` discards silo's
-own verified pending temporary file instead of publishing it first. Below a
-proved project root on the root's own disk, a generated file whose target is
-absent follows its literal non-symlink path (whether its parent folder is
-missing or recreated empty, rebinding all roles sharing that folder); a foreign
-file inside a recreated folder still refuses with `PATH_CHANGED`. Unpublished
-targets outside the root or on another disk rebind to their literal parent path;
-absent published targets on an unprovable separate disk refuse with
-`PATH_CHANGED` naming both reattaching the original volume and the release way
-out when the original volume is already attached. Missing env and lock files
-are recreated by `env`, `up`, `ci`, or `down`; a missing kubeconfig is written
-by `up`; `down --clean` retires without recreating deleted folders. Any present
-changed, copied, or foreign file still refuses with `PATH_CHANGED` and leaves
-its bytes intact; removing that file then allows `env` or `down --clean` to
-proceed. Cleanup uses the stored target, never a newly edited config. CI exports
-claim a separate append-only sink with no deletion authority; simultaneous
-writers and snapshot aliases refuse.
+uses `link` followed by `unlink` of the temporary file, so a foreign file that
+appears first is never overwritten; recovery recognizes silo's own two-link
+state and rejects any third link. Where the filesystem has no hard links (such
+as ExFAT or FUSE), publication checks that the target is absent and renames the
+temporary file, so a write that is cut off never leaves a partial target; a
+foreign file created between the check and the rename would be replaced.
+`down --clean` discards silo's own verified temporary file instead of
+publishing it first.
+
+A generated file counts as deleted only when the project root is proved, the
+record shares the root's disk, the nearest existing folder on its literal
+non-symlink path is on that disk now, and nothing is at its path. It is then
+written again at that path, whether its folder is missing or was recreated
+empty, or its record is cleared by `down --clean` without recreating folders.
+Missing env and lock files are written by `env`, `up`, `ci` or `down`; a
+missing kubeconfig is written by `up`. For a file on any other disk silo cannot
+tell a deletion from a missing disk: it refuses with `PATH_CHANGED`, changes
+nothing, and never advises removing the file. Any changed, copied or foreign
+file on the project's own disk refuses with `PATH_CHANGED`, keeps its bytes,
+and is named together with every other changed file; removing the named files
+lets `env` or `down --clean` proceed. When removal would not prove the root,
+the refusal is `ROOT_CONFLICT` and offers restoring the originals before
+`release`. Cleanup uses the stored target, never a newly edited config. CI
+exports claim a separate append-only sink with no deletion authority;
+simultaneous writers and snapshot aliases refuse.
 
 Generation claim release uses one file-obligation boundary for reconfiguration
 and retirement. Every prior snapshot must transfer its exact recorded path and
-receipt (or transfer as unpublished when its verified parent is intact inside a
-proved root and the file is absent on disk; a missing in-root parent folder for
-the same configured path is recreated and rebound atomically before
-reallocation) or be cleaned first, including roles omitted by the next
-configuration.
+receipt, or transfer as unpublished once its deletion is proved, or be cleaned
+first, including roles omitted by the next configuration.
 Disabling k3d with a published kubeconfig therefore requires `down --clean`
 before reallocation. A folded target key does not authorize changing the path's
 spelling. A failed parent sync keeps the rename/unlink pending, even if its

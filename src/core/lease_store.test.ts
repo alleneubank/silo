@@ -2533,7 +2533,7 @@ describe("missing and edited generated files (#111)", () => {
     expect(msg).not.toContain(`run silo release ${id}`);
   });
 
-  test("B5: filesystem without hard links falls back to O_EXCL publish, never overwrites a racing file, and clean discards pending temp", async () => {
+  test("B5: filesystem without hard links publishes by rename, keeps a file that appeared first, and clean discards pending temp", async () => {
     const root = project("b5-exfat");
     const op = await open(root);
     try {
@@ -2548,23 +2548,15 @@ describe("missing and edited generated files (#111)", () => {
         expect(readFileSync(envPath, "utf8")).toBe("exfat-bytes\n");
         expect(op.fileReceipt("env")?.pending).toBeNull();
 
-        // Racing file before O_EXCL fallback must NOT be overwritten
+        // A foreign file that appears before the fallback must NOT be overwritten
         rmSync(envPath);
         op.file("env").recover();
-        const realOpenSync = fs.openSync;
-        let raced = false;
-        const openSpy = spyOn(fs, "openSync").mockImplementation(((p: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
-          if (!raced && String(p) === envPath) {
-            raced = true;
-            writeFileSync(envPath, "RACING_FOREIGN=1\n");
-          }
-          return realOpenSync(p, flags as fs.OpenMode, mode);
-        }) as typeof fs.openSync);
-        try {
-          expect(() => op.file("env").publish("must not overwrite\n")).toThrow("PATH_CHANGED");
-          expect(raced).toBe(true);
-          expect(readFileSync(envPath, "utf8")).toBe("RACING_FOREIGN=1\n");
-        } finally { openSpy.mockRestore(); }
+        enotsupSpy.mockImplementationOnce(() => {
+          writeFileSync(envPath, "RACING_FOREIGN=1\n");
+          throw Object.assign(new Error("Operation not supported"), { code: "ENOTSUP" });
+        });
+        expect(() => op.file("env").publish("must not overwrite\n")).toThrow("PATH_CHANGED");
+        expect(readFileSync(envPath, "utf8")).toBe("RACING_FOREIGN=1\n");
 
         // Pending temp discarded directly on remove(clean) without calling linkSync
         rmSync(envPath);
@@ -2580,7 +2572,7 @@ describe("missing and edited generated files (#111)", () => {
     } finally { op.finish(); }
   });
 
-  test("B6: deleted file on attached sub-mountpoint names unmount + move-aside + release + remount + env steps", async () => {
+  test("B6: a file deleted on another attached disk refuses, and the text offers neither removal nor release", async () => {
     const root = project("b6-submount-msg");
     const op = await open(root);
     let id = "";
@@ -2623,19 +2615,10 @@ describe("missing and edited generated files (#111)", () => {
         let msg = "";
         try { reopened.file("env").publish("retry\n"); } catch (error) { msg = (error as Error).message; }
         expect(msg).toContain("PATH_CHANGED");
-        expect(msg).toContain(`save any edits you want to keep and remove ${path.join(fs.realpathSync(root), ".silo.lock")}`);
-        expect(msg).not.toContain(`remove ${path.join(outDir, ".localnet.env")}`);
-        expect(msg).toContain(`unmount ${outDir}`);
-        expect(msg).toContain(`silo release ${id}`);
-        expect(msg).toContain("silo env");
-        // When .silo.lock is also gone, no removable file is named
-        rmSync(path.join(root, ".silo.lock"));
-        let msgNoLock = "";
-        try { reopened.file("env").publish("retry\n"); } catch (error) { msgNoLock = (error as Error).message; }
-        expect(msgNoLock).toContain("PATH_CHANGED");
-        expect(msgNoLock).not.toContain("save any edits you want to keep and remove");
-        expect(msgNoLock).toContain(`unmount ${outDir}`);
-        expect(msgNoLock).toContain(`silo release ${id}`);
+        expect(msg).toContain("cannot tell a deleted file from a missing disk");
+        expect(msg).not.toMatch(/\bremove\b|unmount|silo release/i);
+        expect(() => reopened.file("env").remove()).toThrow("PATH_CHANGED");
+        expect(reopened.fileReceipt("env")?.published).not.toBeNull();
       } finally { reopened.finish(); }
     } finally { subSpy.mockRestore(); }
   });
@@ -2711,7 +2694,7 @@ describe("missing and edited generated files (#111)", () => {
       expect(forceMsg).toContain("Save any edits");
     } finally { op3.finish(); }
 
-    // Defect 4 & 5 (Row 18 & Row 19): sub-mountpoint intact + lock deleted + root st_dev changed succeeds; sub-mountpoint deleted + lock deleted gives B6 unmount steps
+    // Defect 4 & 5 (Row 18 & Row 19): sub-mountpoint intact + lock deleted + root st_dev changed succeeds; sub-mountpoint deleted + lock deleted refuses
     const d4 = project("audit-d4-submount");
     const op4 = await open(d4);
     let id4 = "";
@@ -2755,17 +2738,17 @@ describe("missing and edited generated files (#111)", () => {
     try {
       // Row 18: sub-mountpoint intact + lock deleted + root st_dev changed -> root proves via birthtimeNs, sub-mountpoint intact
       expect(ProjectOperation.inspect(d4, storePath)?.projectId).toBe(id4);
-      // Row 19: delete sub-mountpoint file too -> still B6 PATH_CHANGED naming unmount (not ROOT_CONFLICT!)
+      // Row 19: delete sub-mountpoint file too -> still PATH_CHANGED (not ROOT_CONFLICT!)
       rmSync(path.join(out4, ".localnet.env"));
       const op4b = await open(d4);
       try {
         let msg = "";
         try { op4b.file("env").publish("x\n"); } catch (e) { msg = (e as Error).message; }
         expect(msg).toContain("PATH_CHANGED");
-        expect(msg).toContain(`unmount ${out4}`);
+        expect(msg).toContain("cannot tell a deleted file from a missing disk");
       } finally { op4b.finish(); }
     } finally { statSpy4.mockRestore(); lstatSpy4.mockRestore(); }
-    // Row 19 swapped empty disk B (different st_dev fakeSub4B) -> B6 PATH_CHANGED naming unmount
+    // Row 19 swapped empty disk B (different st_dev fakeSub4B) -> PATH_CHANGED
     const swapSpy4 = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
       const res = realStat4(p, opts as Parameters<typeof fs.statSync>[1]);
       if (String(p) === out4 && typeof res === "object" && "dev" in res) return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: fakeSub4B });
@@ -2777,7 +2760,7 @@ describe("missing and edited generated files (#111)", () => {
         let msg = "";
         try { op4c.file("env").remove(); } catch (e) { msg = (e as Error).message; }
         expect(msg).toContain("PATH_CHANGED");
-        expect(msg).toContain(`unmount ${out4}`);
+        expect(msg).toContain("cannot tell a deleted file from a missing disk");
       } finally { op4c.finish(); }
     } finally { swapSpy4.mockRestore(); }
 
@@ -2853,5 +2836,211 @@ describe("missing and edited generated files (#111)", () => {
       writeEnvAndLockfile(op8b);
       expect(existsSync(path.join(d8, ".localnet.env"))).toBe(true);
     } finally { op8b.finish(); }
+  });
+
+  /** Moves one role's record, with its claim, to another device number or folder inode, as an earlier boot or a peer left it. */
+  const rewriteRecord = (projectId: string, role: string, device: string, inode?: string) => {
+    const db = new Database(storePath);
+    try {
+      const row = db.query<{ receipt: string }, [string, string]>("SELECT receipt FROM files WHERE project_id = ? AND role = ?").get(projectId, role)!;
+      const r = JSON.parse(row.receipt) as FileReceipt;
+      const oldKey = r.target.key;
+      r.target.parentDevice = device;
+      r.target.parentInode = inode ?? r.target.parentInode;
+      r.target.key = `${device}/${r.target.parentInode}/${path.basename(r.target.path).toLowerCase()}`;
+      if (r.published) r.published.identity = `${device}/${r.published.identity.split("/")[1]}`;
+      db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND role = ?").run(JSON.stringify(r), projectId, role);
+      db.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ?").run(r.target.key, oldKey, projectId);
+    } finally { db.close(); }
+  };
+
+  const allocateWithOutput = async (root: string, name: string, port: number, output: string): Promise<string> => {
+    const op = await open(root);
+    try {
+      await op.allocate(allocation(root, name, port), claims(name, port), [
+        ...targets(root).filter(t => t.role !== "env"),
+        { role: "env", target: prepareFileTarget(root, output, "env") },
+      ]);
+      writeEnvAndLockfile(op);
+      return op.projectId;
+    } finally { op.finish(); }
+  };
+
+  const messageOf = (run: () => unknown): string => {
+    try { run(); } catch (error) { return (error as Error).message; }
+    return "";
+  };
+
+  test("a file on a detached disk is never taken for deleted when the project's disk receives that disk's old number", async () => {
+    const root = project("number-reuse");
+    const id = await allocateWithOutput(root, "nr", 4440, "out/.localnet.env");
+    const { dev } = fs.statSync(root, { bigint: true });
+    // Earlier boot: the project's disk was dev+500 and out/ was another disk, numbered dev. Now the project's disk is dev.
+    rewriteStoredDevice(String(dev), String(dev + 500n), id);
+    rewriteRecord(id, "env", String(dev), "2");
+    // The other disk is out: out/ is the empty mount-point folder on the project's own disk.
+    rmSync(path.join(root, "out/.localnet.env"));
+
+    // The second round starts from the renumbered store.
+    for (let round = 0; round < 2; round++) {
+      const op = await open(root);
+      try {
+        expect(messageOf(() => op.file("env").publish("must not be written\n"))).toContain("cannot tell a deleted file from a missing disk");
+        expect(messageOf(() => op.file("env").remove())).toContain("PATH_CHANGED");
+        expect(existsSync(path.join(root, "out/.localnet.env"))).toBe(false);
+        expect(op.fileReceipt("env")?.published).not.toBeNull();
+      } finally { op.finish(); }
+    }
+  });
+
+  test("a file hidden by a disk mounted over its deleted-looking folder is not taken for deleted", async () => {
+    const root = project("hidden-by-mount");
+    await allocateWithOutput(root, "hm", 4441, "out/env/.localnet.env");
+    const outDir = path.join(fs.realpathSync(root), "out");
+    renameSync(path.join(outDir, "env"), path.join(root, "hidden"));
+    const realStatSync = fs.statSync;
+    const mounted = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      const res = realStatSync(p, opts as Parameters<typeof fs.statSync>[1]);
+      return String(p) === outDir && typeof res === "object" && typeof res.dev === "bigint"
+        ? Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: res.dev + 700n }) : res;
+    }) as typeof fs.statSync);
+    try {
+      const op = await open(root);
+      try {
+        expect(messageOf(() => op.file("env").publish("must not be written\n"))).toContain("PATH_CHANGED");
+        expect(existsSync(path.join(outDir, "env"))).toBe(false);
+      } finally { op.finish(); }
+    } finally { mounted.mockRestore(); }
+    renameSync(path.join(root, "hidden"), path.join(outDir, "env"));
+    const back = await open(root);
+    try { back.file("env").verify(); } finally { back.finish(); }
+  });
+
+  test("an edited file on another disk refuses without telling its owner to delete it, and accepts the original bytes", async () => {
+    const root = project("edited-elsewhere");
+    const id = await allocateWithOutput(root, "ee", 4442, "out/.localnet.env");
+    const outDir = path.join(fs.realpathSync(root), "out");
+    const file = path.join(outDir, ".localnet.env");
+    const other = String(fs.statSync(root, { bigint: true }).dev + 710n);
+    rewriteRecord(id, "env", other);
+    const original = readFileSync(file, "utf8");
+    writeFileSync(file, `${original}MINE=1\n`);
+    const [realStat, realLstat] = [fs.statSync, fs.lstatSync];
+    const onOtherDisk = (p: fs.PathLike, res: unknown): unknown =>
+      String(p).startsWith(outDir) && res !== null && typeof res === "object" && "dev" in res && typeof res.dev === "bigint"
+        ? Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: BigInt(other) }) : res;
+    const spies = [
+      spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => onOtherDisk(p, realStat(p, opts as Parameters<typeof fs.statSync>[1]))) as typeof fs.statSync),
+      spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => onOtherDisk(p, realLstat(p, opts as Parameters<typeof fs.lstatSync>[1]))) as typeof fs.lstatSync),
+    ];
+    try {
+      const op = await open(root);
+      try {
+        const message = messageOf(() => op.file("env").publish("new\n"));
+        expect(message).toContain("PATH_CHANGED");
+        expect(message).toContain("Do not delete it");
+        expect(message).not.toMatch(/\bremove\b|silo release/i);
+        writeFileSync(file, original);
+        op.file("env").verify();
+      } finally { op.finish(); }
+    } finally { for (const spy of spies) spy.mockRestore(); }
+  });
+
+  test("a project whose folder is deleted never takes the live key of a peer that got the folder's inode", async () => {
+    const [a, b] = [project("inode-owner"), project("inode-loser")];
+    await allocateWithOutput(a, "io", 4443, "build/.localnet.env");
+    const idB = await allocateWithOutput(b, "il", 4444, "build/.localnet.env");
+    const folderA = fs.statSync(path.join(a, "build"), { bigint: true });
+    // A's recreated folder received the inode B's folder had, so B's record was parked.
+    rmSync(path.join(b, "build"), { recursive: true });
+    rewriteRecord(idB, "env", `stale:${idB}:${folderA.dev}`, String(folderA.ino));
+
+    const running = await open(a);
+    try {
+      const peer = await open(b);
+      try {
+        expect(running.fileReceipt("env")?.target.parentDevice).toBe(String(folderA.dev));
+        running.file("env").publish("refreshed at the end of up\n");
+        peer.file("env").publish("recreated\n");
+      } finally { peer.finish(); }
+      running.file("env").verify();
+    } finally { running.finish(); }
+  });
+
+  test("a write cut off on a filesystem without hard links never leaves a partial lockfile", async () => {
+    const root = project("cut-off");
+    const op = await open(root);
+    const lockPath = path.join(fs.realpathSync(root), ".silo.lock");
+    const [realOpen, realWrite] = [fs.openSync, fs.writeFileSync];
+    const targetFds = new Set<unknown>();
+    const spies = [
+      spyOn(fs, "linkSync").mockImplementation(() => { throw Object.assign(new Error("Operation not supported"), { code: "ENOTSUP" }); }),
+      spyOn(fs, "openSync").mockImplementation((p, flags, mode) => {
+        const fd = realOpen(p, flags, mode);
+        if (String(p) === lockPath) targetFds.add(fd);
+        return fd;
+      }),
+      spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
+        if (targetFds.has(file)) throw Object.assign(new Error("No space left on device"), { code: "ENOSPC" });
+        realWrite(file, data, options);
+      }),
+    ];
+    try {
+      await op.allocate(allocation(root, "co", 4445), claims("co", 4445), targets(root));
+      messageOf(() => writeEnvAndLockfile(op));
+    } finally { for (const spy of spies) spy.mockRestore(); op.finish(); }
+    const next = await open(root);
+    try {
+      writeEnvAndLockfile(next);
+      expect(JSON.parse(readFileSync(lockPath, "utf8")).projectId).toBe(next.projectId);
+    } finally { next.finish(); }
+  });
+
+  test("when both generated files were replaced, the first message names both, and removing them keeps the project", async () => {
+    const root = project("both-replaced");
+    const id = await allocateWithOutput(root, "br", 4446, ".localnet.env");
+    const files = [".localnet.env", ".silo.lock"].map(name => path.join(fs.realpathSync(root), name));
+    for (const file of files) { const bytes = readFileSync(file); renameSync(file, `${file}.old`); writeFileSync(file, bytes); }
+
+    const op = await open(root);
+    try {
+      const first = messageOf(() => writeEnvAndLockfile(op));
+      for (const file of files) expect(first).toContain(file);
+      expect(first).toMatch(/\n1\. Save[^\n]*\n2\. Remove[^\n]*\n3\. Rerun silo env/);
+      expect(first).not.toContain("silo release");
+      // Removing only one still names the other, not a way that gives up the project.
+      rmSync(files[0]!);
+      const second = messageOf(() => writeEnvAndLockfile(op));
+      expect(second).toContain(`Remove ${files[1]}.`);
+      expect(second).not.toContain("silo release");
+    } finally { op.finish(); }
+
+    // The same after the disk number changed: removing comes before release.
+    const { dev } = fs.statSync(root, { bigint: true });
+    rewriteStoredDevice(String(dev), String(dev + 720n), id);
+    const conflict = messageOf(() => ProjectOperation.inspect(root, storePath));
+    expect(conflict).toContain("ROOT_CONFLICT");
+    expect(conflict.indexOf("remove them, then rerun silo env")).toBeGreaterThan(0);
+    expect(conflict.indexOf("remove them, then rerun silo env")).toBeLessThan(conflict.indexOf("silo release"));
+    rmSync(files[1]!);
+    const after = await open(root);
+    try { writeEnvAndLockfile(after); expect(after.projectId).toBe(id); } finally { after.finish(); }
+  });
+
+  test("an edited kubeconfig does not keep a deleted env file from being written again", async () => {
+    const root = project("edited-kubeconfig");
+    const op = await open(root);
+    try {
+      await op.allocate(allocation(root, "ek", 4447), claims("ek", 4447), [
+        ...targets(root), { role: "kubeconfig", target: prepareFileTarget(root, ".localnet/kubeconfig", "kubeconfig") },
+      ]);
+      writeEnvAndLockfile(op);
+      op.file("kubeconfig").publish("apiVersion: v1\n");
+      writeFileSync(path.join(root, ".localnet/kubeconfig"), "apiVersion: v1\nedited: true\n");
+      rmSync(path.join(root, ".localnet.env"));
+      writeEnvAndLockfile(op);
+      expect(existsSync(path.join(root, ".localnet.env"))).toBe(true);
+      expect(messageOf(() => op.file("kubeconfig").remove())).toContain("PATH_CHANGED");
+    } finally { op.finish(); }
   });
 });

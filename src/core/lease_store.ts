@@ -8,7 +8,7 @@ import path from "node:path";
 import { SiloError } from "../utils/errors";
 import { AllocationSchema, BackendReceiptSchema, ExecutorCompletionSchema, FileReceiptSchema, LaunchSchema, OwnedImageCacheSchema, isOwnedImageCache, matchesResource, resourceReceiptKey } from "./lease_types";
 import type { Allocation, BackendReceipt, Claim, DockerDeletionTarget, ExecutorCompletion, ExecutorContext, FileReceipt, Launch, LifecyclePhase, ObservedBackendReceipt, OwnedImageCache } from "./lease_types";
-import { fileIdentity, FileTargetSchema, inspectFileParent, parsePhysicalId, prepareFileTarget, rebindDevice, refreshTargetDevice, stalePlaceholderDevice, verifyFileParent, type FileRole, type FileTarget } from "./file_target";
+import { fileIdentity, FileTargetSchema, inspectFileParent, parsePhysicalId, prepareFileTarget, rebindDevice, refreshTargetDevice, stalePlaceholderDevice, type FileRole, type FileTarget } from "./file_target";
 import { OwnedFile, appendSink } from "./owned_file";
 import { assertNoLegacyState, legacyRegistryDirectories, type findLegacyState } from "./legacy_check";
 import { accountStorePath } from "./allocation_domain";
@@ -186,10 +186,12 @@ export interface FileAuthority {
   assertCurrent(): void;
   assertPublishing(): void;
   assertRemoving(): void;
-  assertAbsentAllowed(): void;
   receipt(): FileReceipt;
+  /** The receipt after a proved deletion is cleared; `create` also makes a deleted folder again. */
+  follow(create: boolean): FileReceipt;
+  /** Why this file cannot be used, or null when it is absent and its deletion is proved. */
+  problem(): SiloError | null;
   checkpoint(receipt: FileReceipt): void;
-  syncParent(create: boolean): FileReceipt | null;
 }
 
 class RetirementProof {
@@ -316,10 +318,10 @@ const existingFilesStep = (db: Database, row: Pick<ProjectRow, "id" | "generatio
 const rootConflict = (row: ProjectRow, message: string): SiloError =>
   new SiloError(`ROOT_CONFLICT: ${message}`, "ROOT_CONFLICT", { details: { projectId: row.id, root: row.root } });
 
-const releaseStep = (db: Database, row: Pick<ProjectRow, "id" | "generation" | "root">, opts: { moveAside?: string; unmount?: string; followUp?: string } = {}): string =>
-  `${[existingFilesStep(db, row), opts.unmount && `unmount ${opts.unmount}`, opts.moveAside && `move ${opts.moveAside} aside`,
+const releaseStep = (db: Database, row: Pick<ProjectRow, "id" | "generation" | "root">, opts: { moveAside?: string; followUp?: string } = {}): string =>
+  `${[existingFilesStep(db, row), opts.moveAside && `move ${opts.moveAside} aside`,
     `run silo release ${row.id} from another directory (this permanently gives up the project's ports, names, and ID)`,
-    opts.moveAside && `move ${opts.moveAside} back`, opts.unmount && `remount ${opts.unmount}`, opts.followUp,
+    opts.moveAside && `move ${opts.moveAside} back`, opts.followUp,
   ].filter(Boolean).join(", ")} (leftover generated files moved back will fail with PATH_CONFLICT until removed)`;
 
 const uncompletedLaunches = (db: Database, row: Pick<ProjectRow, "id" | "generation">): string[] => {
@@ -344,9 +346,18 @@ const samePathLegacyNoSnapshotConflict = (db: Database, canonical: string, row: 
   uncompletedConflict(db, row, `${canonical} matched project ${row.id}'s path and inode after a device-number change, with no recorded snapshot file or birth time`)
   ?? rootConflict(row, `${canonical} matched project ${row.id}'s path and inode after a device-number change, but no recorded snapshot file remains on disk and this older record has no stored directory birth time. Nothing is exported on disk for this allocation (only reserved ports and names are held). If this project lives on a separate disk that is not mounted, attach that disk first. Otherwise, to release the reservation and reallocate: ${releaseStep(db, row, { moveAside: canonical, followUp: "and rerun silo env or silo up" })}.`);
 
-const samePathProofConflict = (db: Database, canonical: string, row: ProjectRow, observation: string): SiloError =>
-  uncompletedConflict(db, row, `${canonical} matches project ${row.id}'s path and inode, but ${observation}`)
-  ?? rootConflict(row, `${canonical} matches project ${row.id}'s path and inode, but ${observation}. If this project lives on a separate disk that is not mounted, attach that disk first. If you moved or edited the original generated files and can put them back, restore them and run silo down --clean. Otherwise, if the generated files were deleted (for example by git clean) or the original directory is gone: ${releaseStep(db, row, { moveAside: canonical, followUp: "and run silo env" })}.`);
+const numbered = (steps: (string | false)[]): string => steps.filter(Boolean).map((step, index) => `\n${index + 1}. ${step}`).join("");
+
+const samePathProofConflict = (db: Database, canonical: string, row: ProjectRow, proof: FailedProof): SiloError => {
+  const changed = proof.removalProves ? changedFiles(db, row, proof.rootDevice).join(", ") : "";
+  return uncompletedConflict(db, row, `${canonical} matches project ${row.id}'s path and inode, but ${proof.observation}`)
+    ?? rootConflict(row, `${canonical} matches project ${row.id}'s path and inode, but ${proof.observation}.${numbered([
+      "If this project lives on a separate disk that is not mounted, attach that disk and retry.",
+      changed !== "" && `These files were changed or replaced outside silo: ${changed}. Save any edits you want to keep, remove them, then rerun silo env or silo down --clean. This keeps the project's ports and names.`,
+      changed === "" && "If you moved or edited the original generated files and can put them back, restore them and run silo down --clean.",
+      `Only if that does not help: ${releaseStep(db, row, { moveAside: canonical, followUp: "and run silo env" })}.`,
+    ])}`);
+};
 
 const differentPathConflict = (db: Database, canonical: string, row: ProjectRow): SiloError =>
   uncompletedConflict(db, row, `${canonical} conflicts with recorded root ${row.root} (project ${row.id})`)
@@ -389,43 +400,59 @@ const snapshotMatchesOnDisk = (receipt: FileReceipt, parentDevice: string): bool
   return false;
 };
 
-type ContinuityResult = { ok: true } | { ok: false; kind: "proof" | "legacy-no-snapshot"; observation: string };
+type FailedProof = { ok: false; kind: "proof" | "legacy-no-snapshot"; observation: string; rootDevice: string; removalProves: boolean };
+type ContinuityResult = { ok: true } | FailedProof;
 
-const rawDevice = (dev: string): string => dev.replace(/^stale:[^:]+:/, "");
+/** The disk number behind a parked placeholder. An other-disk mark never yields a number. */
+const rawDevice = (device: string): string => device.replace(/^stale:[^:]+:/, "");
+const recordedRootDevice = (row: ProjectRow): string => rawDevice(parsePhysicalId(row.physical_root)!.device);
+
+const fileReceipts = (db: Database, row: Pick<ProjectRow, "id" | "generation">): FileReceipt[] =>
+  db.query<JsonRow, [string, number]>("SELECT receipt FROM files WHERE project_id = ? AND generation = ?")
+    .all(row.id, row.generation).map(r => FileReceiptSchema.parse(JSON.parse(r.receipt)));
+
+/** Whether silo's own file, or its recorded temporary file, should be on disk. */
+const expectsFile = ({ pending, published, target }: FileReceipt): boolean =>
+  pending?.action === "publish" || (published !== null && (pending === null || !pathMissing(target.path)));
+
+const isGone = ({ pending, target }: FileReceipt): boolean =>
+  pathMissing(target.path) && (pending?.action !== "publish" || pathMissing(pending.temporary));
+
+/** A file directly in the root folder is on its disk; any other record must carry the root's recorded number. */
+const sharesRootDisk = (target: FileTarget, row: ProjectRow): boolean =>
+  target.parent === row.root || rawDevice(target.parentDevice) === recordedRootDevice(row);
+
+/** The record shares the root's disk, and the nearest existing folder on its literal path is on that disk now. */
+const isOnRootDisk = (target: FileTarget, row: ProjectRow, rootDevice: string): boolean => {
+  if (!sharesRootDisk(target, row)) return false;
+  const folder = inspectFileParent(target);
+  return folder.status !== "changed" && String(folder.stat.dev) === rootDevice;
+};
+
+/** Files on the root's own disk that are present but are not silo's recorded bytes. */
+const changedFiles = (db: Database, row: ProjectRow, rootDevice: string): string[] =>
+  fileReceipts(db, row).filter(r => r.role !== "config" && isOnRootDisk(r.target, row, rootDevice)).flatMap(({ target, published, pending }) => {
+    const write = pending?.action === "publish" ? pending : null;
+    const isRecorded = (file: string, records: ({ identity: string; hash: string } | null)[]): boolean =>
+      records.some(record => record !== null && fileMatchesInodeAndHash(file, rootDevice, parsePhysicalId(record.identity)!.inode, record.hash));
+    return [
+      ...(pathMissing(target.path) || isRecorded(target.path, [published, write]) ? [] : [target.path]),
+      ...(write === null || pathMissing(write.temporary) || isRecorded(write.temporary, [write]) ? [] : [write.temporary]),
+    ];
+  });
 
 const inspectInRootSnapshots = (db: Database, row: ProjectRow, identity: RootIdentity): { expected: number; matched: number; mismatched: number } => {
-  const oldRootDevice = parsePhysicalId(row.physical_root)?.device;
-  const baseDevice = oldRootDevice ? rawDevice(oldRootDevice) : undefined;
-  const receipts = db.query<JsonRow, [string, number]>(
-    "SELECT receipt FROM files WHERE project_id = ? AND generation = ?",
-  ).all(row.id, row.generation).map(r => FileReceiptSchema.parse(JSON.parse(r.receipt)));
-
-  let expected = 0;
-  let matched = 0;
-  let mismatched = 0;
-  for (const snapshot of receipts) {
-    const snapDev = rawDevice(snapshot.target.parentDevice);
-    if (snapshot.target.base !== row.root || snapshot.role === "config" || (snapshot.target.parent !== row.root && snapDev !== baseDevice)) continue;
-    const expectsOnDisk = snapshot.pending?.action === "publish"
-      || (snapshot.pending === null && snapshot.published !== null)
-      || (snapshot.pending?.action === "delete" && snapshot.published !== null && !pathMissing(snapshot.target.path));
-    if (!expectsOnDisk) continue;
-    expected += 1;
-    const parentState = inspectFileParent(snapshot.target);
-    const onRootDev = (parentState.status === "ok" || parentState.status === "identity-changed") && String(parentState.stat.dev) === identity.device;
-    if (onRootDev && String(parentState.stat.ino) === snapshot.target.parentInode && snapshotMatchesOnDisk(snapshot, identity.device)) {
-      matched += 1;
-      continue;
-    }
-    const fileAbsent = pathMissing(snapshot.target.path) && (snapshot.pending?.action !== "publish" || pathMissing(snapshot.pending.temporary));
-    const missingFolder = parentState.status === "missing" && parentState.missingPath !== snapshot.target.base;
-    const recreatedEmptyFolder = onRootDev && parentState.status === "identity-changed" && snapshot.target.parent !== row.root && fileAbsent;
-    if (snapDev === baseDevice && (missingFolder || recreatedEmptyFolder || (onRootDev && String(parentState.stat.ino) === snapshot.target.parentInode && fileAbsent))) {
-      continue;
-    }
-    mismatched += 1;
+  const counts = { expected: 0, matched: 0, mismatched: 0 };
+  for (const snapshot of fileReceipts(db, row)) {
+    if (snapshot.role === "config" || snapshot.target.base !== row.root || !sharesRootDisk(snapshot.target, row) || !expectsFile(snapshot)) continue;
+    counts.expected += 1;
+    const folder = inspectFileParent(snapshot.target);
+    const onRootDisk = isOnRootDisk(snapshot.target, row, identity.device);
+    if (onRootDisk && isGone(snapshot)) continue;
+    if (onRootDisk && "stat" in folder && String(folder.stat.ino) === snapshot.target.parentInode && snapshotMatchesOnDisk(snapshot, identity.device)) counts.matched += 1;
+    else counts.mismatched += 1;
   }
-  return { expected, matched, mismatched };
+  return counts;
 };
 
 /** One question, asked once: is this the recorded project folder? */
@@ -433,19 +460,23 @@ const verifyRootContinuity = (db: Database, row: ProjectRow, identity: RootIdent
   assert(row.generation > 0, "Root continuity proof applies to allocated projects");
   const { expected, matched, mismatched } = inspectInRootSnapshots(db, row, identity);
   if (matched > 0) return { ok: true };
-  if (mismatched > 0) return { ok: false, kind: "proof", observation: "none of its generated files could be verified" };
-  const record = readAllocation(db, row);
-  if (!record) return { ok: false, kind: "proof", observation: "no generated file remains and no allocation exists" };
-  if (record.allocation.rootBirthtimeNs === undefined) {
+  const recorded = readAllocation(db, row)?.allocation.rootBirthtimeNs;
+  const birthMatches = identity.birthtimeNs !== 0n && String(identity.birthtimeNs) === recorded;
+  if (mismatched === 0 && birthMatches) return { ok: true };
+  const failed = (observation: string, kind: FailedProof["kind"] = "proof"): FailedProof => ({ ok: false, kind, observation, rootDevice: identity.device, removalProves: birthMatches });
+  if (mismatched > 0) return failed("none of its generated files could be verified");
+  if (recorded === undefined) {
     return expected === 0
-      ? { ok: false, kind: "legacy-no-snapshot", observation: "no recorded snapshot file remains on disk and this older record has no stored directory birth time" }
-      : { ok: false, kind: "proof", observation: "none of its generated files are on disk and this older record has no stored directory birth time" };
+      ? failed("no recorded snapshot file remains on disk and this older record has no stored directory birth time", "legacy-no-snapshot")
+      : failed("none of its generated files are on disk and this older record has no stored directory birth time");
   }
-  if (identity.birthtimeNs === 0n) return { ok: false, kind: "proof", observation: "no generated file remains and the filesystem reports no directory birth time" };
-  return String(identity.birthtimeNs) === record.allocation.rootBirthtimeNs
-    ? { ok: true }
-    : { ok: false, kind: "proof", observation: "none of its generated files could be verified and the directory birth time does not match the allocation" };
+  return failed(identity.birthtimeNs === 0n
+    ? "no generated file remains and the filesystem reports no directory birth time"
+    : "none of its generated files could be verified and the directory birth time does not match the allocation");
 };
+
+const continuityConflict = (db: Database, canonical: string, row: ProjectRow, proof: FailedProof): SiloError =>
+  proof.kind === "legacy-no-snapshot" ? samePathLegacyNoSnapshotConflict(db, canonical, row) : samePathProofConflict(db, canonical, row, proof);
 
 const lookupProject = (db: Database, root: RootIdentity): ProjectRow | null => {
   const row = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND digest = ?").get(root.hash);
@@ -457,19 +488,15 @@ const lookupProject = (db: Database, root: RootIdentity): ProjectRow | null => {
     if (!parsed || parsed.inode !== root.inode) throw samePathInodeConflict(db, root.canonical, row);
     if (row.generation > 0) {
       const proof = verifyRootContinuity(db, row, root);
-      if (!proof.ok) {
-        if (proof.kind === "legacy-no-snapshot") throw samePathLegacyNoSnapshotConflict(db, root.canonical, row);
-        throw samePathProofConflict(db, root.canonical, row, proof.observation);
-      }
+      if (!proof.ok) throw continuityConflict(db, root.canonical, row, proof);
     }
   } else if (row.generation > 0) {
     // Same physical_root: reject another volume whose non-zero birth time differs when no intact file matches.
     // Records without a stored creation time (1.4.x or 0n) keep pre-change read behavior until a receipt must be cleared.
-    const record = readAllocation(db, row);
-    if (record?.allocation.rootBirthtimeNs !== undefined && root.birthtimeNs !== 0n && String(root.birthtimeNs) !== record.allocation.rootBirthtimeNs) {
-      if (inspectInRootSnapshots(db, row, root).matched === 0) {
-        throw samePathProofConflict(db, root.canonical, row, "none of its generated files could be verified and the directory birth time does not match the allocation");
-      }
+    const recorded = readAllocation(db, row)?.allocation.rootBirthtimeNs;
+    if (recorded !== undefined && root.birthtimeNs !== 0n && String(root.birthtimeNs) !== recorded) {
+      const proof = verifyRootContinuity(db, row, root);
+      if (!proof.ok) throw continuityConflict(db, root.canonical, row, proof);
     }
   }
   if (unallocatedAndUnlocked(row) && db.query("SELECT 1 FROM allocations WHERE project_id = ? LIMIT 1").get(row.id)) return null;
@@ -503,15 +530,6 @@ const discardProject = (db: Database, projectId: string): void => {
 type FileTargetUpdate = { role: string; oldKey: string; newKey: string; receipt: FileReceipt; target: FileTarget };
 type SinkTargetUpdate = { oldKey: string; newKey: string; receipt: string; target: FileTarget };
 
-const rebindFileReceipt = (receipt: FileReceipt, refreshed: { target: FileTarget; oldDevice: string; newDevice: string }): FileReceipt => ({
-  ...receipt,
-  target: refreshed.target,
-  published: receipt.published ? { ...receipt.published, identity: rebindDevice(receipt.published.identity, refreshed.oldDevice, refreshed.newDevice) } : null,
-  pending: receipt.pending?.action === "publish"
-    ? { ...receipt.pending, identity: rebindDevice(receipt.pending.identity, refreshed.oldDevice, refreshed.newDevice) }
-    : receipt.pending,
-});
-
 const tryRootIdentity = (root: string): { ok: true; identity: RootIdentity } | { ok: false; missing: boolean; reason: string } => {
   try { return { ok: true, identity: rootIdentity(root) }; }
   catch (error) {
@@ -525,71 +543,68 @@ const tryRootIdentity = (root: string): { ok: true; identity: RootIdentity } | {
 const peerDeviceBusy = (peer: ProjectRow): boolean =>
   peer.operation_token !== null && (peer.operation_pid === null || !processAbsent(peer.operation_pid));
 
-const rebindTargetToDevice = (target: FileTarget, oldDevice: string, newDevice: string): FileTarget | null =>
-  target.parentDevice === oldDevice ? rebindParentIdentity(target, newDevice, target.parentInode) : null;
-
 const rebindParentIdentity = (target: FileTarget, dev: string, ino: string): FileTarget => ({
   ...target, parentDevice: dev, parentInode: ino, key: `${dev}/${ino}/${path.basename(target.path).toLowerCase()}`,
 });
 
-const collectTargetUpdates = (
-  db: Database,
-  project: ProjectRow,
-  oldRootDevice: string | null,
-  newRootDevice: string | null,
-): { files: FileTargetUpdate[]; sinks: SinkTargetUpdate[] } => {
+/** The same record on the same folder and files, under another device number. */
+const renumber = (receipt: FileReceipt, newDevice: string): FileReceipt => {
+  const { target, published, pending } = receipt;
+  const identity = (recorded: string): string => rebindDevice(recorded, target.parentDevice, newDevice);
+  return {
+    ...receipt,
+    target: rebindParentIdentity(target, newDevice, target.parentInode),
+    published: published && { ...published, identity: identity(published.identity) },
+    pending: pending?.action === "publish" ? { ...pending, identity: identity(pending.identity) } : pending,
+  };
+};
+
+/**
+ * Where each record is now that the root is at `newRootDevice`. A record that
+ * shares the root's recorded disk keeps sharing it; no other record ever
+ * starts to, even when the root receives that other disk's old number.
+ */
+const collectTargetUpdates = (db: Database, project: ProjectRow, newRootDevice: string): { files: FileTargetUpdate[]; sinks: SinkTargetUpdate[] } => {
   if (project.generation === 0) return { files: [], sinks: [] };
-  const fileRows = db.query<{ role: string; receipt: string }, [string, number]>(
-    "SELECT role, receipt FROM files WHERE project_id = ? AND generation = ?",
-  ).all(project.id, project.generation).map(row => ({ role: row.role, parsed: FileReceiptSchema.parse(JSON.parse(row.receipt)) }));
-
-  const baseOldRootDevice = oldRootDevice ? rawDevice(oldRootDevice) : null;
-  const provedDevices = new Map<string, string>();
-  if (oldRootDevice && newRootDevice && oldRootDevice !== newRootDevice) provedDevices.set(oldRootDevice, newRootDevice);
-  if (baseOldRootDevice && newRootDevice && baseOldRootDevice !== newRootDevice) provedDevices.set(baseOldRootDevice, newRootDevice);
-  for (const { role, parsed } of fileRows) {
-    if (role === "config") continue;
-    const refreshed = refreshTargetDevice(parsed.target);
-    if (refreshed && !provedDevices.has(refreshed.oldDevice) && snapshotMatchesOnDisk(parsed, refreshed.newDevice)) {
-      provedDevices.set(refreshed.oldDevice, refreshed.newDevice);
-    }
-  }
-  let rootProved: boolean | null = null;
-  const isRootProved = (): boolean => (rootProved ??= verifyRootContinuity(db, project, rootIdentity(project.root)).ok);
-
-  const files: FileTargetUpdate[] = [];
-  for (const { role, parsed } of fileRows) {
-    const state = inspectFileParent(parsed.target);
-    const refreshed = refreshTargetDevice(parsed.target);
-    if (refreshed && provedDevices.get(refreshed.oldDevice) === refreshed.newDevice) {
-      files.push({ role, oldKey: parsed.target.key, newKey: refreshed.target.key, receipt: rebindFileReceipt(parsed, refreshed), target: refreshed.target });
-      continue;
-    }
-    // Rule 3: unpublished target has no content claim to protect -> bind to literal parent path as it is now.
-    if (role !== "config" && parsed.published === null && parsed.pending === null && state.status === "identity-changed") {
-      const target = rebindParentIdentity(parsed.target, String(state.stat.dev), String(state.stat.ino));
-      files.push({ role, oldKey: parsed.target.key, newKey: target.key, receipt: { ...parsed, target }, target });
-      continue;
-    }
-    // Rule 2: below a proved root on its own disk, a recreated empty folder or missing folder follows the path.
-    if (role !== "config" && parsed.target.base === project.root && baseOldRootDevice !== null && rawDevice(parsed.target.parentDevice) === baseOldRootDevice && newRootDevice) {
-      if (state.status === "identity-changed" && String(state.stat.dev) === newRootDevice && pathMissing(parsed.target.path)
-        && (parsed.pending?.action !== "publish" || pathMissing(parsed.pending.temporary)) && isRootProved()) {
-        const target = rebindParentIdentity(parsed.target, newRootDevice, String(state.stat.ino));
-        files.push({ role, oldKey: parsed.target.key, newKey: target.key, receipt: { ...parsed, target, published: null, pending: null }, target });
-      } else if (state.status === "missing" && parsed.target.parentDevice !== newRootDevice) {
-        const target = rebindTargetToDevice(parsed.target, parsed.target.parentDevice, newRootDevice);
-        if (target) files.push({ role, oldKey: parsed.target.key, newKey: target.key, receipt: rebindFileReceipt(parsed, { target, oldDevice: parsed.target.parentDevice, newDevice: newRootDevice }), target });
+  const follow = (receipt: FileReceipt): FileReceipt => {
+    const { role, target, published, pending } = receipt;
+    const unwritten = published === null && pending === null;
+    const device = rawDevice(target.parentDevice);
+    const state = inspectFileParent(target);
+    const folder = state.status === "ok" || state.status === "identity-changed" ? { device: String(state.stat.dev), inode: String(state.stat.ino) } : null;
+    const sameInode = folder?.inode === target.parentInode;
+    if (sharesRootDisk(target, project)) {
+      if (folder?.device === newRootDevice && sameInode) return renumber(receipt, newRootDevice);
+      if (folder?.device === newRootDevice && role !== "config" && isGone(receipt)
+        && (unwritten || verifyRootContinuity(db, project, rootIdentity(project.root)).ok)) {
+        return { role, target: rebindParentIdentity(target, folder.device, folder.inode), published: null, pending: null };
       }
+      // Without a folder to see, the record keeps the root's number but claims no live key.
+      return device === newRootDevice ? receipt : renumber(receipt, stalePlaceholderDevice(project.id, newRootDevice));
     }
-  }
+    if (folder && sameInode && (role === "config" || unwritten || snapshotMatchesOnDisk(receipt, folder.device)
+      || (folder.device !== newRootDevice && !expectsFile(receipt)))) {
+      return renumber(receipt, folder.device);
+    }
+    return device === newRootDevice ? renumber(receipt, `stale:${project.id}:other-disk:${device}`) : receipt;
+  };
+  const files = fileReceipts(db, project).flatMap((parsed): FileTargetUpdate[] => {
+    const receipt = follow(parsed);
+    return receipt.target.key === parsed.target.key ? [] : [{ role: parsed.role, oldKey: parsed.target.key, newKey: receipt.target.key, receipt, target: receipt.target }];
+  });
   const sinks: SinkTargetUpdate[] = [];
-  for (const row of db.query<{ target_key: string; receipt: string }, [string, number]>("SELECT target_key, receipt FROM sinks WHERE project_id = ? AND generation = ?").all(project.id, project.generation)) {
+  const sinkRows = db.query<{ target_key: string; receipt: string }, [string, number]>(
+    "SELECT target_key, receipt FROM sinks WHERE project_id = ? AND generation = ?",
+  ).all(project.id, project.generation);
+  for (const row of sinkRows) {
     const parsed = JSON.parse(row.receipt) as Record<string, unknown>;
-    const refreshed = refreshTargetDevice(FileTargetSchema.parse(parsed.target));
-    if (refreshed && provedDevices.get(refreshed.oldDevice) === refreshed.newDevice) {
-      sinks.push({ oldKey: row.target_key, newKey: refreshed.target.key, receipt: JSON.stringify({ ...parsed, target: refreshed.target }), target: refreshed.target });
-    }
+    const target = FileTargetSchema.parse(parsed.target);
+    const refreshed = refreshTargetDevice(target);
+    if (!refreshed) continue;
+    sinks.push({
+      oldKey: row.target_key, newKey: refreshed.target.key,
+      receipt: JSON.stringify({ ...parsed, target: refreshed.target }), target: refreshed.target,
+    });
   }
   return { files, sinks };
 };
@@ -625,9 +640,8 @@ const parkPeerFileTarget = (db: Database, peerId: string, peerGeneration: number
     if (parsed.target.key !== key) continue;
     if (samePath(parsed.target)) return false;
     const placeholder = stalePlaceholderDevice(peerId, parsed.target.parentDevice);
-    const rebound = rebindTargetToDevice(parsed.target, parsed.target.parentDevice, placeholder);
-    assert(rebound !== null, "File target key must match its parentDevice/parentInode prefix");
-    const nextReceipt = rebindFileReceipt(parsed, { target: rebound, oldDevice: parsed.target.parentDevice, newDevice: placeholder });
+    const nextReceipt = renumber(parsed, placeholder);
+    const rebound = nextReceipt.target;
     db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(key, peerId, peerGeneration);
     db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(FileReceiptSchema.parse(nextReceipt)), peerId, peerGeneration, row.role);
     db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, ?, 0)").run(rebound.key, peerId, peerGeneration);
@@ -643,8 +657,7 @@ const parkPeerFileTarget = (db: Database, peerId: string, peerGeneration: number
     const target = FileTargetSchema.parse(parsed.target);
     if (samePath(target)) return false;
     const placeholder = stalePlaceholderDevice(peerId, target.parentDevice);
-    const rebound = rebindTargetToDevice(target, target.parentDevice, placeholder);
-    assert(rebound !== null, "Sink target key must match its parentDevice/parentInode prefix");
+    const rebound = rebindParentIdentity(target, placeholder, target.parentInode);
     db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(key, peerId, peerGeneration);
     db.query("UPDATE sinks SET target_key = ?, receipt = ? WHERE project_id = ? AND generation = ? AND target_key = ?")
       .run(rebound.key, JSON.stringify({ ...parsed, target: rebound }), peerId, peerGeneration, key);
@@ -671,15 +684,13 @@ const claimFileTarget = (db: Database, projectId: string, generation: number, ke
  * file-target key has that one stale entry parked on its own placeholder.
  */
 const refreshProvenProject = (db: Database, project: ProjectRow, newPhysical: string): void => {
-  const oldRootDevice = parsePhysicalId(project.physical_root)?.device ?? null;
-  const newRootDevice = parsePhysicalId(newPhysical)?.device ?? null;
   if (project.physical_root !== newPhysical) {
     const occupant = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND physical_root = ?").get(newPhysical);
     if (occupant && occupant.id !== project.id) parkPeerRoot(db, occupant);
     db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(newPhysical, project.id);
   }
 
-  const { files: fileUpdates, sinks: sinkUpdates } = collectTargetUpdates(db, project, oldRootDevice, newRootDevice);
+  const { files: fileUpdates, sinks: sinkUpdates } = collectTargetUpdates(db, project, parsePhysicalId(newPhysical)!.device);
   if (fileUpdates.length === 0 && sinkUpdates.length === 0) return;
 
   for (const u of fileUpdates) {
@@ -1186,18 +1197,14 @@ export class ProjectOperation {
     if (!Number.isSafeInteger(generation)) throw new SiloError("Allocation generation limit reached", "STORE_FULL");
     const receipts = targets.map(({ role, target }): FileReceipt => {
       this.protectStoreTarget(target);
-      const old = this.fileReceipt(role);
+      const recorded = this.fileReceipt(role);
+      const follows = role !== "config" && recorded?.target.path === target.path;
+      const old = follows ? this.followFile(role, false) : recorded;
+      if (old && (old.target.key !== target.key || old.target.path !== target.path)) {
+        throw (follows ? this.fileProblem(old) : null)
+          ?? new SiloError(`PATH_CONFLICT: ${role} target changed; down --clean uses its recorded target. Clean before reallocating.`, "PATH_CONFLICT");
+      }
       const identity = fileIdentity(target.path);
-      if (old && old.target.path !== target.path) {
-        throw new SiloError(`PATH_CONFLICT: ${role} target changed; down --clean uses its recorded target. Clean before reallocating.`, "PATH_CONFLICT");
-      }
-      if (old && old.target.key !== target.key) {
-        if (identity !== null) {
-          throw new SiloError(`PATH_CHANGED: ${target.path} exists inside a changed folder (${target.parent}). Silo will not overwrite or delete it. Save any edits you want to keep, remove ${target.path}, then rerun silo env or silo down --clean.`, "PATH_CHANGED");
-        }
-        if (old.published !== null || old.pending !== null) this.assertAbsentAllowedForReceipt(old);
-        return { role, target, published: null, pending: null };
-      }
       if (role === "config") {
         if (identity === null) throw new SiloError(`Config disappeared: ${target.path}`, "PATH_CHANGED");
         return { role, target, published: { identity, hash: digest(readFileSync(target.path)), generation }, pending: null };
@@ -1205,12 +1212,7 @@ export class ProjectOperation {
       if (!old && identity !== null) {
         throw new SiloError(`PATH_CONFLICT: unreceipted file exists: ${target.path}. Inspect its owner; silo will not overwrite or delete it.`, "PATH_CONFLICT");
       }
-      let published = old?.published ?? null;
-      if (old && old.pending === null && old.published !== null && identity === null) {
-        this.assertAbsentAllowedForReceipt(old);
-        published = null;
-      }
-      return { role, target, published, pending: null };
+      return { role, target, published: old?.published ?? null, pending: null };
     });
     const rootBirthtimeNs = allocation.rootBirthtimeNs ?? (() => {
       const birth = statSync(this.project.root, { bigint: true }).birthtimeNs;
@@ -1240,12 +1242,7 @@ export class ProjectOperation {
 
   prepareTarget(base: string, relative: string, role: FileRole | "sink"): FileTarget {
     this.assertMutable();
-    if (role !== "sink" && role !== "config" && this.generation > 0) {
-      const old = this.fileReceipt(role);
-      if (old && (old.published !== null || old.pending !== null) && path.resolve(old.target.base, relative) === old.target.path && inspectFileParent(old.target).status === "missing") {
-        this.assertAbsentAllowedForReceipt(old);
-      }
-    }
+    if (role !== "sink" && role !== "config" && this.fileReceipt(role)?.target.path === path.resolve(base, relative)) this.followFile(role, true);
     return prepareFileTarget(base, relative, role, this.protectedDirectories);
   }
 
@@ -1257,80 +1254,54 @@ export class ProjectOperation {
     }, true);
   }
 
-  private assertAbsentAllowedForReceipt(receipt: FileReceipt): void {
-    this.assertCurrent();
-    const rootId = rootIdentity(this.project.root);
-    if (!this.rootProved) {
-      const proof = verifyRootContinuity(this.db, this.project, rootId);
-      if (!proof.ok) {
-        if (proof.kind === "legacy-no-snapshot") throw samePathLegacyNoSnapshotConflict(this.db, rootId.canonical, this.project);
-        throw samePathProofConflict(this.db, rootId.canonical, this.project, proof.observation);
-      }
-      this.rootProved = true;
+  /** Why this file cannot be used. An absent file has no problem only when it was deleted on the project's own disk; every doubt is a refusal. */
+  private fileProblem(receipt: FileReceipt): SiloError | null {
+    const root = rootIdentity(this.project.root);
+    const { path: file } = receipt.target;
+    const folder = inspectFileParent(receipt.target);
+    if (folder.status === "changed") {
+      return new SiloError(`PATH_CHANGED: ${folder.path} is missing, a link, or not a folder. Put the original folder back and retry.`, "PATH_CHANGED");
     }
-    const state = inspectFileParent(receipt.target);
-    const separateVolume = receipt.target.parentDevice !== rootId.device
-      || (state.status === "identity-changed" && String(state.stat.dev) !== rootId.device);
-    if (separateVolume) {
-      const siblingMatched = state.status === "ok" && this.db.query<JsonRow, [string, number]>("SELECT receipt FROM files WHERE project_id = ? AND generation = ?")
-        .all(this.projectId, this.generation)
-        .map(r => FileReceiptSchema.parse(JSON.parse(r.receipt)))
-        .some(other => other.role !== "config" && other.role !== receipt.role
-          && other.target.parentDevice === receipt.target.parentDevice
-          && snapshotMatchesOnDisk(other, receipt.target.parentDevice));
-      if (!siblingMatched) {
-        const uncompleted = uncompletedLaunches(this.db, this.project);
-        const steps = uncompleted.length > 0
-          ? `Unresolved launch(es) remain without a completion (${uncompleted.join(", ")}). Attach the original volume and run silo down once the process exits; silo release cannot retire a project while a launch has no completion.`
-          : receipt.target.base === this.project.root
-            ? `If another volume is mounted there, attach the original volume and retry. If the original volume is already attached and the file was deleted: ${releaseStep(this.db, this.project, { unmount: receipt.target.parent, moveAside: this.project.root, followUp: "and run silo env" })}.`
-            : `If that volume changed or was unmounted, attach the original volume and retry. If ${receipt.target.path} was deleted on the original volume: ${releaseStep(this.db, this.project, { moveAside: this.project.root, followUp: "and run silo env" })}.`;
-        throw new SiloError(`PATH_CHANGED: ${receipt.target.path} is missing on a separate volume (${receipt.target.parent}). ${steps}`, "PATH_CHANGED");
-      }
+    if (!isOnRootDisk(receipt.target, this.project, root.device)) {
+      return new SiloError(`PATH_CHANGED: ${file} was not written on the project's own disk, and silo cannot tell a deleted file from a missing disk. Silo changes nothing there.${numbered([
+        "If its disk is not attached, attach it and retry.",
+        !pathMissing(file) && `If ${file} was edited, put its original content back into the same file and retry. Do not delete it: silo could not accept the deletion.`,
+      ])}`, "PATH_CHANGED");
     }
+    const proof: ContinuityResult = this.rootProved ? { ok: true } : verifyRootContinuity(this.db, this.project, root);
+    if (proof.ok && isGone(receipt)) { this.rootProved = true; return null; }
+    const changed = proof.ok || proof.removalProves ? changedFiles(this.db, this.project, root.device).join(", ") : "";
+    if (changed !== "") {
+      return new SiloError(`PATH_CHANGED: these files were changed or replaced outside silo: ${changed}. Silo will not overwrite or delete them.${numbered([
+        "Save any edits you want to keep.", `Remove ${changed}.`,
+        "Rerun silo env, or silo down --clean to remove the project. Silo kept its ports and names.",
+      ])}`, "PATH_CHANGED");
+    }
+    return proof.ok ? null : continuityConflict(this.db, root.canonical, this.project, proof);
   }
 
-  /** Rules 2 & 3: rebinds every eligible role sharing `parent` when its file is absent. */
-  private syncParent(role: Exclude<FileRole, "config">, create: boolean): FileReceipt | null {
-    this.assertCurrent();
-    const old = this.fileReceipt(role);
-    if (!old) return null;
-    const rootDevice = rootIdentity(this.project.root).device;
-    const inRoot = old.target.base === this.project.root && old.target.parentDevice === rootDevice;
-    const unpublished = old.published === null && old.pending === null;
-    if (!inRoot && !unpublished) return null;
-    const state = inspectFileParent(old.target);
-    const sharing = this.db.query<JsonRow, [string, number]>("SELECT receipt FROM files WHERE project_id = ? AND generation = ?")
-      .all(this.projectId, this.generation).map(r => FileReceiptSchema.parse(JSON.parse(r.receipt)))
-      .filter(p => p.role !== "config" && p.target.parent === old.target.parent && pathMissing(p.target.path)
-        && (p.pending?.action !== "publish" || pathMissing(p.pending.temporary))
-        && ((inRoot && p.target.base === this.project.root && p.target.parentDevice === rootDevice) || (p.published === null && p.pending === null)));
-    const verifyClaimedPeers = () => { for (const peer of sharing) if (peer.published !== null || peer.pending !== null) this.assertAbsentAllowedForReceipt(peer); };
-    if (state.status === "missing") {
-      if (!create || state.missingPath === old.target.base) return null;
-      this.assertMutable();
-      verifyClaimedPeers();
-      prepareFileTarget(old.target.base, path.relative(old.target.base, old.target.path), old.role, this.protectedDirectories);
-    } else if (state.status !== "identity-changed" || (inRoot && !unpublished && String(state.stat.dev) !== rootDevice) || fileIdentity(old.target.path) !== null) {
-      return null;
-    } else {
-      verifyClaimedPeers();
-    }
-    const stat = statSync(old.target.parent, { bigint: true });
-    if (inRoot && !unpublished && String(stat.dev) !== rootDevice) return null;
-    const dev = String(stat.dev);
-    const ino = String(stat.ino);
-    this.transaction(() => {
-      for (const peer of sharing) {
-        if (peer.target.parentDevice === dev && peer.target.parentInode === ino) continue;
-        const target = rebindParentIdentity(peer.target, dev, ino);
-        this.db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(peer.target.key, this.projectId, this.generation);
-        claimFileTarget(this.db, this.projectId, this.generation, target.key, target);
-        this.db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?")
-          .run(JSON.stringify(FileReceiptSchema.parse({ role: peer.role, target, published: null, pending: null })), this.projectId, this.generation, peer.role);
+  private refreshFileTargets(): void {
+    this.transaction(() => refreshProvenProject(this.db, this.project, this.project.physical_root), true);
+  }
+
+  /** Clears a proved deletion and finds the file's folder by its path again; throws when the deletion is not proved. */
+  private followFile(role: Exclude<FileRole, "config">, create: boolean): FileReceipt {
+    const current = (): FileReceipt => this.fileReceipt(role)!;
+    if (inspectFileParent(current().target).status !== "ok") this.refreshFileTargets();
+    const receipt = current();
+    const { status } = inspectFileParent(receipt.target);
+    const finishesDelete = receipt.pending?.action === "delete" && status === "ok";
+    const recorded = receipt.published !== null || receipt.pending !== null;
+    if (isGone(receipt) && !finishesDelete && (recorded || (create && status === "missing"))) {
+      const problem = this.fileProblem(receipt);
+      if (problem) throw problem;
+      if (recorded) this.checkpointFile({ ...receipt, published: null, pending: null });
+      if (create && status === "missing") {
+        prepareFileTarget(receipt.target.base, path.relative(receipt.target.base, receipt.target.path), role, this.protectedDirectories);
+        this.refreshFileTargets();
       }
-    }, true);
-    return this.fileReceipt(role);
+    }
+    return current();
   }
 
   file(role: Exclude<FileRole, "config">): OwnedFile {
@@ -1349,10 +1320,6 @@ export class ProjectOperation {
         assertCurrent();
         if (this.mutationState === "allocating" || this.mutationState === "proving-retirement") throw new SiloError("File mutation is sealed during resource proof", "OPERATION_SEALED");
       },
-      assertAbsentAllowed: () => {
-        assertCurrent();
-        this.assertAbsentAllowedForReceipt(this.fileReceipt(role)!);
-      },
       receipt: () => { assertCurrent(); return this.fileReceipt(role)!; },
       checkpoint: next => {
         assertCurrent();
@@ -1360,10 +1327,8 @@ export class ProjectOperation {
         assert(next.role === role && next.target.key === current.target.key && next.target.path === initialReceipt.target.path, "Owned file target and role are immutable");
         this.checkpointFile(next);
       },
-      syncParent: create => {
-        assertCurrent();
-        return this.syncParent(role, create);
-      },
+      follow: create => { assertCurrent(); return this.followFile(role, create); },
+      problem: () => { assertCurrent(); return this.fileProblem(this.fileReceipt(role)!); },
     };
     return new OwnedFile(authority);
   }
@@ -1681,29 +1646,12 @@ export class ProjectOperation {
       }
       const next = transfers.find(file => file.role === receipt.role);
       if (next) {
-        assert(next.target.path === receipt.target.path, "Transferred file target path is immutable");
-        if (next.target.key !== receipt.target.key) {
-          assert(next.published === null && fileIdentity(next.target.path) === null, "Rebound transfer requires absent target");
-          verifyFileParent(next.target);
-        } else if (receipt.pending === null && receipt.published !== null && fileIdentity(receipt.target.path) === null) {
-          verifyFileParent(receipt.target);
-          this.assertAbsentAllowedForReceipt(receipt);
-          if (next.published !== null) {
-            throw new SiloError(`PATH_CHANGED: ${receipt.target.path} disappeared during reallocation. Rerun silo env or silo down --clean.`, "PATH_CHANGED");
-          }
-        } else {
-          this.file(receipt.role).verify();
-          assert.deepEqual(next.published, receipt.published, "Transferred snapshot retains its receipt");
-        }
+        assert(next.target.key === receipt.target.key && next.target.path === receipt.target.path, "Transferred file target is immutable");
+        this.file(receipt.role).verify();
+        assert.deepEqual(next.published, receipt.published, "Transferred snapshot retains its receipt");
         assert(next.pending === null, "Only completed snapshots can transfer");
-      } else {
-        const present = !pathMissing(receipt.target.path) && fileIdentity(receipt.target.path) !== null;
-        if (receipt.published || receipt.pending || present) {
-          const location = present
-            ? `owned ${receipt.role} file remains at ${receipt.target.path}`
-            : `${receipt.role} target ${receipt.target.path} is still recorded on this generation (file is missing)`;
-          throw new SiloError(`CLEANUP_REQUIRED: ${location}. Run silo down --clean before removing its role.`, "CLEANUP_REQUIRED");
-        }
+      } else if (receipt.published || receipt.pending || !pathMissing(receipt.target.path)) {
+        throw new SiloError(`CLEANUP_REQUIRED: ${receipt.role} file ${receipt.target.path} is still recorded for this project. Run silo down --clean before removing its role.`, "CLEANUP_REQUIRED");
       }
     }
     this.db.query("DELETE FROM claims WHERE project_id = ? AND generation = ?").run(this.projectId, this.generation);

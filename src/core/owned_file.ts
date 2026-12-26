@@ -42,34 +42,23 @@ const isOwnedTwoLinkPair = (targetPath: string, tempPath: string, expected: NonN
 
 const NO_HARDLINK_CODES = new Set(["ENOTSUP", "EOPNOTSUPP", "EPERM", "EINVAL", "EXDEV"]);
 
-/** Atomically publishes into an absent target without overwriting a racing file; falls back to O_EXCL where hard links are unsupported. */
-const publishExclusive = (temporary: string, targetPath: string, expectedIdentity: string): string => {
-  const conflict = (cause: unknown) => new SiloError(
-    `PATH_CHANGED: ${targetPath} appeared outside silo while writing ${temporary}. Silo will not overwrite or delete it. Save any edits you want to keep, remove ${targetPath}, then rerun silo env or silo down --clean.`,
-    "PATH_CHANGED", { cause },
-  );
-  let linked = false;
-  try { linkSync(temporary, targetPath); linked = true; }
+/**
+ * Publishes complete bytes into an absent target; false means a foreign file appeared there first.
+ * WAIVER(exclusive publish without hard links): the rename may replace a file created after the
+ * check. An exclusive create would leave a partial file when it is cut off. Permanent: Bun has no exclusive rename.
+ */
+const publishIntoAbsent = (temporary: string, targetPath: string): boolean => {
+  try { linkSync(temporary, targetPath); }
   catch (error) {
     const code = error instanceof Error && "code" in error ? String(error.code) : "";
-    if (code === "EEXIST") throw conflict(error);
+    if (code === "EEXIST") return false;
     if (!NO_HARDLINK_CODES.has(code)) throw error;
+    if (fileIdentity(targetPath) !== null) return false;
+    renameSync(temporary, targetPath);
+    return true;
   }
-  if (linked) { unlinkSync(temporary); return expectedIdentity; }
-  const bytes = readFileSync(temporary);
-  let fd: number;
-  try { fd = openSync(targetPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
-  catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "EEXIST") throw conflict(error);
-    throw error;
-  }
-  try {
-    writeFileSync(fd, bytes);
-    fsyncSync(fd);
-    const stat = fstatSync(fd, { bigint: true });
-    unlinkSync(temporary);
-    return `${stat.dev}/${stat.ino}`;
-  } finally { closeSync(fd); }
+  unlinkSync(temporary);
+  return true;
 };
 
 /** A receipt-bound snapshot. Paths come only from this operation's committed allocation. */
@@ -79,8 +68,15 @@ export class OwnedFile {
   private receipt(): FileReceipt {
     this.owner.assertCurrent();
     const receipt = this.owner.receipt();
-    verifyFileParent(receipt.target);
+    if (inspectFileParent(receipt.target).status !== "ok") throw this.problem(receipt);
     return receipt;
+  }
+
+  private problem(receipt: FileReceipt): SiloError {
+    const { path: file } = receipt.target;
+    return this.owner.problem() ?? new SiloError(`PATH_CHANGED: ${file} is missing. Silo kept this project's ports and names. ${receipt.role === "kubeconfig"
+      ? "Run silo up to recreate the kubeconfig (after stopping with silo down if needed), or silo down --clean to remove the project."
+      : "Run silo env to recreate it, or silo down --clean to remove the project."}`, "PATH_CHANGED");
   }
 
   get path(): string { this.owner.assertCurrent(); return this.owner.receipt().target.path; }
@@ -88,106 +84,57 @@ export class OwnedFile {
   verify(): void {
     const receipt = this.receipt();
     if (receipt.pending) throw new SiloError(`INCOMPLETE_EXPORT: ${receipt.target.path}; resume this owner's export before reallocating`, "INCOMPLETE_EXPORT");
-    const identity = fileIdentity(receipt.target.path);
-    if (!matches(receipt.target.path, receipt.published)) {
-      if (identity === null) {
-        const action = receipt.role === "kubeconfig"
-          ? "Run silo up to recreate the kubeconfig (after stopping with silo down if needed), or silo down --clean to remove the project."
-          : "Run silo env to recreate it, or silo down --clean to remove the project.";
-        throw new SiloError(`PATH_CHANGED: ${receipt.target.path} is missing. Silo kept this project's ports and names. ${action}`, "PATH_CHANGED");
-      }
-      throw new SiloError(`PATH_CHANGED: ${receipt.target.path} was changed or replaced outside silo. Silo will not overwrite or delete it. Save any edits you want to keep, remove ${receipt.target.path}, then rerun silo env or silo down --clean.`, "PATH_CHANGED");
-    }
+    if (!matches(receipt.target.path, receipt.published)) throw this.problem(receipt);
   }
 
-  /** Completes only the recorded publish/unlink (or discards a pending publish on clean), or clears an absent file below a proved root. */
-  recover(discardPendingPublish = false): boolean {
-    this.owner.assertCurrent();
-    let receipt = this.owner.receipt();
-    const parentState = inspectFileParent(receipt.target);
-    const commit = (published: FileReceipt["published"], pending: FileReceipt["pending"] = null, dir = receipt.target.parent) => {
-      synchronizeParent(dir);
-      this.owner.checkpoint({ ...receipt, published, pending });
+  /**
+   * Clears a proved deletion, or completes only the recorded publish/unlink, never an unrecognized replacement.
+   * `discardPublish` drops silo's own unfinished write instead. Returns whether a publish completed.
+   */
+  recover(discardPublish = false): boolean {
+    const { published, pending, target } = this.owner.follow(false);
+    if (published === null && pending === null && inspectFileParent(target).status === "missing") return false;
+    const receipt = this.receipt();
+    if (!pending) { this.verify(); return false; }
+    const commit = (next: FileReceipt["published"]): void => {
+      synchronizeParent(target.parent);
+      this.owner.checkpoint({ ...receipt, published: next, pending: null });
     };
-    if (parentState.status === "missing" && parentState.missingPath !== receipt.target.base) {
-      if (receipt.published === null && receipt.pending === null) return false;
-      this.owner.assertAbsentAllowed();
+    if (pending.action === "delete") {
       this.owner.assertRemoving();
-      commit(null, null, parentState.existingAncestor);
+      if (fileIdentity(target.path) !== null) {
+        if (!matches(target.path, published)) throw this.problem(receipt);
+        unlinkSync(target.path);
+      }
+      commit(null);
       return false;
     }
-    if (parentState.status === "identity-changed") {
-      if (fileIdentity(receipt.target.path) !== null) {
-        throw new SiloError(`PATH_CHANGED: ${receipt.target.path} exists inside a changed folder (${receipt.target.parent}). Silo will not overwrite or delete it. Save any edits you want to keep, remove ${receipt.target.path}, then rerun silo env or silo down --clean.`, "PATH_CHANGED");
-      }
-      const rebound = this.owner.syncParent(false);
-      if (rebound) receipt = rebound;
-      else if (receipt.published !== null || receipt.pending !== null) this.owner.assertAbsentAllowed();
+    if (discardPublish) this.owner.assertRemoving();
+    else this.owner.assertPublishing();
+    const expected = { identity: pending.identity, hash: pending.hash, generation: this.owner.generation };
+    if (isOwnedTwoLinkPair(target.path, pending.temporary, expected)) unlinkSync(pending.temporary);
+    if (matches(target.path, expected)) { commit(expected); return true; }
+    if (fileIdentity(pending.temporary) === null && published !== null && matches(target.path, published)) { commit(published); return false; }
+    if (!matches(pending.temporary, expected)) throw this.problem(receipt);
+    if (discardPublish) {
+      unlinkSync(pending.temporary);
+      commit(published);
+      return this.recover();
     }
-    verifyFileParent(receipt.target);
-    const pending = receipt.pending;
-    if (!pending) {
-      if (receipt.published !== null && fileIdentity(receipt.target.path) === null) {
-        this.owner.assertAbsentAllowed();
-        this.owner.assertRemoving();
-        commit(null);
-        return false;
-      }
-      this.verify();
-      return false;
+    if (fileIdentity(target.path) === null) {
+      if (!publishIntoAbsent(pending.temporary, target.path)) throw this.problem(receipt);
+    } else {
+      if (!matches(target.path, published)) throw this.problem(receipt);
+      renameSync(pending.temporary, target.path);
     }
-    if (pending.action === "publish") {
-      if (discardPendingPublish) this.owner.assertRemoving();
-      else this.owner.assertPublishing();
-      const expected = { identity: pending.identity, hash: pending.hash, generation: this.owner.generation };
-      if (isOwnedTwoLinkPair(receipt.target.path, pending.temporary, expected)) { unlinkSync(pending.temporary); commit(expected); return true; }
-      if (matches(receipt.target.path, expected)) { commit(expected); return true; }
-      const targetId = fileIdentity(receipt.target.path);
-      const tempId = fileIdentity(pending.temporary);
-      if (discardPendingPublish) {
-        if (tempId !== null) {
-          if (!matches(pending.temporary, expected)) {
-            throw new SiloError(`PATH_CHANGED: temporary file ${pending.temporary} was changed or replaced outside silo. Silo will not delete it. Save any edits you want to keep, remove ${pending.temporary}, then rerun silo down --clean.`, "PATH_CHANGED");
-          }
-          unlinkSync(pending.temporary);
-        }
-        commit(receipt.published);
-        return this.recover(false);
-      }
-      if (tempId === null) {
-        if (targetId === null) { this.owner.assertAbsentAllowed(); commit(null); return false; }
-        if (matches(receipt.target.path, receipt.published)) { this.owner.checkpoint({ ...receipt, pending: null }); return false; }
-        throw new SiloError(`PATH_CHANGED: ${receipt.target.path} was changed or replaced outside silo during an interrupted write (temporary file ${pending.temporary} is missing). Silo will not overwrite or delete it. Save any edits you want to keep, remove ${receipt.target.path}, then rerun silo env or silo down --clean.`, "PATH_CHANGED");
-      }
-      if (matches(pending.temporary, expected)) {
-        if (targetId === null) {
-          if (receipt.published !== null) this.owner.assertAbsentAllowed();
-          commit({ ...expected, identity: publishExclusive(pending.temporary, receipt.target.path, expected.identity) });
-          return true;
-        }
-        if (receipt.published !== null && matches(receipt.target.path, receipt.published)) {
-          renameSync(pending.temporary, receipt.target.path);
-          commit(expected);
-          return true;
-        }
-      }
-      throw new SiloError(`PATH_CHANGED: ${receipt.target.path} or its temporary file ${pending.temporary} was changed or replaced outside silo during an interrupted write. Silo will not overwrite or delete it. Save any edits you want to keep, remove the unexpected file, then rerun silo env or silo down --clean.`, "PATH_CHANGED");
-    }
-    this.owner.assertRemoving();
-    if (fileIdentity(receipt.target.path) !== null) {
-      if (!matches(receipt.target.path, receipt.published)) {
-        throw new SiloError(`PATH_CHANGED: ${receipt.target.path} was changed or replaced outside silo before cleanup finished. Silo will not delete it. Save any edits you want to keep, remove ${receipt.target.path}, then rerun silo down --clean.`, "PATH_CHANGED");
-      }
-      unlinkSync(receipt.target.path);
-    }
-    commit(null);
-    return false;
+    commit({ ...expected, identity: fileIdentity(target.path)! });
+    return true;
   }
 
   publish(content: string): boolean {
     this.owner.assertPublishing();
     if (Buffer.byteLength(content) > MAX_SNAPSHOT_BYTES) throw new SiloError("Snapshot exceeds 1 MiB", "SNAPSHOT_TOO_LARGE");
-    this.owner.syncParent(true);
+    this.owner.follow(true);
     const recoveredWrite = this.recover();
     const receipt = this.receipt();
     const hash = digest(content);
@@ -215,7 +162,6 @@ export class OwnedFile {
     this.recover(true);
     const receipt = this.owner.receipt();
     if (receipt.published === null) return;
-    verifyFileParent(receipt.target);
     this.owner.checkpoint({ ...receipt, pending: { action: "delete" } });
     this.recover();
   }
