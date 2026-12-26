@@ -22,7 +22,13 @@ absence permits recovery.
 
 Generated files use a single receipt-bound capability. Physical parent device
 and inode plus an ASCII-folded leaf identify targets across file roles and
-nested roots. Paths cannot escape through traversal, symlinks or hardlinks.
+nested roots. When a volume's device number changes across a restart or remount
+while the literal parent path and parent inode remain unchanged, writable
+operations atomically refresh `parentDevice`, target keys, `file-target` claims
+(including uncertain CI sinks) and matching `published`/`pending` device
+prefixes together; `OwnedFile` still requires the exact recorded file inode and
+SHA-256 digest before overwriting or removing bytes. Paths cannot escape
+through traversal, symlinks or hardlinks.
 Config/control paths and old registry trees are protected. An existing output
 without a receipt is a conflict, even if its bytes look like silo output.
 

@@ -53,13 +53,32 @@ explicit name/path conflicts refuse. Generated names have a bounded retry.
 Published generation ports never drift to match a backend's accidental bind.
 Silo never kills a non-silo listener or treats its response as readiness.
 
-REQ-ROOT-001: project lookup requires the same canonical path, device and
-inode. Symlinks, native case and normalization aliases of a root share its
-project and mutex. Hash collisions refuse. An inode match at another path
-grants no project authority. Registration can atomically discard a
-conflicting idle record at a missing path. Allocated or locked records keep
-their ownership. Checks: `src/core/lease_store.test.ts`, missing recorded root,
-aliases and prune cases.
+REQ-ROOT-001: project lookup matches the canonical path and directory inode
+and requires either the recorded `st_dev` or continuity proof when only the
+volume's `st_dev` changed across a remount or restart (on filesystems whose
+inodes survive remounts). For an allocated project, continuity is proved by at
+least one expected in-root silo-authored snapshot matching its literal parent
+inode, file inode and SHA-256 digest; a pending delete whose file is already
+absent counts as no snapshot left. When no snapshot remains on disk, continuity
+requires a non-zero root birth time matching the stored `rootBirthtimeNs` (or
+at or before `createdAt` + 1 ms for 1.4.0–1.4.5 records without
+`rootBirthtimeNs`); missing birth time (`0n`) refuses. A raw block-level copy
+of a whole volume mounted at the original path is outside the threat model.
+Symlinks, native case and normalization aliases of a root share its project
+and mutex. Hash collisions refuse. An inode match at another path grants no
+project authority. `status` verifies read-only without writing. A writable
+operation refreshes the verified project's `st_dev` across `projects`, `files`,
+`sinks` and `file-target` `claims` in one `BEGIN IMMEDIATE` transaction while
+keeping `<dev>/<ino>` and store formats 3/4. When a target `<dev>/<ino>` or
+`file-target` claim is occupied by a peer whose own recorded path now carries
+another device number (such as two volumes that exchanged `st_dev`), the
+transaction discards a stale idle peer or refreshes a provably stale non-live
+peer alongside the requester (the one bounded peer-refresh exception to
+single-project writes); an unprovable peer refuses with `ROOT_CONFLICT`.
+Registration can atomically discard a conflicting idle record whose path is
+missing or stale. Allocated or locked records keep their ownership. Checks:
+`src/core/lease_store.test.ts` and `src/commands/ci.test.ts`, volume
+device-number recovery, missing recorded root, aliases and prune cases.
 
 ## Lifecycle authority
 
@@ -335,7 +354,13 @@ The default kubeconfig alone may be outside the root at the invoking HOME's
 `.kube/<cluster>`. Parent symlinks, final symlinks and hardlinks refuse.
 
 Physical parent device/inode plus ASCII-folded leaf identifies targets across
-roles and nested roots. Config, lock and generated outputs are disjoint.
+roles and nested roots. On each writable operation after a volume `st_dev`
+change, any `files` or `sinks` target (in-root, sub-mountpoint or out-of-root
+`~/.kube`) whose literal parent path and parent inode match and whose `st_dev`
+alone changed has its `parentDevice`, `key`, `file-target` claim, and any
+`published`/`pending` identities carrying that parent device refreshed together;
+`OwnedFile` still requires the exact file inode and SHA-256 digest before
+overwriting or removing bytes. Config, lock and generated outputs are disjoint.
 Git/control paths and legacy registry trees cannot be export destinations.
 An existing unreceipted output refuses even when its contents look familiar.
 No arbitrary path writer or deletion grant bypasses the owned-file capability.

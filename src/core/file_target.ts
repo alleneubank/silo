@@ -1,5 +1,5 @@
 import path from "node:path";
-import { lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { z } from "zod";
 import { SiloError } from "../utils/errors";
 import { LOCKFILE_NAME } from "./constants";
@@ -94,6 +94,55 @@ export const prepareFileTarget = (basePath: string, relativePath: string, role: 
     path: path.join(physicalParent, leaf), base, parent: physicalParent,
     parentDevice: String(stat.dev), parentInode: String(stat.ino),
     key: `${stat.dev}/${stat.ino}/${leaf.toLowerCase()}`,
+  };
+};
+
+export const parsePhysicalId = (identity: string): { device: string; inode: string } | null => {
+  const parts = identity.split("/");
+  if (parts.length !== 2 || !/^\d+$/.test(parts[0]!) || !/^\d+$/.test(parts[1]!)) return null;
+  return { device: parts[0]!, inode: parts[1]! };
+};
+
+export const rebindDevice = (identity: string, oldDevice: string, newDevice: string): string => {
+  const parsed = parsePhysicalId(identity);
+  return parsed?.device === oldDevice ? `${newDevice}/${parsed.inode}` : identity;
+};
+
+/** Walks literal non-symlink components from base to parent; returns null when missing or altered. */
+export const literalParentStat = (target: FileTarget): BigIntStats | null => {
+  const relative = path.relative(target.base, target.parent);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
+  let current = target.base;
+  try {
+    const baseStat = statSync(current, { bigint: true });
+    if (!baseStat.isDirectory()) return null;
+    for (const component of relative ? relative.split(path.sep) : []) {
+      current = path.join(current, component);
+      const part = lstatSync(current);
+      if (!part.isDirectory() || part.isSymbolicLink()) return null;
+    }
+    const stat = statSync(target.parent, { bigint: true });
+    return stat.isDirectory() ? stat : null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw error;
+  }
+};
+
+/** When literal parent path and parent inode match and only st_dev changed, returns the rebound target. */
+export const refreshTargetDevice = (target: FileTarget): { target: FileTarget; oldDevice: string; newDevice: string } | null => {
+  const stat = literalParentStat(target);
+  if (!stat || String(stat.ino) !== target.parentInode) return null;
+  const newDevice = String(stat.dev);
+  if (newDevice === target.parentDevice) return null;
+  const prefix = `${target.parentDevice}/${target.parentInode}/`;
+  if (!target.key.startsWith(prefix)) return null;
+  const leaf = target.key.slice(prefix.length);
+  return {
+    oldDevice: target.parentDevice,
+    newDevice,
+    target: { ...target, parentDevice: newDevice, key: `${newDevice}/${target.parentInode}/${leaf}` },
   };
 };
 

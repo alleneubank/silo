@@ -1033,3 +1033,492 @@ describe("atomic account leases", () => {
     } finally { op.finish(); }
   });
 });
+
+describe("volume device-number recovery (#108)", () => {
+  const rewriteStoredDevice = (oldDev: string, newDev: string, projectId?: string) => {
+    const db = new Database(storePath);
+    try {
+      const projects = projectId
+        ? db.query<{ id: string; physical_root: string }, [string]>("SELECT id, physical_root FROM projects WHERE id = ?").all(projectId)
+        : db.query<{ id: string; physical_root: string }, []>("SELECT id, physical_root FROM projects WHERE retired = 0").all();
+      for (const p of projects) {
+        if (p.physical_root.startsWith(`${oldDev}/`)) {
+          db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${newDev}/${p.physical_root.slice(oldDev.length + 1)}`, p.id);
+        }
+      }
+      const files = projectId
+        ? db.query<{ project_id: string; generation: number; role: string; receipt: string }, [string]>("SELECT project_id, generation, role, receipt FROM files WHERE project_id = ?").all(projectId)
+        : db.query<{ project_id: string; generation: number; role: string; receipt: string }, []>("SELECT project_id, generation, role, receipt FROM files").all();
+      for (const f of files) {
+        const r = JSON.parse(f.receipt) as FileReceipt;
+        if (r.target.parentDevice === oldDev) {
+          r.target.parentDevice = newDev;
+          r.target.key = `${newDev}/${r.target.key.slice(oldDev.length + 1)}`;
+        }
+        if (r.published?.identity.startsWith(`${oldDev}/`)) {
+          r.published.identity = `${newDev}/${r.published.identity.slice(oldDev.length + 1)}`;
+        }
+        if (r.pending?.action === "publish" && r.pending.identity.startsWith(`${oldDev}/`)) {
+          r.pending.identity = `${newDev}/${r.pending.identity.slice(oldDev.length + 1)}`;
+        }
+        db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(r), f.project_id, f.generation, f.role);
+      }
+      const fclaims = projectId
+        ? db.query<{ resource: string; project_id: string; generation: number }, [string]>("SELECT resource, project_id, generation FROM claims WHERE domain = 'file-target' AND project_id = ?").all(projectId)
+        : db.query<{ resource: string; project_id: string; generation: number }, []>("SELECT resource, project_id, generation FROM claims WHERE domain = 'file-target'").all();
+      for (const c of fclaims) {
+        if (c.resource.startsWith(`${oldDev}/`)) {
+          db.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?")
+            .run(`${newDev}/${c.resource.slice(oldDev.length + 1)}`, c.resource, c.project_id, c.generation);
+        }
+      }
+      const sinks = projectId
+        ? db.query<{ project_id: string; generation: number; target_key: string; receipt: string }, [string]>("SELECT project_id, generation, target_key, receipt FROM sinks WHERE project_id = ?").all(projectId)
+        : db.query<{ project_id: string; generation: number; target_key: string; receipt: string }, []>("SELECT project_id, generation, target_key, receipt FROM sinks").all();
+      for (const s of sinks) {
+        if (s.target_key.startsWith(`${oldDev}/`)) {
+          const nextKey = `${newDev}/${s.target_key.slice(oldDev.length + 1)}`;
+          const receipt = JSON.parse(s.receipt) as { target: { parentDevice: string; key: string } };
+          receipt.target.parentDevice = newDev;
+          receipt.target.key = nextKey;
+          db.query("UPDATE sinks SET target_key = ?, receipt = ? WHERE project_id = ? AND generation = ? AND target_key = ?")
+            .run(nextKey, JSON.stringify(receipt), s.project_id, s.generation, s.target_key);
+        }
+      }
+    } finally { db.close(); }
+  };
+
+  test("R1: unmoved project recovers across changed st_dev; inspect stays read-only and open refreshes all tables", async () => {
+    const root = project("unmoved");
+    const first = await open(root);
+    try {
+      await first.allocate(allocation(root, "unmoved", 4100), claims("unmoved", 4100), targets(root));
+      writeEnvAndLockfile(first);
+    } finally { first.finish(); }
+
+    const st = fs.statSync(root, { bigint: true });
+    const realDev = String(st.dev);
+    const oldDev = String(st.dev + 77n);
+    rewriteStoredDevice(realDev, oldDev);
+
+    const beforeBytes = readFileSync(storePath);
+    const inspected = ProjectOperation.inspect(root, storePath);
+    expect(inspected?.projectId).toBe(first.projectId);
+    expect(inspected?.claims).toContainEqual({ domain: "host-port", resource: "4100" });
+    expect(readFileSync(storePath)).toEqual(beforeBytes);
+
+    const recovered = await open(root);
+    try {
+      recovered.file("env").verify();
+      recovered.file("lock").verify();
+      const db = new Database(storePath, { readonly: true });
+      try {
+        expect(db.query<{ physical_root: string }, [string]>("SELECT physical_root FROM projects WHERE id = ?").get(first.projectId)?.physical_root).toBe(`${realDev}/${st.ino}`);
+        const envClaim = db.query<{ resource: string }, [string]>("SELECT resource FROM claims WHERE domain = 'file-target' AND project_id = ? AND resource LIKE '%/.localnet.env'").get(first.projectId)?.resource;
+        expect(envClaim).toBe(`${realDev}/${st.ino}/.localnet.env`);
+      } finally { db.close(); }
+      const proof = await recovered.prepareRetirement();
+      recovered.file("env").remove();
+      recovered.file("lock").remove();
+      recovered.retire(proof);
+      expect(ProjectOperation.inspect(root, storePath)).toBeNull();
+    } finally { recovered.finish(); }
+  });
+
+  test("R2 & Finding 4: recycled inode at same path and different inode fail closed with observed reason and warnings", async () => {
+    const root = project("recycled");
+    const first = await open(root);
+    try {
+      await first.allocate(allocation(root, "recycled", 4101), claims("recycled", 4101), targets(root));
+      writeEnvAndLockfile(first);
+    } finally { first.finish(); }
+
+    const oldSt = fs.statSync(root, { bigint: true });
+    rmSync(root, { recursive: true });
+    mkdirSync(root, { recursive: true });
+    writeFileSync(path.join(root, "silo.toml"), 'version = 1\n[ports]\nAPP_PORT = 4101\n');
+    const newSt = fs.statSync(root, { bigint: true });
+
+    // Different inode on same device -> reports different inode + permanent-loss and leftover-file warnings
+    if (newSt.ino !== oldSt.ino) {
+      await expect(open(root)).rejects.toThrow(/different directory inode.*permanently gives up.*PATH_CONFLICT/s);
+    }
+
+    // Simulate recycled inode at same path with changed device number (no matching snapshots on disk)
+    const db = new Database(storePath);
+    try {
+      db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${newSt.dev + 55n}/${newSt.ino}`, first.projectId);
+    } finally { db.close(); }
+    await expect(open(root)).rejects.toThrow(/no recorded snapshot file could be verified.*permanently gives up.*PATH_CONFLICT/s);
+    expect(() => ProjectOperation.inspect(root, storePath)).toThrow("ROOT_CONFLICT");
+    expect(ProjectOperation.listAllocated(storePath)).toEqual([{ projectId: first.projectId, root: fs.realpathSync(root), generation: 1 }]);
+  });
+
+  test("V1: interrupted final delete (lock unlinked before checkpoint) and pending ~/.kube delete recover across device change", async () => {
+    const root = project("interrupted-del");
+    const kubeDir = path.join(base, "fake-kube");
+    mkdirSync(kubeDir, { recursive: true });
+    const first = await open(root);
+    try {
+      const kubeTarget = prepareFileTarget(kubeDir, "silo-demo", "kubeconfig");
+      await first.allocate(allocation(root, "interrupted-del", 4102), claims("interrupted-del", 4102), [
+        ...targets(root), { role: "kubeconfig", target: kubeTarget },
+      ]);
+      writeEnvAndLockfile(first);
+      first.file("kubeconfig").publish("apiVersion: v1\n");
+      // Simulate down --clean removed env cleanly, then set pending:delete on lock & kubeconfig and unlinked both before checkpointing
+      first.file("env").remove();
+      const lockReceipt = first.fileReceipt("lock")!;
+      const kubeReceipt = first.fileReceipt("kubeconfig")!;
+      injectReceipt(first, { ...lockReceipt, pending: { action: "delete" } });
+      injectReceipt(first, { ...kubeReceipt, pending: { action: "delete" } });
+      rmSync(lockReceipt.target.path);
+      rmSync(kubeReceipt.target.path);
+    } finally { first.finish(); }
+
+    const st = fs.statSync(root, { bigint: true });
+    rewriteStoredDevice(String(st.dev), String(st.dev + 88n));
+
+    expect(ProjectOperation.inspect(root, storePath)?.projectId).toBe(first.projectId);
+    const recovered = await open(root, true);
+    try {
+      recovered.file("lock").recover();
+      recovered.file("kubeconfig").recover();
+      await retire(recovered);
+      expect(ProjectOperation.inspect(root, storePath)).toBeNull();
+    } finally { recovered.finish(); }
+  });
+
+  test("V2: failed first up (no snapshot published) with silo.toml replaced recovers across device change for new and 1.4.5 rows, and fails closed when birthtimeNs is 0n", async () => {
+    for (const legacy of [false, true]) {
+      const root = project(`no-snap-${legacy ? "legacy" : "new"}`);
+      const first = await open(root);
+      try {
+        const snap = allocation(root, `ns-${legacy ? "l" : "n"}`, legacy ? 4103 : 4104);
+        snap.state.createdAt = new Date().toISOString();
+        await first.allocate(snap, claims(snap.state.name, snap.state.ports.APP_PORT!), targets(root));
+      } finally { first.finish(); }
+
+      if (legacy) {
+        const db = new Database(storePath);
+        try {
+          const row = db.query<{ snapshot: string }, [string]>("SELECT snapshot FROM allocations WHERE project_id = ?").get(first.projectId)!;
+          const parsed = JSON.parse(row.snapshot) as Record<string, unknown>;
+          delete parsed.rootBirthtimeNs;
+          db.query("UPDATE allocations SET snapshot = ? WHERE project_id = ?").run(JSON.stringify(parsed), first.projectId);
+        } finally { db.close(); }
+      }
+
+      // Replace silo.toml (new inode and new bytes)
+      rmSync(path.join(root, "silo.toml"));
+      writeFileSync(path.join(root, "silo.toml"), 'version = 1\n[ports]\nAPP_PORT = 4199\n');
+
+      const st = fs.statSync(root, { bigint: true });
+      rewriteStoredDevice(String(st.dev), String(st.dev + 44n), first.projectId);
+
+      // When birthtimeNs is 0n and no snapshot exists, fail closed
+      const realStatSync = fs.statSync;
+      const zeroBirth = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+        const res = realStatSync(p, opts as Parameters<typeof fs.statSync>[1]);
+        if (String(p) === fs.realpathSync(root) && typeof res === "object" && "birthtimeNs" in res) {
+          return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { birthtimeNs: 0n });
+        }
+        return res;
+      }) as typeof fs.statSync);
+      try {
+        expect(() => ProjectOperation.inspect(root, storePath)).toThrow(/no directory birth time/);
+      } finally { zeroBirth.mockRestore(); }
+
+      expect(ProjectOperation.inspect(root, storePath)?.projectId).toBe(first.projectId);
+      const recovered = await open(root);
+      try {
+        await retire(recovered);
+        expect(ProjectOperation.inspect(root, storePath)).toBeNull();
+      } finally { recovered.finish(); }
+    }
+  });
+
+  test("V5: twin volumes with identical path, inode and silo.toml bytes but no snapshot refuse the second volume", async () => {
+    const vol1 = project("twin-v1");
+    await Bun.sleep(5);
+    const vol2 = project("twin-v2");
+    // Ensure identical silo.toml bytes
+    writeFileSync(path.join(vol2, "silo.toml"), readFileSync(path.join(vol1, "silo.toml")));
+
+    const first = await open(vol1);
+    try {
+      const snap = allocation(vol1, "twin", 4105);
+      snap.state.createdAt = new Date().toISOString();
+      await first.allocate(snap, claims("twin", 4105), targets(vol1));
+    } finally { first.finish(); }
+
+    // Swap vol2 into vol1's path (simulating mounting twin volume at same path) and spy its inode to match vol1's inode on a new dev
+    const v1Real = fs.realpathSync(vol1);
+    const v1St = fs.statSync(v1Real, { bigint: true });
+    const v2St = fs.statSync(vol2, { bigint: true });
+    expect(v2St.birthtimeNs).not.toBe(v1St.birthtimeNs);
+    renameSync(vol1, `${vol1}-detached`);
+    renameSync(vol2, vol1);
+
+    const realStatSync = fs.statSync;
+    const twinStat = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      const res = realStatSync(p, opts as Parameters<typeof fs.statSync>[1]);
+      if (String(p) === v1Real && typeof res === "object" && "ino" in res) {
+        return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: v1St.dev + 91n, ino: v1St.ino });
+      }
+      return res;
+    }) as typeof fs.statSync);
+    try {
+      expect(() => ProjectOperation.inspect(vol1, storePath)).toThrow(/ROOT_CONFLICT.*birth time does not match/s);
+      await expect(open(vol1)).rejects.toThrow("ROOT_CONFLICT");
+    } finally { twinStat.mockRestore(); }
+  });
+
+  test("V3 & Finding 2: edited .localnet.env across device change recovers once original bytes are restored, and sinks refresh claims", async () => {
+    const root = project("edited-env");
+    const peerRoot = project("sink-peer");
+    const sinkFile = path.join(base, "github-env.txt");
+    writeFileSync(sinkFile, "");
+    const first = await open(root);
+    try {
+      await first.allocate(allocation(root, "edited-env", 4106), claims("edited-env", 4106), targets(root));
+      writeEnvAndLockfile(first);
+      // Record an uncertain sink claim as well
+      const sinkTarget = first.prepareTarget(path.dirname(sinkFile), path.basename(sinkFile), "sink");
+      first.claimSink(sinkTarget);
+    } finally { first.finish(); }
+
+    const envPath = path.join(root, ".localnet.env");
+    const originalBytes = readFileSync(envPath);
+    // Edit in place (same inode, changed bytes)
+    writeFileSync(envPath, originalBytes.toString("utf8") + "# local edit\n");
+
+    const st = fs.statSync(root, { bigint: true });
+    rewriteStoredDevice(String(st.dev), String(st.dev + 66n));
+
+    // First writable open refreshes root, parentDevice, keys, published.identity, and sink claim; verify() still refuses modified bytes
+    const duringEdit = await open(root);
+    try {
+      expect(() => duringEdit.file("env").verify()).toThrow("PATH_CHANGED");
+    } finally { duringEdit.finish(); }
+
+    // Sink claim under the new device still blocks another project from appending to the same runner file
+    const peer = await open(peerRoot);
+    try {
+      await peer.allocate(allocation(peerRoot, "sink-peer", 4107), claims("sink-peer", 4107), targets(peerRoot));
+      expect(() => appendGithubEnv(peer, sinkFile)).toThrow("PATH_CONFLICT");
+    } finally { peer.finish(); }
+
+    // Restoring original bytes in place now allows verify() and clean removal
+    writeFileSync(envPath, originalBytes);
+    const restored = await open(root);
+    try {
+      restored.file("env").verify();
+      restored.file("env").remove();
+      expect(existsSync(envPath)).toBe(false);
+    } finally { restored.finish(); }
+  });
+
+  test("V4 & Finding 3: two projects whose device numbers were swapped both recover, and a stale idle row with existing path does not block", async () => {
+    const rootP = project("swap-p");
+    const rootQ = project("swap-q");
+    const rootIdle = project("stale-idle");
+    const pReal = fs.realpathSync(rootP);
+    const qReal = fs.realpathSync(rootQ);
+    const idleReal = fs.realpathSync(rootIdle);
+    const realStatSync = fs.statSync;
+    const realLstatSync = fs.lstatSync;
+
+    // Virtualize two volumes D1=10001n and D2=10002n where P and Q share root inode 500n
+    let swapped = false;
+    const mapStat = (p: fs.PathLike, res: unknown): unknown => {
+      if (!res || typeof res !== "object" || !("dev" in res) || !("ino" in res)) return res;
+      const target = String(p);
+      const isP = target === pReal || target.startsWith(`${pReal}${path.sep}`);
+      const isQ = target === qReal || target.startsWith(`${qReal}${path.sep}`);
+      const isIdle = target === idleReal || target.startsWith(`${idleReal}${path.sep}`);
+      if (!isP && !isQ && !isIdle) return res;
+      const dev = isP ? (swapped ? 10002n : 10001n) : isQ ? (swapped ? 10001n : 10002n) : (swapped ? 10003n : 10004n);
+      const ino = (target === pReal || target === qReal) ? 500n : (res as fs.BigIntStats).ino;
+      return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev, ino });
+    };
+    const statSpy = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => mapStat(p, realStatSync(p, opts as Parameters<typeof fs.statSync>[1]))) as typeof fs.statSync);
+    const lstatSpy = spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => mapStat(p, realLstatSync(p, opts as Parameters<typeof fs.lstatSync>[1]))) as typeof fs.lstatSync);
+    try {
+      const opP = await open(rootP);
+      try {
+        await opP.allocate(allocation(rootP, "swap-p", 4110), claims("swap-p", 4110), targets(rootP));
+        writeEnvAndLockfile(opP);
+      } finally { opP.finish(); }
+      const opQ = await open(rootQ);
+      try {
+        await opQ.allocate(allocation(rootQ, "swap-q", 4111), claims("swap-q", 4111), targets(rootQ));
+        writeEnvAndLockfile(opQ);
+      } finally { opQ.finish(); }
+      // Idle row whose path still exists (as 1.4.0 left behind)
+      const opIdle = await open(rootIdle);
+      opIdle.finish();
+
+      // Swap devices D1 <-> D2 (and move idle's device 10004 -> 10003)
+      swapped = true;
+
+      // Opening P refreshes BOTH P (10001/500 -> 10002/500) and Q (10002/500 -> 10001/500) atomically
+      const pAfter = await open(rootP);
+      try {
+        pAfter.file("env").verify();
+        pAfter.file("lock").verify();
+      } finally { pAfter.finish(); }
+      const qAfter = await open(rootQ);
+      try {
+        qAfter.file("env").verify();
+        qAfter.file("lock").verify();
+        const proofQ = await qAfter.prepareRetirement();
+        qAfter.file("env").remove();
+        qAfter.file("lock").remove();
+        qAfter.retire(proofQ);
+      } finally { qAfter.finish(); }
+
+      // New project occupying stale idle's old physical_root (10004/idleIno) discards the stale idle row even though idleReal still exists
+      const newcomer = project("newcomer");
+      const newReal = fs.realpathSync(newcomer);
+      const idleIno = realStatSync(idleReal, { bigint: true }).ino;
+      statSpy.mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+        const res = realStatSync(p, opts as Parameters<typeof fs.statSync>[1]);
+        if (String(p) === newReal && typeof res === "object" && "dev" in res) {
+          return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: 10004n, ino: idleIno });
+        }
+        return mapStat(p, res);
+      }) as typeof fs.statSync);
+      const opNew = await open(newcomer);
+      opNew.finish();
+    } finally {
+      statSpy.mockRestore();
+      lstatSpy.mockRestore();
+    }
+  });
+
+  test("R6 & Finding 4: pending publish, sub-mountpoint output target, 1.4.0 retired/idle rows, and unprovable peer collision", async () => {
+    const root = project("pending-pub");
+    const first = await open(root);
+    try {
+      await first.allocate(allocation(root, "pending-pub", 4120), claims("pending-pub", 4120), [
+        ...targets(root).filter(t => t.role !== "env"),
+        { role: "env", target: prepareFileTarget(root, "sub/out.env", "env") },
+      ]);
+      writeEnvAndLockfile(first);
+      // Inject a pending publish on env whose temporary file sits in sub/
+      const envReceipt = first.fileReceipt("env")!;
+      const temp = path.join(root, "sub", ".pending-restart.tmp");
+      writeFileSync(temp, "pending content\n");
+      const tempId = fileIdentity(temp)!;
+      injectReceipt(first, { ...envReceipt, pending: { action: "publish", temporary: temp, identity: tempId, hash: digest("pending content\n") } });
+      // Insert a 1.4.0-style retired row with an old device number to ensure it never blocks refresh
+      const db = new Database(storePath);
+      try {
+        db.query("INSERT INTO projects (id, root, digest, physical_root, retired, generation) VALUES (?, ?, ?, ?, 1, 0)")
+          .run("retired-140", "/nonexistent/old", digest("/nonexistent/old"), "99999/1");
+      } finally { db.close(); }
+    } finally { first.finish(); }
+
+    const rootSt = fs.statSync(root, { bigint: true });
+    // Simulate different device on root AND a distinct device on sub/ (in-root mountpoint)
+    rewriteStoredDevice(String(rootSt.dev), String(rootSt.dev + 33n), first.projectId);
+    const db2 = new Database(storePath);
+    try {
+      const row = db2.query<{ receipt: string }, [string]>("SELECT receipt FROM files WHERE project_id = ? AND role = 'env'").get(first.projectId)!;
+      const r = JSON.parse(row.receipt) as FileReceipt;
+      const oldSubDev = "88888";
+      const prevKey = r.target.key;
+      const newSubKey = `${oldSubDev}/${r.target.parentInode}/out.env`;
+      r.target.parentDevice = oldSubDev;
+      r.target.key = newSubKey;
+      if (r.published) r.published.identity = `${oldSubDev}/${r.published.identity.split("/")[1]}`;
+      if (r.pending?.action === "publish") r.pending.identity = `${oldSubDev}/${r.pending.identity.split("/")[1]}`;
+      db2.query("UPDATE files SET receipt = ? WHERE project_id = ? AND role = 'env'").run(JSON.stringify(r), first.projectId);
+      db2.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ?").run(newSubKey, prevKey, first.projectId);
+    } finally { db2.close(); }
+
+    const recovered = await open(root);
+    try {
+      recovered.file("env").recover();
+      expect(readFileSync(path.join(root, "sub/out.env"), "utf8")).toBe("pending content\n");
+      const proof = await recovered.prepareRetirement();
+      recovered.file("env").remove();
+      recovered.file("lock").remove();
+      recovered.retire(proof);
+    } finally { recovered.finish(); }
+
+    // Unprovable peer collision emits dedicated peer-collision message
+    const a = project("peer-a");
+    const b = project("peer-b");
+    const opA = await open(a);
+    try {
+      await opA.allocate(allocation(a, "peer-a", 4121), claims("peer-a", 4121), targets(a));
+      writeEnvAndLockfile(opA);
+    } finally { opA.finish(); }
+    const opB = await open(b);
+    try {
+      await opB.allocate(allocation(b, "peer-b", 4122), claims("peer-b", 4122), targets(b));
+      writeEnvAndLockfile(opB);
+    } finally { opB.finish(); }
+    const aSt = fs.statSync(a, { bigint: true });
+    // Put B's stored physical_root onto A's real physical_root, put A onto a stale device, and delete B's directory so B cannot be proved
+    rmSync(b, { recursive: true });
+    const db3 = new Database(storePath);
+    try {
+      db3.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${aSt.dev + 19n}/${aSt.ino}`, opA.projectId);
+      db3.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${aSt.dev}/${aSt.ino}`, opB.projectId);
+    } finally { db3.close(); }
+    await expect(open(a)).rejects.toThrow(new RegExp(`cannot claim device/inode ${aSt.dev}/${aSt.ino} because project ${opB.projectId}.*its recorded directory is missing.*permanently gives up`, "s"));
+  });
+
+  test("V7: aborted refresh transaction rolls back atomically so root, receipts and claims stay consistent", async () => {
+    const root = project("atomic-rollback");
+    const peer = project("claim-blocker");
+    const first = await open(root);
+    try {
+      await first.allocate(allocation(root, "atomic-rollback", 4125), claims("atomic-rollback", 4125), targets(root));
+      writeEnvAndLockfile(first);
+    } finally { first.finish(); }
+    const opPeer = await open(peer);
+    try {
+      await opPeer.allocate(allocation(peer, "claim-blocker", 4126), claims("claim-blocker", 4126), targets(peer));
+      writeEnvAndLockfile(opPeer);
+    } finally { opPeer.finish(); }
+
+    const st = fs.statSync(root, { bigint: true });
+    const oldDev = String(st.dev + 71n);
+    rewriteStoredDevice(String(st.dev), oldDev, first.projectId);
+    // Inject a live-held colliding file-target claim for root's target key on opPeer so refresh aborts midway after projects.physical_root update
+    const collidingKey = `${st.dev}/${st.ino}/.localnet.env`;
+    const db = new Database(storePath);
+    try {
+      db.query("UPDATE projects SET operation_token = 'live-peer', operation_pid = ? WHERE id = ?").run(process.pid, opPeer.projectId);
+      db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, 1, 0)")
+        .run(collidingKey, opPeer.projectId);
+    } finally { db.close(); }
+
+    const beforeProjects = new Database(storePath, { readonly: true }).query("SELECT id, physical_root FROM projects ORDER BY id").all();
+    const beforeFiles = new Database(storePath, { readonly: true }).query("SELECT role, receipt FROM files WHERE project_id = ? ORDER BY role").all(first.projectId);
+    await expect(open(root)).rejects.toThrow("PATH_CONFLICT");
+
+    // Verify full rollback: no pending: placeholder, physical_root and files match pre-attempt state
+    const afterDb = new Database(storePath, { readonly: true });
+    try {
+      expect(afterDb.query("SELECT id, physical_root FROM projects ORDER BY id").all()).toEqual(beforeProjects);
+      expect(afterDb.query("SELECT role, receipt FROM files WHERE project_id = ? ORDER BY role").all(first.projectId)).toEqual(beforeFiles);
+    } finally { afterDb.close(); }
+
+    // Clear the conflicting peer claim and verify the next open recovers cleanly
+    const cleanDb = new Database(storePath);
+    try {
+      cleanDb.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ?").run(collidingKey, opPeer.projectId);
+      cleanDb.query("UPDATE projects SET operation_token = NULL, operation_pid = NULL WHERE id = ?").run(opPeer.projectId);
+    } finally { cleanDb.close(); }
+    const recovered = await open(root);
+    try {
+      recovered.file("env").verify();
+      recovered.file("lock").verify();
+    } finally { recovered.finish(); }
+  });
+});

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ProjectOperation, processAbsent } from "../core/lease_store";
@@ -566,3 +566,133 @@ for (const startup of ["interrupted", "running"] as const) {
     }
   }, 45_000);
 }
+
+const shiftStoreDevices = (storeFile: string, oldDev: string, fakeDev: string, projectIds?: readonly string[]) => {
+  const db = new Database(storeFile);
+  try {
+    const filter = projectIds ? `AND id IN (${projectIds.map(() => "?").join(",")})` : "";
+    const projects = db.query<{ id: string; physical_root: string }, string[]>(`SELECT id, physical_root FROM projects WHERE retired = 0 ${filter}`).all(...(projectIds ?? []));
+    for (const p of projects) {
+      if (p.physical_root.startsWith(`${oldDev}/`)) {
+        db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${fakeDev}/${p.physical_root.slice(oldDev.length + 1)}`, p.id);
+      }
+    }
+    const fFilter = projectIds ? `WHERE project_id IN (${projectIds.map(() => "?").join(",")})` : "";
+    const files = db.query<{ project_id: string; generation: number; role: string; receipt: string }, string[]>(`SELECT project_id, generation, role, receipt FROM files ${fFilter}`).all(...(projectIds ?? []));
+    for (const f of files) {
+      const r = JSON.parse(f.receipt) as { target: { parentDevice: string; key: string }; published: { identity: string } | null; pending: { action: string; identity?: string } | null };
+      if (r.target.parentDevice === oldDev) {
+        r.target.parentDevice = fakeDev;
+        r.target.key = `${fakeDev}/${r.target.key.slice(oldDev.length + 1)}`;
+      }
+      if (r.published?.identity.startsWith(`${oldDev}/`)) r.published.identity = `${fakeDev}/${r.published.identity.slice(oldDev.length + 1)}`;
+      if (r.pending?.action === "publish" && r.pending.identity?.startsWith(`${oldDev}/`)) r.pending.identity = `${fakeDev}/${r.pending.identity.slice(oldDev.length + 1)}`;
+      db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(r), f.project_id, f.generation, f.role);
+    }
+    const cFilter = projectIds ? `AND project_id IN (${projectIds.map(() => "?").join(",")})` : "";
+    const claims = db.query<{ resource: string; project_id: string; generation: number }, string[]>(`SELECT resource, project_id, generation FROM claims WHERE domain = 'file-target' ${cFilter}`).all(...(projectIds ?? []));
+    for (const c of claims) {
+      if (c.resource.startsWith(`${oldDev}/`)) {
+        db.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?")
+          .run(`${fakeDev}/${c.resource.slice(oldDev.length + 1)}`, c.resource, c.project_id, c.generation);
+      }
+    }
+  } finally { db.close(); }
+};
+
+test("CLI device-number recovery covers status/env/down, failed first up with replaced config, and edited-then-restored snapshot", () => {
+  const storeFile = path.join(account, ".silo/leases.sqlite");
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: account, DOCKER_HOST: "unix:///private-fixture.sock" };
+  const invoke = (cwd: string, ...args: string[]) => Bun.spawnSync([process.execPath, path.join(base, "cli.js"), ...args, "--json"], {
+    cwd, env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
+  });
+
+  // 1. V2: up fails on missing tilt before first export, silo.toml is replaced, st_dev changes -> status & down --clean succeed
+  const failedUpRoot = path.join(base, "dev-failed-up");
+  mkdirSync(failedUpRoot);
+  writeFileSync(path.join(failedUpRoot, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n');
+  const noTiltBin = path.join(base, "bin-no-tilt");
+  mkdirSync(noTiltBin, { recursive: true });
+  writeFileSync(path.join(noTiltBin, "docker"), readFileSync(path.join(bin, "docker")), { mode: 0o755 });
+  const failedUp = Bun.spawnSync([process.execPath, path.join(base, "cli.js"), "up", "dev-failed-up", "--json"], {
+    cwd: failedUpRoot, env: { ...env, PATH: `${noTiltBin}:/usr/bin:/bin` }, stdout: "pipe", stderr: "pipe", timeout: 15_000,
+  });
+  expect(failedUp.exitCode).toBe(1);
+  const failedStatusBefore = JSON.parse(invoke(failedUpRoot, "status").stdout.toString());
+  const failedId = failedStatusBefore.project.projectId as string;
+  expect(failedStatusBefore.project.files.filter((f: { role: string; published: unknown }) => f.role !== "config" && f.published !== null)).toEqual([]);
+  unlinkSync(path.join(failedUpRoot, "silo.toml"));
+  writeFileSync(path.join(failedUpRoot, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n# replaced\n');
+  const devStr = String(statSync(failedUpRoot, { bigint: true }).dev);
+  const fakeDev = String(statSync(failedUpRoot, { bigint: true }).dev + 123n);
+  shiftStoreDevices(storeFile, devStr, fakeDev, [failedId]);
+  const failedStatusAfter = invoke(failedUpRoot, "status");
+  expect(failedStatusAfter.exitCode, failedStatusAfter.stderr.toString()).toBe(0);
+  expect(JSON.parse(failedStatusAfter.stdout.toString()).project.projectId).toBe(failedId);
+  const failedClean = invoke(failedUpRoot, "down", "--clean");
+  expect(failedClean.exitCode, failedClean.stderr.toString()).toBe(0);
+  expect(JSON.parse(failedClean.stdout.toString()).project).toBeNull();
+
+  // 2. V3: edited .localnet.env -> st_dev change -> env fails PATH_CHANGED -> restore bytes -> down --clean succeeds
+  const editRoot = path.join(base, "dev-edit-restore");
+  mkdirSync(editRoot);
+  writeFileSync(path.join(editRoot, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n');
+  const allocated = invoke(editRoot, "env", "dev-edit-restore");
+  expect(allocated.exitCode, allocated.stderr.toString()).toBe(0);
+  const editId = JSON.parse(allocated.stdout.toString()).project.projectId as string;
+  const envFile = path.join(editRoot, ".localnet.env");
+  const original = readFileSync(envFile);
+  writeFileSync(envFile, original.toString("utf8") + "# temp\n");
+  shiftStoreDevices(storeFile, devStr, fakeDev, [editId]);
+  const duringEdit = invoke(editRoot, "env");
+  expect(duringEdit.exitCode).toBe(1);
+  expect(JSON.parse(duringEdit.stdout.toString()).code).toBe("PATH_CHANGED");
+  writeFileSync(envFile, original);
+  const afterRestore = invoke(editRoot, "down", "--clean");
+  expect(afterRestore.exitCode, afterRestore.stderr.toString()).toBe(0);
+  expect(JSON.parse(afterRestore.stdout.toString()).project).toBeNull();
+}, 45_000);
+
+test("V6: 61 concurrent worktrees refresh stale st_dev in one store without busy failures", async () => {
+  const burstBase = mkdtempSync(path.join(os.tmpdir(), "silo-burst-61-"));
+  const burstAccount = path.join(burstBase, "account");
+  mkdirSync(burstAccount);
+  try {
+    const built = await Bun.build({
+      entrypoints: [path.resolve(import.meta.dir, "../cli.ts")],
+      target: "bun", outdir: burstBase, plugins: [privateAccount(burstAccount)],
+    });
+    if (!built.success) throw new AggregateError(built.logs, "Burst CLI build failed");
+    const burstStore = path.join(burstAccount, ".silo/leases.sqlite");
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: burstAccount, DOCKER_HOST: "unix:///private-fixture.sock" };
+    const count = 61;
+    const roots: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const root = path.join(burstBase, `wt-${i}`);
+      mkdirSync(root);
+      writeFileSync(path.join(root, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n');
+      roots.push(root);
+      const res = Bun.spawnSync([process.execPath, path.join(burstBase, "cli.js"), "env", `wt-${i}`, "--json"], {
+        cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
+      });
+      expect(res.exitCode, `setup wt-${i}: ${res.stderr.toString()}`).toBe(0);
+    }
+    const st = statSync(roots[0]!, { bigint: true });
+    shiftStoreDevices(burstStore, String(st.dev), String(st.dev + 200n));
+
+    // Fire all 61 concurrent refreshes at once
+    const procs = roots.map(root => Bun.spawn([process.execPath, path.join(burstBase, "cli.js"), "env", "--json"], {
+      cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 30_000,
+    }));
+    const results = await Promise.all(procs.map(async (proc, i) => ({
+      i, exitCode: await proc.exited, stdout: await new Response(proc.stdout).text(), stderr: await new Response(proc.stderr).text(),
+    })));
+    const failures = results.filter(r => r.exitCode !== 0);
+    expect(failures).toEqual([]);
+    const db = new Database(burstStore, { readonly: true });
+    try {
+      const stale = db.query<{ count: number }, [string]>("SELECT count(*) AS count FROM projects WHERE retired = 0 AND physical_root NOT LIKE ?").get(`${st.dev}/%`)!.count;
+      expect(stale).toBe(0);
+    } finally { db.close(); }
+  } finally { rmSync(burstBase, { recursive: true }); }
+}, 120_000);

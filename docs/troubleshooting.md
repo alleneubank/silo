@@ -88,11 +88,26 @@ the prior generation until its recorded snapshots are cleaned.
 
 ## ROOT_CONFLICT
 
-If a project directory was moved while it still held an allocation, move the
-original directory back to the recorded path and run `silo down --clean`
-there. Allocations whose original directories were deleted keep their
-claims. Run `silo prune --json` to remove unallocated, unlocked records for
-missing roots and see which paths were pruned.
+Unmoved projects recover automatically when a volume's `st_dev` changes across
+a restart or remount (including rows written by silo 1.4.0–1.4.5): `silo status`
+verifies continuity read-only, and the next writable command (`env`, `up`, `ci`,
+`down`) refreshes the stored device numbers atomically. A project pinned to
+silo 1.4.0–1.4.5 still fails with `ROOT_CONFLICT` after each restart until a
+newer silo runs a writable command in that root (`status` is read-only and does
+not rewrite the store); once refreshed, 1.4.0–1.4.5 works on that project again
+until the next restart.
+
+When a real conflict occurs (a different directory inode, missing or
+unverifiable snapshots after a device change, a moved directory, or an
+unprovable peer holding the same device/inode), silo refuses and names the
+project ID and what it observed. If the original directory or snapshots were
+moved or edited, restore them and run `silo down --clean`. If the original
+directory was deleted, move any replacement directory aside, remove any
+recorded snapshot files still on disk (including any default kubeconfig in
+`~/.kube`), and run `silo release <id>` — release permanently gives up the
+project's ports, names and ID, and leftover snapshot files moved back fail with
+`PATH_CONFLICT` until removed. Run `silo prune --json` to remove unallocated,
+unlocked records for missing roots and see which paths were pruned.
 
 ## NAME_CONFLICT / PATH_CONFLICT / PATH_CHANGED
 
