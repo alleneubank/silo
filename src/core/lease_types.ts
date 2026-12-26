@@ -24,6 +24,7 @@ export const AllocationSchema = z.object({
   urls: z.record(z.string()), k3dArgs: z.array(z.string()).max(1024),
   hostOrder: z.array(z.string()), portOrder: z.array(z.string()), urlOrder: z.array(z.string()),
   engine: z.object({ endpoint: z.string(), id: z.string() }).nullable(),
+  rootBirthtimeNs: z.string().regex(/^[1-9]\d*$/).optional(),
 });
 export type Allocation = z.infer<typeof AllocationSchema>;
 

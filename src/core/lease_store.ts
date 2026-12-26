@@ -8,7 +8,7 @@ import path from "node:path";
 import { SiloError } from "../utils/errors";
 import { AllocationSchema, BackendReceiptSchema, ExecutorCompletionSchema, FileReceiptSchema, LaunchSchema, OwnedImageCacheSchema, isOwnedImageCache, matchesResource, resourceReceiptKey } from "./lease_types";
 import type { Allocation, BackendReceipt, Claim, DockerDeletionTarget, ExecutorCompletion, ExecutorContext, FileReceipt, Launch, LifecyclePhase, ObservedBackendReceipt, OwnedImageCache } from "./lease_types";
-import { fileIdentity, prepareFileTarget, type FileRole, type FileTarget } from "./file_target";
+import { fileIdentity, FileTargetSchema, literalParentStat, parsePhysicalId, prepareFileTarget, rebindDevice, refreshTargetDevice, stalePlaceholderDevice, type FileRole, type FileTarget } from "./file_target";
 import { OwnedFile, appendSink } from "./owned_file";
 import { assertNoLegacyState, legacyRegistryDirectories, type findLegacyState } from "./legacy_check";
 import { accountStorePath } from "./allocation_domain";
@@ -203,11 +203,16 @@ export const digest = (value: string | Uint8Array): string => createHash("sha256
 /** Only ESRCH proves absence. Permission failures and recycled live PIDs retain claims. */
 export const processAbsent = (pidOrGroup: number): boolean => probeProcess(pidOrGroup) === "absent";
 
-const rootIdentity = (root: string): { canonical: string; physical: string; hash: string } => {
+const MAX_SNAPSHOT_BYTES = 1024 * 1024;
+type RootIdentity = { canonical: string; device: string; inode: string; physical: string; hash: string; birthtimeNs: bigint };
+
+const rootIdentity = (root: string): RootIdentity => {
   const canonical = realpathSync(root);
   const stat = statSync(canonical, { bigint: true });
   if (!stat.isDirectory()) throw new SiloError(`Project root is not a directory: ${canonical}`, "INVALID_ROOT");
-  return { canonical, physical: `${stat.dev}/${stat.ino}`, hash: digest(canonical) };
+  const device = String(stat.dev);
+  const inode = String(stat.ino);
+  return { canonical, device, inode, physical: `${device}/${inode}`, hash: digest(canonical), birthtimeNs: stat.birthtimeNs };
 };
 
 const databaseVersion = (db: Database, create: boolean): number => {
@@ -221,6 +226,22 @@ const databaseVersion = (db: Database, create: boolean): number => {
 
 /** A format-3 store has no slot tables and therefore holds no slot run or slot port block. */
 export const hasSlotTables = (db: Database): boolean => databaseVersion(db, false) === FORMAT_WITH_SLOTS;
+
+const isSqliteBusy = (error: unknown): boolean =>
+  error instanceof Error && (
+    ("code" in error && (error.code === "SQLITE_BUSY" || error.code === "SQLITE_LOCKED")) ||
+    error.message.includes("database is locked")
+  );
+
+export const withStoreBusy = <T>(storePath: string, run: () => T): T => {
+  try { return run(); }
+  catch (error) {
+    if (isSqliteBusy(error)) {
+      throw new SiloError(`LEASE_STORE_UNAVAILABLE: cannot open ${storePath}; allocation refused`, "LEASE_STORE_UNAVAILABLE", { cause: error });
+    }
+    throw error;
+  }
+};
 
 /**
  * `withSlots` is the one upgrade: only a slot run adds the slot tables to a
@@ -237,17 +258,23 @@ export const openDatabase = (storePath: string, readonly: boolean, create = !rea
     const db = new Database(storePath, { readonly, create, strict: true });
     connection = db;
     db.exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs};`);
-    databaseVersion(db, create);
+    const initialVersion = databaseVersion(db, create);
     if (!readonly) {
-      db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;");
-      db.transaction(() => {
-        const version = databaseVersion(db, create);
-        if (version === 0) db.exec(SCHEMA);
-        // Clients that know only format 3 then refuse the store instead of
-        // allocating ports without seeing slot port blocks.
-        if (withSlots && version !== FORMAT_WITH_SLOTS) db.exec(SLOT_SCHEMA);
-        if (withSlots) assert(hasSlotTables(db), "A slot connection opens a format-4 store");
-      }).immediate();
+      const mode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode;
+      if (mode?.toLowerCase() !== "delete") db.exec("PRAGMA journal_mode = DELETE;");
+      db.exec("PRAGMA synchronous = FULL;");
+      if (initialVersion === 0 || (withSlots && initialVersion !== FORMAT_WITH_SLOTS)) {
+        db.transaction(() => {
+          const version = databaseVersion(db, create);
+          if (version === 0) db.exec(SCHEMA);
+          // Clients that know only format 3 then refuse the store instead of
+          // allocating ports without seeing slot port blocks.
+          if (withSlots && version !== FORMAT_WITH_SLOTS) db.exec(SLOT_SCHEMA);
+          if (withSlots) assert(hasSlotTables(db), "A slot connection opens a format-4 store");
+        }).immediate();
+      } else if (withSlots) {
+        assert(hasSlotTables(db), "A slot connection opens a format-4 store");
+      }
     }
     return db;
   } catch (cause) {
@@ -258,22 +285,49 @@ export const openDatabase = (storePath: string, readonly: boolean, create = !rea
 
 const unallocatedAndUnlocked = (row: ProjectRow): boolean => row.generation === 0 && row.operation_token === null;
 
-const rootConflict = (canonical: string, row: ProjectRow): SiloError =>
-  new SiloError(`ROOT_CONFLICT: ${canonical} conflicts with recorded root ${row.root}. If the original directory was moved, move it back before running silo down --clean.`, "ROOT_CONFLICT",
-    { details: { projectId: row.id, root: row.root } });
+const RELEASE_WARNING = "release permanently gives up the project's ports, names, and ID, and any leftover snapshot files moved back will fail with PATH_CONFLICT until removed";
 
-const lookupProject = (db: Database, root: ReturnType<typeof rootIdentity>): ProjectRow | null => {
-  const row = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND digest = ?").get(root.hash);
-  if (!row) return null;
-  if (row.root !== root.canonical) throw rootConflict(root.canonical, row);
-  if (row.physical_root !== root.physical) {
-    if (unallocatedAndUnlocked(row)) return null;
-    throw rootConflict(root.canonical, row);
-  }
-  // Older versions left rows at generation zero after successful cleanup.
-  if (unallocatedAndUnlocked(row) && db.query("SELECT 1 FROM allocations WHERE project_id = ? LIMIT 1").get(row.id)) return null;
-  return row;
-};
+const samePathInodeConflict = (canonical: string, row: ProjectRow): SiloError =>
+  new SiloError(
+    `ROOT_CONFLICT: ${canonical} has a different directory inode than recorded for project ${row.id}. If this project lives on a separate disk that is not mounted, attach that disk first. If the original directory was moved, restore it and run silo down --clean. Only if the original directory was permanently deleted: move this directory aside, remove any recorded snapshot files still on disk (including any default kubeconfig in ~/.kube), and run silo release ${row.id} — ${RELEASE_WARNING}.`,
+    "ROOT_CONFLICT",
+    { details: { projectId: row.id, root: row.root } },
+  );
+
+const samePathLegacyNoSnapshotConflict = (canonical: string, row: ProjectRow): SiloError =>
+  new SiloError(
+    `ROOT_CONFLICT: ${canonical} matched project ${row.id}'s path and inode after a device-number change, but no recorded snapshot file remains on disk and this older record has no stored directory birth time. Nothing is exported on disk for this allocation (only reserved ports and names are held). If this project lives on a separate disk that is not mounted, attach that disk first. Otherwise, to release the reservation and reallocate: move ${canonical} aside, run silo release ${row.id} from another directory (release permanently gives up the project's ports, names, and ID), move the directory back, and rerun silo env or silo up.`,
+    "ROOT_CONFLICT",
+    { details: { projectId: row.id, root: row.root } },
+  );
+
+const samePathProofConflict = (canonical: string, row: ProjectRow, observation: string): SiloError =>
+  new SiloError(
+    `ROOT_CONFLICT: ${canonical} matched project ${row.id}'s path and inode after a device-number change, but ${observation}. If this project lives on a separate disk that is not mounted, attach that disk first. If the original directory or snapshots were moved, edited, or deleted, restore them and run silo down --clean. Only if the original directory was permanently deleted: move this directory aside, remove any recorded snapshot files still on disk (including any default kubeconfig in ~/.kube), and run silo release ${row.id} — ${RELEASE_WARNING}.`,
+    "ROOT_CONFLICT",
+    { details: { projectId: row.id, root: row.root } },
+  );
+
+const differentPathConflict = (canonical: string, row: ProjectRow): SiloError =>
+  new SiloError(
+    `ROOT_CONFLICT: ${canonical} conflicts with recorded root ${row.root} (project ${row.id}). If ${row.root} lives on a separate disk that is not mounted, attach that disk first and run a writable silo command there before retrying. If ${row.root} was moved here, move it back before running silo down --clean. Only if ${row.root} was permanently deleted: remove any remaining recorded snapshot files (including any default kubeconfig in ~/.kube) and run silo release ${row.id} — release permanently gives up that project's ports, names, and ID.`,
+    "ROOT_CONFLICT",
+    { details: { projectId: row.id, root: row.root } },
+  );
+
+const busyPeerConflict = (canonical: string, physical: string, peer: ProjectRow): SiloError =>
+  new SiloError(
+    `ROOT_CONFLICT: ${canonical} cannot claim device/inode ${physical} while project ${peer.id} (${peer.root}) has an active or unrecovered operation (pid ${peer.operation_pid ?? "unknown"}). Wait for that operation to finish (or recover it with silo down in ${peer.root} once its process is absent), then retry.`,
+    "ROOT_CONFLICT",
+    { details: { projectId: peer.id, root: peer.root } },
+  );
+
+const unprovablePeerConflict = (canonical: string, physical: string, peer: ProjectRow, reason: string): SiloError =>
+  new SiloError(
+    `ROOT_CONFLICT: ${canonical} cannot claim device/inode ${physical} because project ${peer.id} (${peer.root}) still holds it and could not be proved at a new device number (${reason}). If ${peer.root} lives on a separate disk that is not mounted, attach that disk first. Otherwise resolve project ${peer.id} in ${peer.root} (restore its directory or snapshots and run silo down --clean, or only if ${peer.root} was permanently deleted, remove its remaining snapshot files and run silo release ${peer.id}, which permanently gives up its ports, names, and ID).`,
+    "ROOT_CONFLICT",
+    { details: { projectId: peer.id, root: peer.root } },
+  );
 
 const pathMissing = (file: string): boolean => {
   try { lstatSync(file); return false; }
@@ -282,6 +336,105 @@ const pathMissing = (file: string): boolean => {
     if (code === "ENOENT" || code === "ENOTDIR") return true;
     throw error;
   }
+};
+
+const fileMatchesInodeAndHash = (filePath: string, expectedDevice: string, expectedInode: string, expectedHash: string): boolean => {
+  let stat;
+  try { stat = lstatSync(filePath, { bigint: true }); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw error;
+  }
+  if (!stat.isFile() || stat.nlink !== 1n || stat.size > BigInt(MAX_SNAPSHOT_BYTES)) return false;
+  if (String(stat.dev) !== expectedDevice || String(stat.ino) !== expectedInode) return false;
+  return digest(readFileSync(filePath)) === expectedHash;
+};
+
+const snapshotMatchesOnDisk = (receipt: FileReceipt, parentDevice: string): boolean => {
+  if (receipt.pending?.action === "publish") {
+    const pendingId = parsePhysicalId(receipt.pending.identity);
+    if (pendingId && (
+      fileMatchesInodeAndHash(receipt.target.path, parentDevice, pendingId.inode, receipt.pending.hash) ||
+      fileMatchesInodeAndHash(receipt.pending.temporary, parentDevice, pendingId.inode, receipt.pending.hash)
+    )) return true;
+  }
+  if (receipt.published !== null) {
+    const publishedId = parsePhysicalId(receipt.published.identity);
+    if (publishedId && fileMatchesInodeAndHash(receipt.target.path, parentDevice, publishedId.inode, receipt.published.hash)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+type ContinuityResult = { ok: true } | { ok: false; kind: "proof" | "legacy-no-snapshot"; observation: string };
+
+/**
+ * Proves an unmoved allocated directory after a volume st_dev change.
+ * Prefers silo-authored in-root snapshots on the root's own device (inode +
+ * SHA-256 committing to projectId). When no snapshot remains on disk (failed
+ * first up or interrupted final delete), requires a stored rootBirthtimeNs
+ * matching the directory's non-zero birth time; legacy 1.4.x records without
+ * rootBirthtimeNs refuse rather than matching on age alone.
+ */
+const verifyRootContinuity = (db: Database, row: ProjectRow, identity: RootIdentity): ContinuityResult => {
+  assert(row.generation > 0, "Root continuity proof applies to allocated projects");
+  const receipts = db.query<JsonRow, [string, number]>(
+    "SELECT receipt FROM files WHERE project_id = ? AND generation = ?",
+  ).all(row.id, row.generation).map(r => FileReceiptSchema.parse(JSON.parse(r.receipt)));
+
+  const snapshots = receipts.filter(r => r.target.base === row.root && r.role !== "config");
+  let expectedSnapshots = 0;
+  for (const snapshot of snapshots) {
+    const expectsOnDisk = snapshot.pending?.action === "publish"
+      || (snapshot.pending === null && snapshot.published !== null)
+      || (snapshot.pending?.action === "delete" && snapshot.published !== null && !pathMissing(snapshot.target.path));
+    if (!expectsOnDisk) continue;
+    expectedSnapshots += 1;
+    const parentStat = literalParentStat(snapshot.target);
+    if (!parentStat || String(parentStat.dev) !== identity.device || String(parentStat.ino) !== snapshot.target.parentInode) continue;
+    if (snapshotMatchesOnDisk(snapshot, identity.device)) return { ok: true };
+  }
+  if (expectedSnapshots > 0) {
+    return { ok: false, kind: "proof", observation: "no recorded snapshot file could be verified" };
+  }
+
+  // No snapshot remains on disk: require stored rootBirthtimeNs, never config bytes or age alone.
+  const record = readAllocation(db, row);
+  if (!record) {
+    return { ok: false, kind: "proof", observation: "no recorded snapshot file remains and no allocation exists" };
+  }
+  if (record.allocation.rootBirthtimeNs === undefined) {
+    return { ok: false, kind: "legacy-no-snapshot", observation: "no recorded snapshot file remains on disk and this older record has no stored directory birth time" };
+  }
+  if (identity.birthtimeNs === 0n) {
+    return { ok: false, kind: "proof", observation: "no recorded snapshot file remains and the filesystem reports no directory birth time" };
+  }
+  return String(identity.birthtimeNs) === record.allocation.rootBirthtimeNs
+    ? { ok: true }
+    : { ok: false, kind: "proof", observation: "no recorded snapshot file remains and the directory birth time does not match the allocation" };
+};
+
+const lookupProject = (db: Database, root: RootIdentity): ProjectRow | null => {
+  const row = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND digest = ?").get(root.hash);
+  if (!row) return null;
+  if (row.root !== root.canonical) throw differentPathConflict(root.canonical, row);
+  if (row.physical_root !== root.physical) {
+    if (unallocatedAndUnlocked(row)) return null;
+    const parsed = parsePhysicalId(row.physical_root);
+    if (!parsed || parsed.inode !== root.inode) throw samePathInodeConflict(root.canonical, row);
+    if (row.generation > 0) {
+      const proof = verifyRootContinuity(db, row, root);
+      if (!proof.ok) {
+        if (proof.kind === "legacy-no-snapshot") throw samePathLegacyNoSnapshotConflict(root.canonical, row);
+        throw samePathProofConflict(root.canonical, row, proof.observation);
+      }
+    }
+  }
+  // Older versions left rows at generation zero after successful cleanup.
+  if (unallocatedAndUnlocked(row) && db.query("SELECT 1 FROM allocations WHERE project_id = ? LIMIT 1").get(row.id)) return null;
+  return row;
 };
 
 const assertRootMissing = ({ id, root }: ProjectRow): void => {
@@ -308,16 +461,212 @@ const discardProject = (db: Database, projectId: string): void => {
   db.query("DELETE FROM projects WHERE id = ?").run(projectId);
 };
 
-const clearRootConflicts = (db: Database, root: ReturnType<typeof rootIdentity>): void => {
-  // The indexes also fence allocations made by older clients. An inode match
-  // at another path may block insertion, but it never grants ownership.
-  const rows = db.query<ProjectRow, [string, string]>("SELECT * FROM projects WHERE retired = 0 AND (digest = ? OR physical_root = ?)").all(root.hash, root.physical);
-  for (const row of rows) {
-    if (!unallocatedAndUnlocked(row) || (row.root !== root.canonical && !pathMissing(row.root))) {
-      throw rootConflict(root.canonical, row);
+type FileTargetUpdate = { role: string; oldKey: string; newKey: string; receipt: FileReceipt; target: FileTarget };
+type SinkTargetUpdate = { oldKey: string; newKey: string; receipt: string; target: FileTarget };
+
+const rebindFileReceipt = (receipt: FileReceipt, refreshed: { target: FileTarget; oldDevice: string; newDevice: string }): FileReceipt => ({
+  ...receipt,
+  target: refreshed.target,
+  published: receipt.published ? { ...receipt.published, identity: rebindDevice(receipt.published.identity, refreshed.oldDevice, refreshed.newDevice) } : null,
+  pending: receipt.pending?.action === "publish"
+    ? { ...receipt.pending, identity: rebindDevice(receipt.pending.identity, refreshed.oldDevice, refreshed.newDevice) }
+    : receipt.pending,
+});
+
+const tryRootIdentity = (root: string): { ok: true; identity: RootIdentity } | { ok: false; missing: boolean; reason: string } => {
+  try { return { ok: true, identity: rootIdentity(root) }; }
+  catch (error) {
+    const code = error instanceof Error && "code" in error ? String(error.code) : "";
+    if (code === "ENOENT" || code === "ENOTDIR") return { ok: false, missing: true, reason: "its recorded directory is missing" };
+    if (error instanceof SiloError && error.code === "INVALID_ROOT") return { ok: false, missing: false, reason: "its recorded path is no longer a directory" };
+    return { ok: false, missing: false, reason: `its recorded path could not be read (${code || "unreadable"})` };
+  }
+};
+
+const peerDeviceBusy = (peer: ProjectRow): boolean =>
+  peer.operation_token !== null && (peer.operation_pid === null || !processAbsent(peer.operation_pid));
+
+const rebindTargetToDevice = (target: FileTarget, oldDevice: string, newDevice: string): FileTarget | null => {
+  if (target.parentDevice !== oldDevice) return null;
+  const prefix = `${oldDevice}/${target.parentInode}/`;
+  if (!target.key.startsWith(prefix)) return null;
+  const leaf = target.key.slice(prefix.length);
+  return { ...target, parentDevice: newDevice, key: `${newDevice}/${target.parentInode}/${leaf}` };
+};
+
+const collectTargetUpdates = (db: Database, project: Pick<ProjectRow, "id" | "generation">): { files: FileTargetUpdate[]; sinks: SinkTargetUpdate[] } => {
+  if (project.generation === 0) return { files: [], sinks: [] };
+  const files: FileTargetUpdate[] = [];
+  const fileRows = db.query<{ role: string; receipt: string }, [string, number]>(
+    "SELECT role, receipt FROM files WHERE project_id = ? AND generation = ?",
+  ).all(project.id, project.generation);
+  for (const row of fileRows) {
+    const parsed = FileReceiptSchema.parse(JSON.parse(row.receipt));
+    const refreshed = refreshTargetDevice(parsed.target);
+    if (!refreshed) continue;
+    files.push({
+      role: row.role, oldKey: parsed.target.key, newKey: refreshed.target.key,
+      receipt: rebindFileReceipt(parsed, refreshed), target: refreshed.target,
+    });
+  }
+  const sinks: SinkTargetUpdate[] = [];
+  const sinkRows = db.query<{ target_key: string; receipt: string }, [string, number]>(
+    "SELECT target_key, receipt FROM sinks WHERE project_id = ? AND generation = ?",
+  ).all(project.id, project.generation);
+  for (const row of sinkRows) {
+    const parsed = JSON.parse(row.receipt) as Record<string, unknown>;
+    const target = FileTargetSchema.parse(parsed.target);
+    const refreshed = refreshTargetDevice(target);
+    if (!refreshed) continue;
+    sinks.push({
+      oldKey: row.target_key, newKey: refreshed.target.key,
+      receipt: JSON.stringify({ ...parsed, target: refreshed.target }), target: refreshed.target,
+    });
+  }
+  return { files, sinks };
+};
+
+/**
+ * Parks one stale project's physical_root onto its unique `stale:<id>:<dev>`
+ * placeholder without reading the peer's disk. Keeps its inode, ports, names,
+ * resources, and operation token intact.
+ */
+const parkPeerRoot = (db: Database, peer: ProjectRow): void => {
+  const parsed = parsePhysicalId(peer.physical_root);
+  assert(parsed !== null, "Active project physical_root must parse");
+  const placeholder = stalePlaceholderDevice(peer.id, parsed.device);
+  db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${placeholder}/${parsed.inode}`, peer.id);
+};
+
+/**
+ * Parks one stale file-target claim (and its owning files/sinks row) onto the
+ * holder's unique placeholder without reading the peer's disk. Returns false
+ * when the holder recorded the same canonical parent and folded leaf (a live
+ * PATH_CONFLICT).
+ */
+const parkPeerFileTarget = (db: Database, peerId: string, peerGeneration: number, key: string, requesterTarget: FileTarget): boolean => {
+  const requesterLeaf = path.basename(requesterTarget.path).toLowerCase();
+  const samePath = (target: FileTarget): boolean =>
+    target.parent === requesterTarget.parent && path.basename(target.path).toLowerCase() === requesterLeaf;
+
+  const fileRows = db.query<{ role: string; receipt: string }, [string, number]>(
+    "SELECT role, receipt FROM files WHERE project_id = ? AND generation = ?",
+  ).all(peerId, peerGeneration);
+  for (const row of fileRows) {
+    const parsed = FileReceiptSchema.parse(JSON.parse(row.receipt));
+    if (parsed.target.key !== key) continue;
+    if (samePath(parsed.target)) return false;
+    const placeholder = stalePlaceholderDevice(peerId, parsed.target.parentDevice);
+    const rebound = rebindTargetToDevice(parsed.target, parsed.target.parentDevice, placeholder);
+    assert(rebound !== null, "File target key must match its parentDevice/parentInode prefix");
+    const nextReceipt = rebindFileReceipt(parsed, { target: rebound, oldDevice: parsed.target.parentDevice, newDevice: placeholder });
+    db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(key, peerId, peerGeneration);
+    db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(FileReceiptSchema.parse(nextReceipt)), peerId, peerGeneration, row.role);
+    db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, ?, 0)").run(rebound.key, peerId, peerGeneration);
+    return true;
+  }
+
+  const sinkRows = db.query<{ target_key: string; receipt: string }, [string, number]>(
+    "SELECT target_key, receipt FROM sinks WHERE project_id = ? AND generation = ?",
+  ).all(peerId, peerGeneration);
+  for (const row of sinkRows) {
+    if (row.target_key !== key) continue;
+    const parsed = JSON.parse(row.receipt) as Record<string, unknown>;
+    const target = FileTargetSchema.parse(parsed.target);
+    if (samePath(target)) return false;
+    const placeholder = stalePlaceholderDevice(peerId, target.parentDevice);
+    const rebound = rebindTargetToDevice(target, target.parentDevice, placeholder);
+    assert(rebound !== null, "Sink target key must match its parentDevice/parentInode prefix");
+    db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(key, peerId, peerGeneration);
+    db.query("UPDATE sinks SET target_key = ?, receipt = ? WHERE project_id = ? AND generation = ? AND target_key = ?")
+      .run(rebound.key, JSON.stringify({ ...parsed, target: rebound }), peerId, peerGeneration, key);
+    db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, ?, 0)").run(rebound.key, peerId, peerGeneration);
+    return true;
+  }
+  return false;
+};
+
+/**
+ * Atomically refreshes one proven project's physical_root and file/sink
+ * targets inside the caller's BEGIN IMMEDIATE transaction without reading any
+ * peer's disk. Any peer holding a needed physical_root or distinct-path
+ * file-target key has that one stale entry parked on its own placeholder.
+ */
+const refreshProvenProject = (db: Database, project: ProjectRow, newPhysical: string): void => {
+  if (project.physical_root !== newPhysical) {
+    const occupant = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND physical_root = ?").get(newPhysical);
+    if (occupant && occupant.id !== project.id) parkPeerRoot(db, occupant);
+    db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(newPhysical, project.id);
+  }
+
+  const { files: fileUpdates, sinks: sinkUpdates } = collectTargetUpdates(db, project);
+  if (fileUpdates.length === 0 && sinkUpdates.length === 0) return;
+
+  const claimTarget = (key: string, target: FileTarget): void => {
+    const holder = db.query<{ project_id: string; generation: number; root: string }, [string]>(
+      "SELECT claims.project_id, claims.generation, projects.root FROM claims JOIN projects ON projects.id = claims.project_id WHERE claims.domain = 'file-target' AND claims.resource = ?",
+    ).get(key);
+    if (holder && (holder.project_id === project.id || !parkPeerFileTarget(db, holder.project_id, holder.generation, key, target))) {
+      throw new SiloError(`PATH_CONFLICT: file-target/${key} belongs to ${holder.root}; choose another name or output.`, "PATH_CONFLICT", { details: { owner: holder.root, resource: { domain: "file-target", resource: key } } });
     }
+    db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, ?, 0)").run(key, project.id, project.generation);
+  };
+
+  for (const u of fileUpdates) {
+    db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(u.oldKey, project.id, project.generation);
+  }
+  for (const u of sinkUpdates) {
+    db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(u.oldKey, project.id, project.generation);
+    db.query("DELETE FROM sinks WHERE project_id = ? AND generation = ? AND target_key = ?").run(project.id, project.generation, u.oldKey);
+  }
+  for (const u of fileUpdates) {
+    db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(FileReceiptSchema.parse(u.receipt)), project.id, project.generation, u.role);
+    claimTarget(u.newKey, u.target);
+  }
+  for (const u of sinkUpdates) {
+    db.query("INSERT INTO sinks (project_id, generation, target_key, receipt) VALUES (?, ?, ?, ?)").run(project.id, project.generation, u.newKey, u.receipt);
+    claimTarget(u.newKey, u.target);
+  }
+};
+
+const clearRootConflicts = (db: Database, root: RootIdentity): void => {
+  // Discard idle rows for this canonical path first.
+  const sameDigest = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND digest = ?").all(root.hash);
+  for (const row of sameDigest) {
+    if (!unallocatedAndUnlocked(row)) throw differentPathConflict(root.canonical, row);
     discardProject(db, row.id);
   }
+  const occupant = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND physical_root = ?").get(root.physical);
+  if (!occupant) return;
+
+  const probe = tryRootIdentity(occupant.root);
+  if (!probe.ok) {
+    if (unallocatedAndUnlocked(occupant)) { discardProject(db, occupant.id); return; }
+    throw probe.missing ? differentPathConflict(root.canonical, occupant) : unprovablePeerConflict(root.canonical, root.physical, occupant, probe.reason);
+  }
+  if (probe.identity.canonical !== occupant.root) {
+    if (unallocatedAndUnlocked(occupant)) { discardProject(db, occupant.id); return; }
+    throw unprovablePeerConflict(root.canonical, root.physical, occupant, "its recorded path now resolves elsewhere");
+  }
+  if (probe.identity.physical === occupant.physical_root) {
+    throw differentPathConflict(root.canonical, occupant);
+  }
+  if (unallocatedAndUnlocked(occupant)) { discardProject(db, occupant.id); return; }
+  if (peerDeviceBusy(occupant)) throw busyPeerConflict(root.canonical, root.physical, occupant);
+  const parsed = parsePhysicalId(occupant.physical_root);
+  if (!parsed || parsed.inode !== probe.identity.inode) {
+    throw unprovablePeerConflict(root.canonical, root.physical, occupant, "its directory inode differs");
+  }
+  if (occupant.generation > 0) {
+    let proof: ContinuityResult;
+    try { proof = verifyRootContinuity(db, occupant, probe.identity); }
+    catch (error) {
+      const code = error instanceof Error && "code" in error ? String(error.code) : "unreadable";
+      throw unprovablePeerConflict(root.canonical, root.physical, occupant, `its recorded files could not be read (${code})`);
+    }
+    if (!proof.ok) throw unprovablePeerConflict(root.canonical, root.physical, occupant, proof.observation);
+  }
+  refreshProvenProject(db, occupant, probe.identity.physical);
 };
 
 const readAllocation = (db: Database, project: ProjectRow): { allocation: Allocation; phase: LifecyclePhase; problem: string | null } | null => {
@@ -388,14 +737,14 @@ export class ProjectOperation {
     if (!row) return;
     const db = this.closed ? openDatabase(this.storePath, false, false) : this.db;
     try {
-      db.transaction(() => {
+      withStoreBusy(this.storePath, () => db.transaction(() => {
         db.query(`UPDATE allocations SET phase = 'cleanup-required', problem = ?
           WHERE project_id = ? AND generation = ? AND EXISTS (
             SELECT 1 FROM projects WHERE id = ? AND generation = ?
               AND (operation_token = ? OR (operation_token IS NULL
                 AND snapshot = ? AND phase = ? AND problem IS ?)))`)
           .run((error instanceof Error ? error.message : String(error)).slice(0, 4096), this.projectId, this.generation, this.projectId, this.generation, this.token, row.snapshot, row.phase, row.problem);
-      }).immediate();
+      }).immediate());
     } finally { if (this.closed) db.close(); }
   }
 
@@ -431,6 +780,8 @@ export class ProjectOperation {
         if (!operationAvailable(row, options.recover === true)) {
           throw new SiloError(`BUSY: project ${row.root} has operation ${row.operation_token} (pid ${row.operation_pid}). Use status; recover through down only after its owner is absent.`, "BUSY");
         }
+        refreshProvenProject(db, row, identity.physical);
+        row = { ...row, physical_root: identity.physical };
         takeOperation(db, row.id, token);
         return { ...row, operation_token: token, operation_pid: process.pid };
       }).immediate();
@@ -443,7 +794,7 @@ export class ProjectOperation {
       );
     } catch (error) {
       db.close();
-      throw error;
+      return withStoreBusy(storePath, () => { throw error; });
     }
   }
 
@@ -452,9 +803,9 @@ export class ProjectOperation {
     if (pathMissing(storePath)) return [];
     const db = openDatabase(storePath, true);
     try {
-      return db.query<AllocatedProjectReference, []>(
+      return withStoreBusy(storePath, () => db.query<AllocatedProjectReference, []>(
         "SELECT id AS projectId, root, generation FROM projects WHERE retired = 0 AND generation > 0 ORDER BY root, id",
-      ).all();
+      ).all());
     } finally { db.close(); }
   }
 
@@ -467,7 +818,7 @@ export class ProjectOperation {
     let project: ProjectRow | undefined;
     const token = randomUUID();
     try {
-      project = db.transaction(() => {
+      project = withStoreBusy(storePath, () => db.transaction(() => {
         const row = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE id = ? AND retired = 0 AND generation > 0").get(projectId);
         if (!row) throw notFound();
         assertRootMissing(row);
@@ -476,7 +827,7 @@ export class ProjectOperation {
         }
         takeOperation(db, row.id, token);
         return row;
-      }).immediate();
+      }).immediate());
       owner = new ProjectOperation(db, storePath, project, token, import.meta.path, "parent", checkPortListenerAbsent, []);
       owner.retire(await owner.proveRetirement(true));
       return { projectId, root: project.root, generation: project.generation };
@@ -490,7 +841,7 @@ export class ProjectOperation {
     if (pathMissing(storePath)) return [];
     const db = openDatabase(storePath, false, false);
     try {
-      return db.transaction(() => {
+      return withStoreBusy(storePath, () => db.transaction(() => {
         const candidates = db.query<{ id: string; root: string }, []>("SELECT id, root FROM projects WHERE generation = 0 AND operation_token IS NULL ORDER BY root, id").all();
         const pruned: ProjectReference[] = [];
         for (const candidate of candidates) {
@@ -499,7 +850,7 @@ export class ProjectOperation {
           pruned.push({ projectId: candidate.id, root: candidate.root });
         }
         return pruned;
-      }).immediate();
+      }).immediate());
     } finally { db.close(); }
   }
 
@@ -507,7 +858,7 @@ export class ProjectOperation {
     if (!existsSync(storePath)) return null;
     const db = openDatabase(storePath, true);
     try {
-      return db.transaction((): ProjectInspection | null => {
+      return withStoreBusy(storePath, () => db.transaction((): ProjectInspection | null => {
         const project = lookupProject(db, rootIdentity(root));
         if (!project) return null;
         const record = readAllocation(db, project);
@@ -526,7 +877,7 @@ export class ProjectOperation {
           sinks: records("sinks").map(r => JSON.parse(r.receipt) as unknown),
           completions: records("completions").map(r => ExecutorCompletionSchema.parse(JSON.parse(r.receipt))),
         };
-      })();
+      })());
     } finally { db.close(); }
   }
 
@@ -546,26 +897,30 @@ export class ProjectOperation {
 
   static async validateExecutorGrant(context: ExecutorContext, grant: Extract<Launch, { phase: "granted" }>): Promise<void> {
     await assertNoLegacyState(context.root);
-    const db = openDatabase(accountStorePath(), true);
-    try { assert.deepEqual(this.executorGrant(db, context), grant, "Executor grant differs from its durable receipt"); }
+    const storePath = accountStorePath();
+    const db = openDatabase(storePath, true);
+    try { withStoreBusy(storePath, () => assert.deepEqual(this.executorGrant(db, context), grant, "Executor grant differs from its durable receipt")); }
     finally { db.close(); }
   }
 
   /** Read-only authority check repeated by the actual executor before its final inspect. */
   static async executorImageCache(context: ExecutorContext, grant: Extract<Launch, { phase: "granted" }>): Promise<OwnedImageCache> {
     await assertNoLegacyState(context.root);
-    const db = openDatabase(accountStorePath(), true);
+    const storePath = accountStorePath();
+    const db = openDatabase(storePath, true);
     try {
-      assert.deepEqual(this.executorGrant(db, context), grant, "Executor grant differs from its durable receipt");
-      const target = grant.deletionTarget;
-      if (grant.effect !== "delete" || target?.kind !== "image-cache") return cleanupRequired("executor lacks an image-cache target");
-      const row = db.query<AllocationRow, [string, number]>("SELECT snapshot, phase, problem FROM allocations WHERE project_id = ? AND generation = ?").get(context.projectId, context.generation);
-      if (!row) return cleanupRequired("executor allocation is absent");
-      const receipt = activeImageCache(db, context.projectId, context.generation, target.receiptKey, AllocationSchema.parse(JSON.parse(row.snapshot)));
-      if (resourceReceiptKey(target.receipt) !== target.receiptKey) return cleanupRequired("executor target key differs");
-      assert.deepEqual(receipt, target.receipt, "Executor target differs from its active creation receipt");
-      assert.deepEqual(grant.command, ["docker", "volume", "rm", receipt.name], "Executor cache command differs from receipt");
-      return receipt;
+      return withStoreBusy(storePath, () => {
+        assert.deepEqual(this.executorGrant(db, context), grant, "Executor grant differs from its durable receipt");
+        const target = grant.deletionTarget;
+        if (grant.effect !== "delete" || target?.kind !== "image-cache") return cleanupRequired("executor lacks an image-cache target");
+        const row = db.query<AllocationRow, [string, number]>("SELECT snapshot, phase, problem FROM allocations WHERE project_id = ? AND generation = ?").get(context.projectId, context.generation);
+        if (!row) return cleanupRequired("executor allocation is absent");
+        const receipt = activeImageCache(db, context.projectId, context.generation, target.receiptKey, AllocationSchema.parse(JSON.parse(row.snapshot)));
+        if (resourceReceiptKey(target.receipt) !== target.receiptKey) return cleanupRequired("executor target key differs");
+        assert.deepEqual(receipt, target.receipt, "Executor target differs from its active creation receipt");
+        assert.deepEqual(grant.command, ["docker", "volume", "rm", receipt.name], "Executor cache command differs from receipt");
+        return receipt;
+      });
     } finally { db.close(); }
   }
 
@@ -579,10 +934,11 @@ export class ProjectOperation {
   /** An executor may append its own immutable fact; it cannot change lifecycle or claims. */
   static async recordExecutorCompletion(context: ExecutorContext, result: Pick<ExecutorCompletion, "started" | "exitCode" | "completedAt">): Promise<void> {
     await assertNoLegacyState(context.root);
-    const db = openDatabase(accountStorePath(), false, false);
+    const storePath = accountStorePath();
+    const db = openDatabase(storePath, false, false);
     const completion = ExecutorCompletionSchema.parse({ ...context, ...result, launchId: context.launchId });
     try {
-      db.transaction(() => {
+      withStoreBusy(storePath, () => db.transaction(() => {
         this.executorGrant(db, context);
         const old = db.query<JsonRow, [string, number, string]>("SELECT receipt FROM completions WHERE project_id = ? AND generation = ? AND launch_id = ?").get(context.projectId, context.generation, context.launchId);
         if (old) {
@@ -591,7 +947,7 @@ export class ProjectOperation {
           return;
         }
         db.query("INSERT INTO completions (project_id, generation, launch_id, receipt) VALUES (?, ?, ?, ?)").run(context.projectId, context.generation, context.launchId, JSON.stringify(completion));
-      }).immediate();
+      }).immediate());
     } finally { db.close(); }
   }
 
@@ -688,7 +1044,7 @@ export class ProjectOperation {
   private transaction<T>(run: () => T, sealed = false): T {
     this.assertCurrent();
     if (!sealed) this.assertMutable();
-    return this.db.transaction(() => { this.assertCurrent(); return run(); }).immediate();
+    return withStoreBusy(this.storePath, () => this.db.transaction(() => { this.assertCurrent(); return run(); }).immediate());
   }
 
   excludedPorts(): Set<number> {
@@ -752,11 +1108,16 @@ export class ProjectOperation {
       }
       return { role, target, published: old?.published ?? null, pending: null };
     });
+    const rootBirthtimeNs = allocation.rootBirthtimeNs ?? (() => {
+      const birth = statSync(this.project.root, { bigint: true }).birthtimeNs;
+      return birth > 0n ? String(birth) : undefined;
+    })();
+    const persistedAllocation: Allocation = rootBirthtimeNs === undefined ? allocation : { ...allocation, rootBirthtimeNs };
     this.transaction(() => {
       if (previous) {
         this.releaseGenerationClaims(receipts);
       }
-      this.db.query("INSERT INTO allocations (project_id, generation, snapshot, phase) VALUES (?, ?, ?, 'reserved')").run(this.projectId, generation, JSON.stringify(AllocationSchema.parse(allocation)));
+      this.db.query("INSERT INTO allocations (project_id, generation, snapshot, phase) VALUES (?, ?, ?, 'reserved')").run(this.projectId, generation, JSON.stringify(AllocationSchema.parse(persistedAllocation)));
       for (const claim of claims) this.insertClaim(claim, generation);
       for (const receipt of receipts) {
         this.insertClaim({ domain: "file-target", resource: receipt.target.key }, generation);
