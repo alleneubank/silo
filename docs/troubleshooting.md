@@ -166,13 +166,29 @@ changed file and overwrites none of them:
 2. Remove the files the message names.
 3. Rerun `silo env`, or `silo down --clean` to remove the project.
 
+`silo status` checks these files each time and shows such a refusal only while
+it lasts (`fileProblem` in `status --json`).
+
 **A file on another disk** (an output folder that is a mount point, or
 `~/.kube` on a separate disk) is different: silo cannot tell a deleted file
 from a missing disk, so it refuses and changes nothing. Attach the disk and
 retry. If the file was edited, put its original content back into the same
-file; do not delete it. If it is already deleted, the project can only be given
-up: detach that disk, move the project directory aside, run `silo release <id>`
-from another directory, and move the directory back.
+file; do not delete it. Silo accepts only the original file: a file saved anew
+by an editor or `sed -i` is another one, even with the same content.
+
+If the original file is gone, the project can only be given up. Its ports,
+names and ID are lost for good, and `silo env` then makes a new project:
+
+1. Note the project ID that `silo status` shows, and detach that disk.
+2. Move the project directory aside.
+3. Run `silo release <id>` from another directory. If it refuses, it names what
+   is left to remove first.
+4. Move the project directory back and attach the disk.
+5. Save any edits you want to keep, then remove the files silo left behind, if
+   they exist: `.silo.lock`, the env file (`.localnet.env`, or the `output` path
+   in `silo.toml`) and the project's own kubeconfig (`kubeconfigPath`, or
+   `~/.kube/<cluster-name>`, never `~/.kube/config`).
+6. Run `silo env`.
 
 ## PORT_BIND_CONFLICT
 

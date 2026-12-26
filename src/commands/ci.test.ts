@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ProjectOperation, processAbsent } from "../core/lease_store";
@@ -742,6 +742,55 @@ test("V6: 61 concurrent worktrees refresh stale st_dev in one store without busy
   } finally { rmSync(burstBase, { recursive: true }); }
 }, 120_000);
 
+test("issue #111: status shows a refused file only while it lasts, and the printed files can be pasted", () => {
+  const storeFile = path.join(account, ".silo/leases.sqlite");
+  const root = path.join(base, "it's a refused file");
+  mkdirSync(root);
+  writeFileSync(path.join(root, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n');
+  const silo = (...args: string[]) => {
+    const { exitCode, stdout, stderr } = Bun.spawnSync([process.execPath, path.join(base, "cli.js"), ...args], {
+      cwd: root, env: cleanLocalEnv(bin, account), stdout: "pipe", stderr: "pipe", timeout: 15_000,
+    });
+    return { exitCode, text: `${stdout.toString()}${stderr.toString()}` };
+  };
+  const edit = () => { for (const file of [".localnet.env", ".silo.lock"]) appendFileSync(path.join(root, file), "\n"); };
+  const advisesDown = /run down|use down/i;
+  expect(silo("env", "refused").exitCode).toBe(0);
+
+  edit();
+  expect(silo("down").exitCode).toBe(1);
+  const refused = silo("status").text;
+  expect(refused).toContain("PATH_CHANGED");
+  expect(refused).toContain("State: reserved");
+  expect(refused).not.toMatch(advisesDown);
+  const pasted = refused.match(/Remove these files: (.+)\n/)?.[1];
+  expect(Bun.spawnSync(["sh", "-c", `rm ${pasted}`]).exitCode).toBe(0);
+  expect(silo("env").exitCode).toBe(0);
+  const solved = silo("status").text;
+  expect(solved).not.toContain("PATH_CHANGED");
+  expect(solved).toContain("State: reserved");
+
+  // A refusal that silo 1.4.5 stored: down is advised once it can work, and never with the old text.
+  const { projectId } = JSON.parse(silo("status", "--json").text).project;
+  const db = new Database(storeFile);
+  try {
+    db.query("UPDATE allocations SET phase = 'cleanup-required', problem = ? WHERE project_id = ?")
+      .run(`PATH_CHANGED: snapshot no longer matches its receipt: ${path.join(realpathSync(root), ".localnet.env")}. Claims retained; inspect the replacement's owner.`, projectId);
+  } finally { db.close(); }
+  const stored = silo("status").text;
+  expect(stored).not.toContain("PATH_CHANGED");
+  expect(stored).toContain("Run down to reconcile.");
+  edit();
+  const both = silo("status").text;
+  expect(both).toContain("Remove these files:");
+  expect(both).not.toContain("no longer matches");
+  expect(both).not.toMatch(advisesDown);
+  for (const file of [".localnet.env", ".silo.lock"]) rmSync(path.join(root, file));
+  expect(silo("down").exitCode).toBe(0);
+  expect(silo("status").text).toContain("State: stopped");
+  expect(silo("down", "--clean").exitCode).toBe(0);
+}, 30_000);
+
 test("issue #111: missing generated files, nested output folders, edited files, and 1.4.x release steps work end-to-end", () => {
   const storeFile = path.join(account, ".silo/leases.sqlite");
   const env = cleanLocalEnv(bin, account);
@@ -948,14 +997,13 @@ esac
 
   // 6. Word-for-word `silo release` follow-through for every release-offering state-table cell (Rows 4, 12, 13, 15/16 with external file)
   const followReleaseSteps = (dir: string, message: string, id: string, expectFiles: string[]) => {
-    const match = message.match(/save any edits you want to keep and remove (.+?), (?:move |run silo release )/);
+    const match = message.match(/save any edits you want to keep and remove ('.+?') then (?:move |run silo release )/);
     if (expectFiles.length === 0) {
       expect(match).toBeNull();
     } else {
       expect(match).not.toBeNull();
-      const listed = match![1]!.split(", ");
-      expect(listed.sort()).toEqual([...expectFiles].sort());
-      for (const file of listed) rmSync(file);
+      expect(match![1]!.split(" ").sort()).toEqual(expectFiles.map(file => `'${file}'`).sort());
+      expect(Bun.spawnSync(["sh", "-c", `rm ${match![1]}`]).exitCode).toBe(0);
     }
     expect(message).toContain(`run silo release ${id} from another directory`);
     const aside = `${dir}.aside`;

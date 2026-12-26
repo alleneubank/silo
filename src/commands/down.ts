@@ -16,6 +16,7 @@ export const down = async (options: { config: string; "delete-cluster": boolean;
   const root = commandRoot(options.config);
   const owner = await ProjectOperation.openExisting(root, { recover: true, ...(options.executorEntrypoint === undefined ? {} : { executorEntrypoint: options.executorEntrypoint }) });
   if (!owner) { logger.info("No allocated instance. Nothing to stop."); return false; }
+  let filesVerified = false;
   try {
     const initial = owner.current();
     if (!initial) {
@@ -25,6 +26,7 @@ export const down = async (options: { config: string; "delete-cluster": boolean;
       return true;
     }
     for (const role of ["env", "lock", "kubeconfig"] as const) if (owner.fileReceipt(role)) owner.file(role).recover(options.clean);
+    filesVerified = true;
     let stoppedProcesses = false;
     for (const launch of owner.launches()) if (await stopOwnedCommand(launch)) stoppedProcesses = true;
     terminalGroups(owner);
@@ -83,8 +85,8 @@ export const down = async (options: { config: string; "delete-cluster": boolean;
     }
     return options.clean || options["delete-cluster"] || effects.length > 0 || filesChanged || initial.phase !== (retained.length > 0 ? "retained" : "stopped");
   } catch (error) {
-    const current = owner.current();
-    if (current) owner.noteFailure(error);
+    // A refused file stops down before it has any effect, so no cleanup is unfinished; status judges the files itself.
+    if (filesVerified && owner.current()) owner.noteFailure(error);
     throw error;
   } finally { owner.finish(); }
 };

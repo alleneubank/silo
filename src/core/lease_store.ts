@@ -303,6 +303,9 @@ const pathExistsOrUnreadable = (file: string): boolean => {
   catch (error) { const code = (error as NodeJS.ErrnoException).code; return code !== "ENOENT" && code !== "ENOTDIR"; }
 };
 
+/** Paths that a shell takes as they are printed. */
+const pasteable = (files: string[]): string => files.map(file => `'${file.replaceAll("'", "'\\''")}'`).join(" ");
+
 const existingFilesStep = (db: Database, row: Pick<ProjectRow, "id" | "generation">): string => {
   if (row.generation <= 0) return "";
   const found = new Set<string>();
@@ -312,7 +315,7 @@ const existingFilesStep = (db: Database, row: Pick<ProjectRow, "id" | "generatio
     if (pathExistsOrUnreadable(receipt.target.path)) found.add(receipt.target.path);
     if (receipt.pending?.action === "publish" && pathExistsOrUnreadable(receipt.pending.temporary)) found.add(receipt.pending.temporary);
   }
-  return found.size === 0 ? "" : `save any edits you want to keep and remove ${[...found].join(", ")}`;
+  return found.size === 0 ? "" : `save any edits you want to keep and remove ${pasteable([...found])}`;
 };
 
 const rootConflict = (row: ProjectRow, message: string): SiloError =>
@@ -322,7 +325,7 @@ const releaseStep = (db: Database, row: Pick<ProjectRow, "id" | "generation" | "
   `${[existingFilesStep(db, row), opts.moveAside && `move ${opts.moveAside} aside`,
     `run silo release ${row.id} from another directory (this permanently gives up the project's ports, names, and ID)`,
     opts.moveAside && `move ${opts.moveAside} back`, opts.followUp,
-  ].filter(Boolean).join(", ")} (leftover generated files moved back will fail with PATH_CONFLICT until removed)`;
+  ].filter(Boolean).join(" then ")} (leftover generated files moved back will fail with PATH_CONFLICT until removed)`;
 
 const uncompletedLaunches = (db: Database, row: Pick<ProjectRow, "id" | "generation">): string[] => {
   if (row.generation <= 0) return [];
@@ -340,22 +343,22 @@ const uncompletedConflict = (db: Database, row: ProjectRow, summary: string): Si
 
 const samePathInodeConflict = (db: Database, canonical: string, row: ProjectRow): SiloError =>
   uncompletedConflict(db, row, `${canonical} has a different directory inode than recorded for project ${row.id}`)
-  ?? rootConflict(row, `${canonical} has a different directory inode than recorded for project ${row.id}. If this project lives on a separate disk that is not mounted, attach that disk first. If the original directory was moved, restore it and run silo down --clean. Only if the original directory was permanently deleted: ${releaseStep(db, row, { moveAside: canonical, followUp: "and run silo env" })}.`);
+  ?? rootConflict(row, `${canonical} has a different directory inode than recorded for project ${row.id}. If this project lives on a separate disk that is not mounted, attach that disk first. If the original directory was moved, restore it and run silo down --clean. Only if the original directory was permanently deleted: ${releaseStep(db, row, { moveAside: canonical, followUp: "run silo env" })}.`);
 
 const samePathLegacyNoSnapshotConflict = (db: Database, canonical: string, row: ProjectRow): SiloError =>
   uncompletedConflict(db, row, `${canonical} matched project ${row.id}'s path and inode after a device-number change, with no recorded snapshot file or birth time`)
-  ?? rootConflict(row, `${canonical} matched project ${row.id}'s path and inode after a device-number change, but no recorded snapshot file remains on disk and this older record has no stored directory birth time. Nothing is exported on disk for this allocation (only reserved ports and names are held). If this project lives on a separate disk that is not mounted, attach that disk first. Otherwise, to release the reservation and reallocate: ${releaseStep(db, row, { moveAside: canonical, followUp: "and rerun silo env or silo up" })}.`);
+  ?? rootConflict(row, `${canonical} matched project ${row.id}'s path and inode after a device-number change, but no recorded snapshot file remains on disk and this older record has no stored directory birth time. Nothing is exported on disk for this allocation (only reserved ports and names are held). If this project lives on a separate disk that is not mounted, attach that disk first. Otherwise, to release the reservation and reallocate: ${releaseStep(db, row, { moveAside: canonical, followUp: "rerun silo env or silo up" })}.`);
 
 const numbered = (steps: (string | false)[]): string => steps.filter(Boolean).map((step, index) => `\n${index + 1}. ${step}`).join("");
 
 const samePathProofConflict = (db: Database, canonical: string, row: ProjectRow, proof: FailedProof): SiloError => {
-  const changed = proof.removalProves ? changedFiles(db, row, proof.rootDevice).join(", ") : "";
+  const changed = proof.removalProves ? pasteable(changedFiles(db, row, proof.rootDevice)) : "";
   return uncompletedConflict(db, row, `${canonical} matches project ${row.id}'s path and inode, but ${proof.observation}`)
     ?? rootConflict(row, `${canonical} matches project ${row.id}'s path and inode, but ${proof.observation}.${numbered([
       "If this project lives on a separate disk that is not mounted, attach that disk and retry.",
-      changed !== "" && `These files were changed or replaced outside silo: ${changed}. Save any edits you want to keep, remove them, then rerun silo env or silo down --clean. This keeps the project's ports and names.`,
+      changed !== "" && `Generated files were changed or replaced outside silo. Save any edits you want to keep, remove these files: ${changed} then rerun silo env or silo down --clean. This keeps the project's ports and names.`,
       changed === "" && "If you moved or edited the original generated files and can put them back, restore them and run silo down --clean.",
-      `Only if that does not help: ${releaseStep(db, row, { moveAside: canonical, followUp: "and run silo env" })}.`,
+      `Only if that does not help: ${releaseStep(db, row, { moveAside: canonical, followUp: "run silo env" })}.`,
     ])}`);
 };
 
@@ -477,6 +480,45 @@ const verifyRootContinuity = (db: Database, row: ProjectRow, identity: RootIdent
 
 const continuityConflict = (db: Database, canonical: string, row: ProjectRow, proof: FailedProof): SiloError =>
   proof.kind === "legacy-no-snapshot" ? samePathLegacyNoSnapshotConflict(db, canonical, row) : samePathProofConflict(db, canonical, row, proof);
+
+/** Why this file cannot be used. An absent file has no problem only when it was deleted on the project's own disk; every doubt is a refusal. */
+const fileRefusal = (db: Database, project: ProjectRow, receipt: FileReceipt, rootProved: boolean): SiloError | null => {
+  const root = rootIdentity(project.root);
+  const { path: file } = receipt.target;
+  const folder = inspectFileParent(receipt.target);
+  if (folder.status === "changed") {
+    return new SiloError(`PATH_CHANGED: ${folder.path} is missing, a link, or not a folder. Put the original folder back and retry.`, "PATH_CHANGED");
+  }
+  if (!isOnRootDisk(receipt.target, project, root.device)) {
+    return new SiloError(`PATH_CHANGED: ${file} was not written on the project's own disk, and silo cannot tell a deleted file from a missing disk. Silo changes nothing there.${numbered([
+      "If its disk is not attached, attach it and retry.",
+      !pathMissing(file) && `If ${file} was edited, put its original content back into the same file and retry. Silo accepts only the original file: one saved anew by an editor or sed -i is another file, even with the same content. Do not delete it: silo could not accept the deletion.`,
+      'If that does not help, read "A file on another disk" in docs/troubleshooting.md (silo doc troubleshooting).',
+    ])}`, "PATH_CHANGED");
+  }
+  const proof: ContinuityResult = rootProved ? { ok: true } : verifyRootContinuity(db, project, root);
+  if (proof.ok && isGone(receipt)) return null;
+  const changed = proof.ok || proof.removalProves ? changedFiles(db, project, root.device) : [];
+  if (changed.length > 0) {
+    return new SiloError(`PATH_CHANGED: generated files were changed or replaced outside silo. Silo will not overwrite or delete them.${numbered([
+      "Save any edits you want to keep.", `Remove these files: ${pasteable(changed)}`,
+      "Rerun silo env, or silo down --clean to remove the project. Silo kept its ports and names.",
+    ])}`, "PATH_CHANGED");
+  }
+  return proof.ok ? null : continuityConflict(db, root.canonical, project, proof);
+};
+
+/** The refusal that a file causes now. A stored one would outlive its cause. An unfinished write is left to down, which completes it. */
+const currentFileRefusal = (db: Database, project: ProjectRow): SiloError | null => {
+  for (const receipt of project.generation > 0 ? fileReceipts(db, project) : []) {
+    if (receipt.role === "config" || receipt.published === null || receipt.pending !== null) continue;
+    const folder = inspectFileParent(receipt.target);
+    if (folder.status !== "changed" && snapshotMatchesOnDisk(receipt, String(folder.stat.dev))) continue;
+    const refusal = fileRefusal(db, project, receipt, false);
+    if (refusal) return refusal;
+  }
+  return null;
+};
 
 const lookupProject = (db: Database, root: RootIdentity): ProjectRow | null => {
   const row = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND digest = ?").get(root.hash);
@@ -957,6 +999,21 @@ export class ProjectOperation {
     } finally { db.close(); }
   }
 
+  /** Read-only: the refusal that a generated file causes now, as down would report it. */
+  static inspectFiles(root: string, storePath = accountStorePath()): string | null {
+    if (!existsSync(storePath)) return null;
+    const db = openDatabase(storePath, true);
+    try {
+      return withStoreBusy(storePath, () => db.transaction(() => {
+        const project = lookupProject(db, rootIdentity(root));
+        return project && currentFileRefusal(db, project)?.message || null;
+      })());
+    } catch (error) {
+      if (error instanceof Error && "syscall" in error) return error.message;
+      throw error;
+    } finally { db.close(); }
+  }
+
   static inspect(root: string, storePath = accountStorePath()): ProjectInspection | null {
     if (!existsSync(storePath)) return null;
     const db = openDatabase(storePath, true);
@@ -966,17 +1023,20 @@ export class ProjectOperation {
         if (!project) return null;
         const record = readAllocation(db, project);
         const params: [string, number] = [project.id, project.generation];
-        const records = (table: "resources" | "launches" | "files" | "sinks" | "completions"): JsonRow[] => db.query<JsonRow, typeof params>(`SELECT receipt FROM ${table} WHERE project_id = ? AND generation = ?`).all(...params);
+        const records = (table: "resources" | "launches" | "sinks" | "completions"): JsonRow[] => db.query<JsonRow, typeof params>(`SELECT receipt FROM ${table} WHERE project_id = ? AND generation = ?`).all(...params);
+        const files = fileReceipts(db, project);
+        // A stored refusal of a generated file can be solved since; inspectFiles judges those files now.
+        const refusedFile = record?.problem?.startsWith("PATH_CHANGED:") && files.some(f => record.problem!.includes(f.target.path));
         return {
           schemaVersion: 1 as const, projectId: project.id, root: project.root, generation: project.generation,
-          phase: record?.phase ?? "unallocated", problem: record?.problem ?? null,
+          phase: record?.phase ?? "unallocated", problem: refusedFile ? null : record?.problem ?? null,
           operation: project.operation_token ? { token: project.operation_token, pid: project.operation_pid, startedAt: project.operation_started } : null,
           allocation: record?.allocation ?? null,
           claims: db.query<Claim, typeof params>("SELECT domain, resource, is_prefix AS prefix FROM claims WHERE project_id = ? AND generation = ? ORDER BY domain, resource").all(...params).map(c => ({ domain: c.domain, resource: c.resource, ...(c.prefix ? { prefix: true } : {}) })),
           resources: db.query<JsonRow & { deleted: number }, typeof params>("SELECT receipt, deleted FROM resources WHERE project_id = ? AND generation = ?").all(...params)
             .map(r => ({ ...BackendReceiptSchema.parse(JSON.parse(r.receipt)), deleted: r.deleted === 1 })),
           launches: records("launches").map(r => LaunchSchema.parse(JSON.parse(r.receipt))),
-          files: records("files").map(r => FileReceiptSchema.parse(JSON.parse(r.receipt))),
+          files,
           sinks: records("sinks").map(r => JSON.parse(r.receipt) as unknown),
           completions: records("completions").map(r => ExecutorCompletionSchema.parse(JSON.parse(r.receipt))),
         };
@@ -1254,30 +1314,10 @@ export class ProjectOperation {
     }, true);
   }
 
-  /** Why this file cannot be used. An absent file has no problem only when it was deleted on the project's own disk; every doubt is a refusal. */
   private fileProblem(receipt: FileReceipt): SiloError | null {
-    const root = rootIdentity(this.project.root);
-    const { path: file } = receipt.target;
-    const folder = inspectFileParent(receipt.target);
-    if (folder.status === "changed") {
-      return new SiloError(`PATH_CHANGED: ${folder.path} is missing, a link, or not a folder. Put the original folder back and retry.`, "PATH_CHANGED");
-    }
-    if (!isOnRootDisk(receipt.target, this.project, root.device)) {
-      return new SiloError(`PATH_CHANGED: ${file} was not written on the project's own disk, and silo cannot tell a deleted file from a missing disk. Silo changes nothing there.${numbered([
-        "If its disk is not attached, attach it and retry.",
-        !pathMissing(file) && `If ${file} was edited, put its original content back into the same file and retry. Do not delete it: silo could not accept the deletion.`,
-      ])}`, "PATH_CHANGED");
-    }
-    const proof: ContinuityResult = this.rootProved ? { ok: true } : verifyRootContinuity(this.db, this.project, root);
-    if (proof.ok && isGone(receipt)) { this.rootProved = true; return null; }
-    const changed = proof.ok || proof.removalProves ? changedFiles(this.db, this.project, root.device).join(", ") : "";
-    if (changed !== "") {
-      return new SiloError(`PATH_CHANGED: these files were changed or replaced outside silo: ${changed}. Silo will not overwrite or delete them.${numbered([
-        "Save any edits you want to keep.", `Remove ${changed}.`,
-        "Rerun silo env, or silo down --clean to remove the project. Silo kept its ports and names.",
-      ])}`, "PATH_CHANGED");
-    }
-    return proof.ok ? null : continuityConflict(this.db, root.canonical, this.project, proof);
+    const problem = fileRefusal(this.db, this.project, receipt, this.rootProved);
+    if (problem === null) this.rootProved = true;
+    return problem;
   }
 
   private refreshFileTargets(): void {

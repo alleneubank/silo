@@ -105,8 +105,9 @@ export const readStatus = (config: string, changed = false) => {
   const cleanupRequired = project?.phase === "cleanup-required" || operationOwnerAbsent || launchStatus.some((observation, index) =>
     ["completed", "terminated"].includes(observation.state) && !project!.launches[index]!.reconciled,
   );
+  const fileProblem = ProjectOperation.inspectFiles(commandRoot(config));
   const slots = slotSection(config);
-  return { schemaVersion: 1 as const, legacy: false as const, changed, project, launchStatus, operationOwnerAbsent, cleanupRequired, slots };
+  return { schemaVersion: 1 as const, legacy: false as const, changed, project, fileProblem, launchStatus, operationOwnerAbsent, cleanupRequired, slots };
 };
 
 /** A missing silo.toml declares nothing; an invalid one is a slot-section problem like an invalid host file. */
@@ -171,6 +172,8 @@ export const resourceLine = (resource: ProjectInspection["resources"][number]): 
 
 const CACHE_RETRY_STEP = "Owned image cache deletion was refused; resolve the problem above with its owner, then rerun down --delete-cluster --clean. Plain down keeps the cache.";
 
+const FILES_FIRST_STEP = "Solve the file problem above first; down refuses until then.";
+
 /** Plain down never removes the cache, so a refused removal of a still-active receipt needs explicit cluster deletion again. */
 const cacheDeletionRefused = (project: ProjectInspection): boolean => {
   const refused = project.launches.flatMap(launch =>
@@ -179,7 +182,7 @@ const cacheDeletionRefused = (project: ProjectInspection): boolean => {
 };
 
 export const status = async (options: { config: string }): Promise<void> => {
-  const { project, launchStatus, cleanupRequired, operationOwnerAbsent, slots } = readStatus(options.config);
+  const { project, fileProblem, launchStatus, cleanupRequired, operationOwnerAbsent, slots } = readStatus(options.config);
   logSlots(slots);
   if (!project?.allocation) { logger.info("No allocated instance. Run env or up to allocate."); return; }
   const allocation = project.allocation;
@@ -187,18 +190,19 @@ export const status = async (options: { config: string }): Promise<void> => {
   logger.info(`Project: ${project.projectId}; generation: ${project.generation}`);
   logger.info(`State: ${project.phase}`);
   if (project.problem) logger.warn(project.problem);
+  if (fileProblem) logger.warn(fileProblem);
   if (project.operation) logger.info(`Operation: ${project.operation.token}, pid ${project.operation.pid}`);
   if (operationOwnerAbsent) logger.warn("Recorded operation owner is absent; down must recover it.");
   for (const [index, launch] of project.launches.entries()) {
     const observation = launchStatus[index]!;
     logger.info(`Launch ${launch.id}: ${launch.kind}, stored ${launch.phase}; observed ${observation.state}; ${observation.groupsAbsent ? "recorded groups absent" : "group absence unproven"}`);
   }
-  if (cleanupRequired) logger.warn(`Cleanup required; ownership is retained. ${cacheDeletionRefused(project) ? CACHE_RETRY_STEP : "Run down to reconcile."}`);
+  if (cleanupRequired) logger.warn(`Cleanup required; ownership is retained. ${fileProblem ? FILES_FIRST_STEP : cacheDeletionRefused(project) ? CACHE_RETRY_STEP : "Run down to reconcile."}`);
   for (const resource of project.resources) logger.info(resourceLine(resource));
   let tiltLive = false;
   for (const launch of project.launches.filter(l => l.kind === "tilt-up" && !l.terminal)) if (await commandLiveness(launch) === "live") tiltLive = true;
   runningStackHintLines({ tiltRunning: tiltLive, tiltPort: allocation.state.ports.TILT_PORT, urls: allocation.urls, kubeconfigPath: allocation.state.identity.kubeconfigPath }).forEach(line => logger.info(line));
   logKeyValues("Ports", allocation.state.ports);
   logKeyValues("URLs", allocation.urls);
-  logger.info("Status is read-only; use down to reconcile this owner's resources. Process liveness is not application readiness.");
+  logger.info(`Status is read-only${fileProblem ? "" : "; use down to reconcile this owner's resources"}. Process liveness is not application readiness.`);
 };

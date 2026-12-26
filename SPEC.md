@@ -420,6 +420,11 @@ replay such an append; its runner file must be inspected with its owner.
 are consumer snapshots, not ownership authorities. Missing snapshots do not
 release claims. `status --json` is read-only and does not initialize a store.
 It exposes ownership, resources, launches, completion facts and problems.
+`fileProblem` is the refusal a generated file causes now, or null. It is judged
+from the disk at each call and never stored: `down` that refuses a file before
+any effect leaves the recorded phase and problem as they were, and a refusal of
+a generated file found in the store is not shown. While `fileProblem` is set,
+status does not advise `down`, which refuses for the same reason.
 REQ-STATUS-002: `project` remains the stored inspection. Separate `launchStatus`
 entries carry `launchId`, `state`, `groupsAbsent`, and `completion`. States are
 `unconfirmed` (no recorded groups), `completed` (stored exit or matching durable

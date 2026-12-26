@@ -1941,7 +1941,7 @@ describe("volume device-number recovery (#108)", () => {
     let msg2 = "";
     try { await open(withKube); } catch (error) { msg2 = (error as Error).message; }
     expect(msg2).toContain("ROOT_CONFLICT");
-    expect(msg2).toContain(`save any edits you want to keep and remove ${kubeTarget.path}`);
+    expect(msg2).toContain(`save any edits you want to keep and remove '${kubeTarget.path}' then`);
     expect(msg2).not.toContain("any default kubeconfig in ~/.kube");
   });
 });
@@ -3006,12 +3006,12 @@ describe("missing and edited generated files (#111)", () => {
     try {
       const first = messageOf(() => writeEnvAndLockfile(op));
       for (const file of files) expect(first).toContain(file);
-      expect(first).toMatch(/\n1\. Save[^\n]*\n2\. Remove[^\n]*\n3\. Rerun silo env/);
+      expect(first).toContain(`\n2. Remove these files: '${files[0]}' '${files[1]}'\n3. Rerun silo env`);
       expect(first).not.toContain("silo release");
       // Removing only one still names the other, not a way that gives up the project.
       rmSync(files[0]!);
       const second = messageOf(() => writeEnvAndLockfile(op));
-      expect(second).toContain(`Remove ${files[1]}.`);
+      expect(second).toContain(`Remove these files: '${files[1]}'\n`);
       expect(second).not.toContain("silo release");
     } finally { op.finish(); }
 
@@ -3020,8 +3020,9 @@ describe("missing and edited generated files (#111)", () => {
     rewriteStoredDevice(String(dev), String(dev + 720n), id);
     const conflict = messageOf(() => ProjectOperation.inspect(root, storePath));
     expect(conflict).toContain("ROOT_CONFLICT");
-    expect(conflict.indexOf("remove them, then rerun silo env")).toBeGreaterThan(0);
-    expect(conflict.indexOf("remove them, then rerun silo env")).toBeLessThan(conflict.indexOf("silo release"));
+    const removal = conflict.indexOf(`remove these files: '${files[1]}' then rerun silo env`);
+    expect(removal).toBeGreaterThan(0);
+    expect(removal).toBeLessThan(conflict.indexOf("silo release"));
     rmSync(files[1]!);
     const after = await open(root);
     try { writeEnvAndLockfile(after); expect(after.projectId).toBe(id); } finally { after.finish(); }
