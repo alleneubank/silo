@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { SiloError } from "../utils/errors";
 import { queuedDefaults, resolveSlotCap, type SlotCap } from "./host_caps";
-import { hasSlotTables, openDatabase } from "./lease_store";
+import { hasSlotTables, openDatabase, withStoreBusy } from "./lease_store";
 import { probeProcess, recordedProcessLiveness, type Liveness } from "./process_identity";
 import {
   MAX_SLOT_RUNS, SlotCompletionSchema, SlotRunSchema,
@@ -111,7 +111,7 @@ export class SlotQueue {
 
   private write<T>(work: (db: Database) => T): T {
     const db = openDatabase(this.storePath, false, true, undefined, true);
-    try { return db.transaction(() => work(db)).immediate(); }
+    try { return withStoreBusy(this.storePath, () => db.transaction(() => work(db)).immediate()); }
     finally { db.close(); }
   }
 
@@ -208,7 +208,7 @@ export class SlotQueue {
   static inspect(storePath: string): QueuedRun[] {
     if (!existsSync(storePath)) return [];
     const db = openDatabase(storePath, true);
-    try { return hasSlotTables(db) ? db.transaction(() => selectRuns(db))() : []; }
+    try { return withStoreBusy(storePath, () => hasSlotTables(db) ? db.transaction(() => selectRuns(db))() : []); }
     finally { db.close(); }
   }
 
@@ -216,7 +216,7 @@ export class SlotQueue {
   static recordedHolder(storePath: string, runId: string, leaderPid: number): HeldSlotRun {
     const db = openDatabase(storePath, true);
     try {
-      const run = hasSlotTables(db) ? selectRun(db, runId)?.run : undefined;
+      const run = withStoreBusy(storePath, () => hasSlotTables(db) ? selectRun(db, runId)?.run : undefined);
       if (run?.phase !== "held" || run.launch?.leaderPid !== leaderPid || run.launch.groupId !== leaderPid) {
         throw new SiloError("Slot executor is not the recorded holder of its run", "STALE_EXECUTOR");
       }
@@ -229,7 +229,7 @@ export class SlotQueue {
     const completion = SlotCompletionSchema.parse(fact);
     const db = openDatabase(storePath, false, false);
     try {
-      db.transaction(() => {
+      withStoreBusy(storePath, () => db.transaction(() => {
         const queued = selectRun(db, completion.runId);
         const launch = queued?.run.phase === "held" ? queued.run.launch : null;
         if (!queued || launch?.leaderPid !== completion.leaderPid || launch.groupId !== completion.groupId) {
@@ -240,7 +240,7 @@ export class SlotQueue {
           return;
         }
         db.query("UPDATE slot_runs SET completion = ? WHERE id = ?").run(JSON.stringify(completion), completion.runId);
-      }).immediate();
+      }).immediate());
     } finally { db.close(); }
   }
 }

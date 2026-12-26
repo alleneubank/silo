@@ -57,27 +57,30 @@ REQ-ROOT-001: project lookup matches the canonical path and directory inode
 and requires either the recorded `st_dev` or continuity proof when only the
 volume's `st_dev` changed across a remount or restart (on filesystems whose
 inodes survive remounts). For an allocated project, continuity is proved by at
-least one expected in-root silo-authored snapshot matching its literal parent
-inode, file inode and SHA-256 digest; a pending delete whose file is already
-absent counts as no snapshot left. When no snapshot remains on disk, continuity
-requires a non-zero root birth time matching the stored `rootBirthtimeNs` (or
-at or before `createdAt` + 1 ms for 1.4.0–1.4.5 records without
-`rootBirthtimeNs`); missing birth time (`0n`) refuses. A raw block-level copy
-of a whole volume mounted at the original path is outside the threat model.
-Symlinks, native case and normalization aliases of a root share its project
-and mutex. Hash collisions refuse. An inode match at another path grants no
-project authority. `status` verifies read-only without writing. A writable
-operation refreshes the verified project's `st_dev` across `projects`, `files`,
-`sinks` and `file-target` `claims` in one `BEGIN IMMEDIATE` transaction while
-keeping `<dev>/<ino>` and store formats 3/4. When a target `<dev>/<ino>` or
-`file-target` claim is occupied by a peer whose own recorded path now carries
-another device number (such as two volumes that exchanged `st_dev`), the
-transaction discards a stale idle peer or refreshes a provably stale non-live
-peer alongside the requester (the one bounded peer-refresh exception to
-single-project writes); an unprovable peer refuses with `ROOT_CONFLICT`.
-Registration can atomically discard a conflicting idle record whose path is
-missing or stale. Allocated or locked records keep their ownership. Checks:
-`src/core/lease_store.test.ts` and `src/commands/ci.test.ts`, volume
+least one expected in-root silo-authored snapshot on the root's own device
+matching its literal parent inode, file inode and SHA-256 digest; a pending
+delete whose file is already absent counts as no snapshot left. When no
+snapshot remains on disk, continuity requires a non-zero root birth time
+matching the stored `rootBirthtimeNs`; legacy 1.4.0–1.4.5 records without
+`rootBirthtimeNs` and filesystems reporting no birth time (`0n`) refuse with
+`ROOT_CONFLICT` rather than matching on age or config bytes. A raw block-level
+copy of a whole volume mounted at the original path is outside the threat
+model. Symlinks, native case and normalization aliases of a root share its
+project and mutex. Hash collisions refuse. An inode match at another path
+grants no project authority. `status` verifies read-only without writing. A
+writable operation refreshes the verified project's `st_dev` across `projects`,
+`files`, `sinks` and `file-target` `claims` in one `BEGIN IMMEDIATE`
+transaction while keeping `<dev>/<ino>` and store formats 3/4. When a proven
+project's refreshed `<dev>/<ino>` or `file-target` claim collides with a stale
+peer, the transaction discards a stale idle peer, refreshes a provably stale
+non-live peer alongside the requester, or parks an unprovable/unmounted/busy
+peer's stale device on a unique `stale:<id>:<dev>` placeholder (preserving its
+inode, ports, names, resources and operation token; refused by released
+1.4.x clients until the peer returns and passes its own proof). A brand-new
+project without an existing record refuses when a peer cannot be discarded or
+proved. Registration can atomically discard a conflicting idle record whose
+path is missing or stale. Allocated or locked records keep their ownership.
+Checks: `src/core/lease_store.test.ts` and `src/commands/ci.test.ts`, volume
 device-number recovery, missing recorded root, aliases and prune cases.
 
 ## Lifecycle authority

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ProjectOperation, processAbsent } from "../core/lease_store";
@@ -600,14 +600,22 @@ const shiftStoreDevices = (storeFile: string, oldDev: string, fakeDev: string, p
   } finally { db.close(); }
 };
 
-test("CLI device-number recovery covers status/env/down, failed first up with replaced config, and edited-then-restored snapshot", () => {
+const cleanLocalEnv = (binDir: string, homeDir: string): Record<string, string | undefined> => {
+  const next: Record<string, string | undefined> = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, HOME: homeDir, DOCKER_HOST: "unix:///private-fixture.sock" };
+  delete next.CI;
+  delete next.GITHUB_ACTIONS;
+  delete next.GITHUB_ENV;
+  return next;
+};
+
+test("CLI device-number recovery covers status/env/down, failed first up with replaced config, legacy 1.4.x no-snapshot manual release, and edited-then-restored snapshot", () => {
   const storeFile = path.join(account, ".silo/leases.sqlite");
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: account, DOCKER_HOST: "unix:///private-fixture.sock" };
+  const env = cleanLocalEnv(bin, account);
   const invoke = (cwd: string, ...args: string[]) => Bun.spawnSync([process.execPath, path.join(base, "cli.js"), ...args, "--json"], {
     cwd, env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
   });
 
-  // 1. V2: up fails on missing tilt before first export, silo.toml is replaced, st_dev changes -> status & down --clean succeed
+  // 1. V2 (new row): up fails on missing tilt before first export, silo.toml is replaced, st_dev changes -> status & down --clean succeed
   const failedUpRoot = path.join(base, "dev-failed-up");
   mkdirSync(failedUpRoot);
   writeFileSync(path.join(failedUpRoot, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n');
@@ -633,7 +641,39 @@ test("CLI device-number recovery covers status/env/down, failed first up with re
   expect(failedClean.exitCode, failedClean.stderr.toString()).toBe(0);
   expect(JSON.parse(failedClean.stdout.toString()).project).toBeNull();
 
-  // 2. V3: edited .localnet.env -> st_dev change -> env fails PATH_CHANGED -> restore bytes -> down --clean succeeds
+  // 2. V2 (legacy 1.4.x row without snapshot or rootBirthtimeNs): refuses, and documented move-aside -> release -> move-back -> env recovers cleanly
+  const legacyNoSnap = path.join(base, "dev-legacy-nosnap");
+  mkdirSync(legacyNoSnap);
+  writeFileSync(path.join(legacyNoSnap, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n');
+  const legFailed = Bun.spawnSync([process.execPath, path.join(base, "cli.js"), "up", "dev-legacy-nosnap", "--json"], {
+    cwd: legacyNoSnap, env: { ...env, PATH: `${noTiltBin}:/usr/bin:/bin` }, stdout: "pipe", stderr: "pipe", timeout: 15_000,
+  });
+  expect(legFailed.exitCode).toBe(1);
+  const legId = JSON.parse(invoke(legacyNoSnap, "status").stdout.toString()).project.projectId as string;
+  const dbLeg = new Database(storeFile);
+  try {
+    const snapRow = dbLeg.query<{ snapshot: string }, [string]>("SELECT snapshot FROM allocations WHERE project_id = ?").get(legId)!;
+    const parsed = JSON.parse(snapRow.snapshot) as Record<string, unknown>;
+    delete parsed.rootBirthtimeNs;
+    dbLeg.query("UPDATE allocations SET snapshot = ? WHERE project_id = ?").run(JSON.stringify(parsed), legId);
+  } finally { dbLeg.close(); }
+  shiftStoreDevices(storeFile, devStr, fakeDev, [legId]);
+  const legBlocked = invoke(legacyNoSnap, "status");
+  expect(legBlocked.exitCode).toBe(1);
+  const legErr = JSON.parse(legBlocked.stdout.toString());
+  expect(legErr.code).toBe("ROOT_CONFLICT");
+  expect(legErr.message).toContain(`silo release ${legId}`);
+  const legAside = `${legacyNoSnap}.aside`;
+  renameSync(legacyNoSnap, legAside);
+  const legReleased = invoke(base, "release", legId);
+  expect(legReleased.exitCode, legReleased.stderr.toString()).toBe(0);
+  renameSync(legAside, legacyNoSnap);
+  const legRealloc = invoke(legacyNoSnap, "env", "dev-legacy-nosnap");
+  expect(legRealloc.exitCode, legRealloc.stderr.toString()).toBe(0);
+  const legClean = invoke(legacyNoSnap, "down", "--clean");
+  expect(legClean.exitCode, legClean.stderr.toString()).toBe(0);
+
+  // 3. V3: edited .localnet.env -> st_dev change -> env fails PATH_CHANGED -> restore bytes -> down --clean succeeds
   const editRoot = path.join(base, "dev-edit-restore");
   mkdirSync(editRoot);
   writeFileSync(path.join(editRoot, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n');
@@ -664,7 +704,7 @@ test("V6: 61 concurrent worktrees refresh stale st_dev in one store without busy
     });
     if (!built.success) throw new AggregateError(built.logs, "Burst CLI build failed");
     const burstStore = path.join(burstAccount, ".silo/leases.sqlite");
-    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: burstAccount, DOCKER_HOST: "unix:///private-fixture.sock" };
+    const env = cleanLocalEnv(bin, burstAccount);
     const count = 61;
     const roots: string[] = [];
     for (let i = 0; i < count; i++) {
@@ -681,14 +721,19 @@ test("V6: 61 concurrent worktrees refresh stale st_dev in one store without busy
     shiftStoreDevices(burstStore, String(st.dev), String(st.dev + 200n));
 
     // Fire all 61 concurrent refreshes at once
+    const startMs = Date.now();
     const procs = roots.map(root => Bun.spawn([process.execPath, path.join(burstBase, "cli.js"), "env", "--json"], {
       cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 30_000,
     }));
-    const results = await Promise.all(procs.map(async (proc, i) => ({
-      i, exitCode: await proc.exited, stdout: await new Response(proc.stdout).text(), stderr: await new Response(proc.stderr).text(),
-    })));
+    const results = await Promise.all(procs.map(async (proc, i) => {
+      const exitCode = await proc.exited;
+      const elapsedMs = Date.now() - startMs;
+      return { i, exitCode, elapsedMs, stdout: await new Response(proc.stdout).text(), stderr: await new Response(proc.stderr).text() };
+    }));
     const failures = results.filter(r => r.exitCode !== 0);
     expect(failures).toEqual([]);
+    const slowestMs = Math.max(...results.map(r => r.elapsedMs));
+    expect(slowestMs).toBeLessThan(30_000);
     const db = new Database(burstStore, { readonly: true });
     try {
       const stale = db.query<{ count: number }, [string]>("SELECT count(*) AS count FROM projects WHERE retired = 0 AND physical_root NOT LIKE ?").get(`${st.dev}/%`)!.count;

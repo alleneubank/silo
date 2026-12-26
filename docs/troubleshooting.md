@@ -89,25 +89,40 @@ the prior generation until its recorded snapshots are cleaned.
 ## ROOT_CONFLICT
 
 Unmoved projects recover automatically when a volume's `st_dev` changes across
-a restart or remount (including rows written by silo 1.4.0–1.4.5): `silo status`
-verifies continuity read-only, and the next writable command (`env`, `up`, `ci`,
-`down`) refreshes the stored device numbers atomically. A project pinned to
-silo 1.4.0–1.4.5 still fails with `ROOT_CONFLICT` after each restart until a
-newer silo runs a writable command in that root (`status` is read-only and does
-not rewrite the store); once refreshed, 1.4.0–1.4.5 works on that project again
-until the next restart.
+a restart or remount (including rows written by silo 1.4.0–1.4.5 that have
+published snapshots): `silo status` verifies continuity read-only, and the next
+writable command (`env`, `up`, `ci`, `down`) refreshes the stored device
+numbers atomically. A project pinned to silo 1.4.0–1.4.5 still fails with
+`ROOT_CONFLICT` after each restart until a newer silo runs a writable command
+in that root (`status` is read-only and does not rewrite the store); once
+refreshed, 1.4.0–1.4.5 works on that project again until the next restart.
 
-When a real conflict occurs (a different directory inode, missing or
-unverifiable snapshots after a device change, a moved directory, or an
-unprovable peer holding the same device/inode), silo refuses and names the
-project ID and what it observed. If the original directory or snapshots were
-moved or edited, restore them and run `silo down --clean`. If the original
-directory was deleted, move any replacement directory aside, remove any
-recorded snapshot files still on disk (including any default kubeconfig in
-`~/.kube`), and run `silo release <id>` — release permanently gives up the
-project's ports, names and ID, and leftover snapshot files moved back fail with
-`PATH_CONFLICT` until removed. Run `silo prune --json` to remove unallocated,
-unlocked records for missing roots and see which paths were pruned.
+When a real conflict occurs (an unmounted disk, a different directory inode,
+missing or unverifiable snapshots after a device change, an older 1.4.x record
+that never exported snapshots, a moved directory, or a busy peer), silo refuses
+and names the project ID and what it observed:
+
+- **Unmounted disk (check first):** if the project or conflicting peer lives on
+  a separate volume that is not mounted, attach that disk first before
+  considering `silo release` (an unmounted path looks missing to `release`).
+- **Active peer operation:** wait for the peer's operation to finish (or
+  recover it with `silo down` in the peer's root once its process is absent),
+  then retry.
+- **Older 1.4.x record with no exported snapshots:** if a 1.4.0–1.4.5
+  allocation failed before exporting `.localnet.env`/`.silo.lock` and the
+  volume's `st_dev` changed, silo refuses rather than matching on age alone
+  (only reserved ports and names are held). Move the directory aside, run
+  `silo release <id>` from another directory (this permanently gives up its
+  ports, names and ID), move the directory back, and rerun `silo env` or
+  `silo up`.
+- **Moved, edited, or deleted directory/snapshots:** restore the original
+  directory or snapshots and run `silo down --clean`. Only if the original
+  directory was permanently deleted: move any replacement directory aside,
+  remove any recorded snapshot files still on disk (including any default
+  kubeconfig in `~/.kube`), and run `silo release <id>` — release permanently
+  gives up the project's ports, names and ID, and leftover snapshot files moved
+  back fail with `PATH_CONFLICT` until removed. Run `silo prune --json` to
+  remove unallocated, unlocked records for missing roots.
 
 ## NAME_CONFLICT / PATH_CONFLICT / PATH_CHANGED
 

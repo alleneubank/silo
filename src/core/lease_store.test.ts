@@ -8,6 +8,7 @@ import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { ProjectOperation, digest, processAbsent } from "./lease_store";
+import { SlotQueue } from "./slot_store";
 import { fileIdentity, prepareFileTarget } from "./file_target";
 import { appendGithubEnv, writeEnvAndLockfile } from "./env";
 import { runOwnedCommand, startOwnedCommand, stopOwnedCommand } from "./owned_command";
@@ -1189,14 +1190,75 @@ describe("volume device-number recovery (#108)", () => {
     } finally { recovered.finish(); }
   });
 
-  test("V2: failed first up (no snapshot published) with silo.toml replaced recovers across device change for new and 1.4.5 rows, and fails closed when birthtimeNs is 0n", async () => {
+  test("V2: failed first up (no snapshot published) with silo.toml replaced recovers for new rows, refuses legacy 1.4.x rows without rootBirthtimeNs, and fails closed when birthtimeNs is 0n", async () => {
+    // New row (stores rootBirthtimeNs): recovers across device change even after silo.toml replacement
+    const newRoot = project("no-snap-new");
+    const firstNew = await open(newRoot);
+    try {
+      const snap = allocation(newRoot, "ns-n", 4104);
+      snap.state.createdAt = new Date().toISOString();
+      await firstNew.allocate(snap, claims("ns-n", 4104), targets(newRoot));
+    } finally { firstNew.finish(); }
+    rmSync(path.join(newRoot, "silo.toml"));
+    writeFileSync(path.join(newRoot, "silo.toml"), 'version = 1\n[ports]\nAPP_PORT = 4199\n');
+    const newSt = fs.statSync(newRoot, { bigint: true });
+    rewriteStoredDevice(String(newSt.dev), String(newSt.dev + 44n), firstNew.projectId);
+
+    // When birthtimeNs is 0n and no snapshot exists, fail closed
+    const realStatSync = fs.statSync;
+    const zeroBirth = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      const res = realStatSync(p, opts as Parameters<typeof fs.statSync>[1]);
+      if (String(p) === fs.realpathSync(newRoot) && typeof res === "object" && "birthtimeNs" in res) {
+        return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { birthtimeNs: 0n });
+      }
+      return res;
+    }) as typeof fs.statSync);
+    try {
+      expect(() => ProjectOperation.inspect(newRoot, storePath)).toThrow(/no directory birth time/);
+    } finally { zeroBirth.mockRestore(); }
+
+    expect(ProjectOperation.inspect(newRoot, storePath)?.projectId).toBe(firstNew.projectId);
+    const recoveredNew = await open(newRoot);
+    try {
+      await retire(recoveredNew);
+      expect(ProjectOperation.inspect(newRoot, storePath)).toBeNull();
+    } finally { recoveredNew.finish(); }
+
+    // Legacy 1.4.x row (no snapshot and no stored rootBirthtimeNs): must refuse with dedicated text & manual release steps
+    const legacyRoot = project("no-snap-legacy");
+    const firstLegacy = await open(legacyRoot);
+    try {
+      const snap = allocation(legacyRoot, "ns-l", 4103);
+      snap.state.createdAt = new Date().toISOString();
+      await firstLegacy.allocate(snap, claims("ns-l", 4103), targets(legacyRoot));
+    } finally { firstLegacy.finish(); }
+    const db = new Database(storePath);
+    try {
+      const row = db.query<{ snapshot: string }, [string]>("SELECT snapshot FROM allocations WHERE project_id = ?").get(firstLegacy.projectId)!;
+      const parsed = JSON.parse(row.snapshot) as Record<string, unknown>;
+      delete parsed.rootBirthtimeNs;
+      db.query("UPDATE allocations SET snapshot = ? WHERE project_id = ?").run(JSON.stringify(parsed), firstLegacy.projectId);
+    } finally { db.close(); }
+    const legacySt = fs.statSync(legacyRoot, { bigint: true });
+    rewriteStoredDevice(String(legacySt.dev), String(legacySt.dev + 45n), firstLegacy.projectId);
+
+    const legacyPattern = new RegExp(`ROOT_CONFLICT.*no recorded snapshot file remains on disk and this older record has no stored directory birth time.*only reserved ports and names.*attach that disk first.*silo release ${firstLegacy.projectId}`, "s");
+    expect(() => ProjectOperation.inspect(legacyRoot, storePath)).toThrow(legacyPattern);
+    await expect(open(legacyRoot)).rejects.toThrow(legacyPattern);
+  });
+
+  test("V5: twin volumes with identical path, inode and silo.toml bytes but no snapshot refuse the second volume (both new and 1.4.5 records)", async () => {
     for (const legacy of [false, true]) {
-      const root = project(`no-snap-${legacy ? "legacy" : "new"}`);
-      const first = await open(root);
+      const vol1 = project(`twin-v1-${legacy ? "145" : "new"}`);
+      await Bun.sleep(5);
+      const vol2 = project(`twin-v2-${legacy ? "145" : "new"}`);
+      writeFileSync(path.join(vol2, "silo.toml"), readFileSync(path.join(vol1, "silo.toml")));
+
+      const first = await open(vol1);
       try {
-        const snap = allocation(root, `ns-${legacy ? "l" : "n"}`, legacy ? 4103 : 4104);
+        const snap = allocation(vol1, `twin-${legacy ? "145" : "new"}`, legacy ? 4109 : 4105);
         snap.state.createdAt = new Date().toISOString();
-        await first.allocate(snap, claims(snap.state.name, snap.state.ports.APP_PORT!), targets(root));
+        await first.allocate(snap, claims(snap.state.name, snap.state.ports.APP_PORT!), targets(vol1));
       } finally { first.finish(); }
 
       if (legacy) {
@@ -1209,69 +1271,27 @@ describe("volume device-number recovery (#108)", () => {
         } finally { db.close(); }
       }
 
-      // Replace silo.toml (new inode and new bytes)
-      rmSync(path.join(root, "silo.toml"));
-      writeFileSync(path.join(root, "silo.toml"), 'version = 1\n[ports]\nAPP_PORT = 4199\n');
+      const v1Real = fs.realpathSync(vol1);
+      const v1St = fs.statSync(v1Real, { bigint: true });
+      const v2St = fs.statSync(vol2, { bigint: true });
+      expect(v2St.birthtimeNs).not.toBe(v1St.birthtimeNs);
+      renameSync(vol1, `${vol1}-detached`);
+      renameSync(vol2, vol1);
 
-      const st = fs.statSync(root, { bigint: true });
-      rewriteStoredDevice(String(st.dev), String(st.dev + 44n), first.projectId);
-
-      // When birthtimeNs is 0n and no snapshot exists, fail closed
       const realStatSync = fs.statSync;
-      const zeroBirth = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+      const twinStat = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
         const res = realStatSync(p, opts as Parameters<typeof fs.statSync>[1]);
-        if (String(p) === fs.realpathSync(root) && typeof res === "object" && "birthtimeNs" in res) {
-          return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { birthtimeNs: 0n });
+        if (String(p) === v1Real && typeof res === "object" && "ino" in res) {
+          return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: v1St.dev + 91n, ino: v1St.ino });
         }
         return res;
       }) as typeof fs.statSync);
       try {
-        expect(() => ProjectOperation.inspect(root, storePath)).toThrow(/no directory birth time/);
-      } finally { zeroBirth.mockRestore(); }
-
-      expect(ProjectOperation.inspect(root, storePath)?.projectId).toBe(first.projectId);
-      const recovered = await open(root);
-      try {
-        await retire(recovered);
-        expect(ProjectOperation.inspect(root, storePath)).toBeNull();
-      } finally { recovered.finish(); }
+        const expected = legacy ? /ROOT_CONFLICT.*no stored directory birth time/s : /ROOT_CONFLICT.*birth time does not match/s;
+        expect(() => ProjectOperation.inspect(vol1, storePath)).toThrow(expected);
+        await expect(open(vol1)).rejects.toThrow(expected);
+      } finally { twinStat.mockRestore(); }
     }
-  });
-
-  test("V5: twin volumes with identical path, inode and silo.toml bytes but no snapshot refuse the second volume", async () => {
-    const vol1 = project("twin-v1");
-    await Bun.sleep(5);
-    const vol2 = project("twin-v2");
-    // Ensure identical silo.toml bytes
-    writeFileSync(path.join(vol2, "silo.toml"), readFileSync(path.join(vol1, "silo.toml")));
-
-    const first = await open(vol1);
-    try {
-      const snap = allocation(vol1, "twin", 4105);
-      snap.state.createdAt = new Date().toISOString();
-      await first.allocate(snap, claims("twin", 4105), targets(vol1));
-    } finally { first.finish(); }
-
-    // Swap vol2 into vol1's path (simulating mounting twin volume at same path) and spy its inode to match vol1's inode on a new dev
-    const v1Real = fs.realpathSync(vol1);
-    const v1St = fs.statSync(v1Real, { bigint: true });
-    const v2St = fs.statSync(vol2, { bigint: true });
-    expect(v2St.birthtimeNs).not.toBe(v1St.birthtimeNs);
-    renameSync(vol1, `${vol1}-detached`);
-    renameSync(vol2, vol1);
-
-    const realStatSync = fs.statSync;
-    const twinStat = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
-      const res = realStatSync(p, opts as Parameters<typeof fs.statSync>[1]);
-      if (String(p) === v1Real && typeof res === "object" && "ino" in res) {
-        return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: v1St.dev + 91n, ino: v1St.ino });
-      }
-      return res;
-    }) as typeof fs.statSync);
-    try {
-      expect(() => ProjectOperation.inspect(vol1, storePath)).toThrow(/ROOT_CONFLICT.*birth time does not match/s);
-      await expect(open(vol1)).rejects.toThrow("ROOT_CONFLICT");
-    } finally { twinStat.mockRestore(); }
   });
 
   test("V3 & Finding 2: edited .localnet.env across device change recovers once original bytes are restored, and sinks refresh claims", async () => {
@@ -1448,29 +1468,196 @@ describe("volume device-number recovery (#108)", () => {
       recovered.retire(proof);
     } finally { recovered.finish(); }
 
-    // Unprovable peer collision emits dedicated peer-collision message
-    const a = project("peer-a");
-    const b = project("peer-b");
-    const opA = await open(a);
+    // Previously this asserted that A was refused when deleted peer B held A's new physical_root.
+    // Per specialist finding 1, A has its own proven record and must never wait on an unprovable
+    // peer: B is parked on a unique stale placeholder device keeping its inode, ports and names,
+    // while a brand-new project (no existing row) colliding with an unmounted or busy peer refuses.
+    const peerForms = ["missing", "recloned", "unprovable", "busy", "file-at-path", "file-target-only"] as const;
+    for (const [idx, form] of peerForms.entries()) {
+      const a = project(`proven-a-${form}`);
+      const b = project(`peer-b-${form}`);
+      const portA = 4200 + idx * 2;
+      const portB = 4201 + idx * 2;
+      const opA = await open(a);
+      try {
+        await opA.allocate(allocation(a, `pa-${idx}`, portA), claims(`pa-${idx}`, portA), targets(a));
+        writeEnvAndLockfile(opA);
+      } finally { opA.finish(); }
+      const opB = await open(b);
+      try {
+        await opB.allocate(allocation(b, `pb-${idx}`, portB), claims(`pb-${idx}`, portB), targets(b));
+        writeEnvAndLockfile(opB);
+      } finally { opB.finish(); }
+
+      const aSt = fs.statSync(a, { bigint: true });
+      const bSt = fs.statSync(b, { bigint: true });
+      const fakeDevA = String(aSt.dev + BigInt(100 + idx));
+      rewriteStoredDevice(String(aSt.dev), fakeDevA, opA.projectId);
+
+      // Put B's stale record onto A's live device/inode (or only A's file-target key for the second route)
+      const dbP = new Database(storePath);
+      try {
+        if (form === "file-target-only") {
+          const bEnv = dbP.query<{ receipt: string }, [string]>("SELECT receipt FROM files WHERE project_id = ? AND role = 'env'").get(opB.projectId)!;
+          const r = JSON.parse(bEnv.receipt) as FileReceipt;
+          const oldKey = r.target.key;
+          const collidingKey = `${aSt.dev}/${aSt.ino}/.localnet.env`;
+          r.target.parentDevice = String(aSt.dev);
+          r.target.parentInode = String(aSt.ino);
+          r.target.key = collidingKey;
+          dbP.query("UPDATE files SET receipt = ? WHERE project_id = ? AND role = 'env'").run(JSON.stringify(r), opB.projectId);
+          dbP.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ?").run(collidingKey, oldKey, opB.projectId);
+        } else {
+          dbP.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${aSt.dev}/${aSt.ino}`, opB.projectId);
+        }
+        if (form === "busy") {
+          dbP.query("UPDATE projects SET operation_token = 'stale-busy', operation_pid = ? WHERE id = ?").run(process.pid, opB.projectId);
+        }
+      } finally { dbP.close(); }
+
+      const bSaved = `${b}-unmounted`;
+      if (form === "missing" || form === "file-target-only") {
+        renameSync(b, bSaved);
+      } else if (form === "recloned") {
+        rmSync(b, { recursive: true });
+        mkdirSync(b, { recursive: true });
+        writeFileSync(path.join(b, "silo.toml"), 'version = 1\n[ports]\nAPP_PORT = 4299\n');
+      } else if (form === "unprovable") {
+        rmSync(path.join(b, ".localnet.env"));
+        rmSync(path.join(b, ".silo.lock"));
+      } else if (form === "file-at-path") {
+        rmSync(b, { recursive: true });
+        writeFileSync(b, "now a regular file\n");
+      }
+
+      // A always succeeds without being blocked by B
+      const aRec = await open(a);
+      try {
+        aRec.file("env").verify();
+        aRec.file("lock").verify();
+        const proofA = await aRec.prepareRetirement();
+        aRec.file("env").remove();
+        aRec.file("lock").remove();
+        aRec.retire(proofA);
+      } finally { aRec.finish(); }
+
+      // B kept its ports/names and moved onto a stale: placeholder device
+      const dbCheck = new Database(storePath, { readonly: true });
+      try {
+        const bRow = dbCheck.query<{ physical_root: string; operation_token: string | null }, [string]>("SELECT physical_root, operation_token FROM projects WHERE id = ?").get(opB.projectId)!;
+        if (form !== "file-target-only") {
+          expect(bRow.physical_root).toMatch(new RegExp(`^stale:${opB.projectId}:.*/${aSt.ino}$`));
+        }
+        if (form === "busy") expect(bRow.operation_token).toBe("stale-busy");
+        const bPort = dbCheck.query<{ resource: string }, [string]>("SELECT resource FROM claims WHERE domain = 'host-port' AND project_id = ?").get(opB.projectId)?.resource;
+        expect(bPort).toBe(String(portB));
+      } finally { dbCheck.close(); }
+
+      // For the unmounted disk case, restore B's original inode and verify B recovers cleanly when it returns
+      if (form === "missing") {
+        renameSync(bSaved, b);
+        const dbFixIno = new Database(storePath);
+        try {
+          dbFixIno.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`stale:${opB.projectId}:${aSt.dev}/${bSt.ino}`, opB.projectId);
+        } finally { dbFixIno.close(); }
+        const bBack = await open(b);
+        try {
+          bBack.file("env").verify();
+          bBack.file("lock").verify();
+          const proofB = await bBack.prepareRetirement();
+          bBack.file("env").remove();
+          bBack.file("lock").remove();
+          bBack.retire(proofB);
+        } finally { bBack.finish(); }
+      }
+    }
+
+    // A brand-new project (creating) colliding with an unmounted or busy peer STILL refuses with Finding 3 texts
+    const unmounted = project("creating-unmounted");
+    const opU = await open(unmounted);
     try {
-      await opA.allocate(allocation(a, "peer-a", 4121), claims("peer-a", 4121), targets(a));
-      writeEnvAndLockfile(opA);
-    } finally { opA.finish(); }
-    const opB = await open(b);
+      await opU.allocate(allocation(unmounted, "unm", 4250), claims("unm", 4250), targets(unmounted));
+      writeEnvAndLockfile(opU);
+    } finally { opU.finish(); }
+    const newcomer1 = project("newcomer-unmounted");
+    const n1St = fs.statSync(newcomer1, { bigint: true });
+    renameSync(unmounted, `${unmounted}-unmounted`);
+    const dbN = new Database(storePath);
     try {
-      await opB.allocate(allocation(b, "peer-b", 4122), claims("peer-b", 4122), targets(b));
-      writeEnvAndLockfile(opB);
-    } finally { opB.finish(); }
-    const aSt = fs.statSync(a, { bigint: true });
-    // Put B's stored physical_root onto A's real physical_root, put A onto a stale device, and delete B's directory so B cannot be proved
-    rmSync(b, { recursive: true });
-    const db3 = new Database(storePath);
+      dbN.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${n1St.dev}/${n1St.ino}`, opU.projectId);
+    } finally { dbN.close(); }
+    await expect(open(newcomer1)).rejects.toThrow(/separate disk that is not mounted.*attach that disk first/s);
+
+    const busyPeer = project("creating-busy");
+    const opBusy = await open(busyPeer);
     try {
-      db3.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${aSt.dev + 19n}/${aSt.ino}`, opA.projectId);
-      db3.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${aSt.dev}/${aSt.ino}`, opB.projectId);
-    } finally { db3.close(); }
-    await expect(open(a)).rejects.toThrow(new RegExp(`cannot claim device/inode ${aSt.dev}/${aSt.ino} because project ${opB.projectId}.*its recorded directory is missing.*permanently gives up`, "s"));
+      await opBusy.allocate(allocation(busyPeer, "busy-p", 4251), claims("busy-p", 4251), targets(busyPeer));
+      writeEnvAndLockfile(opBusy);
+    } finally { opBusy.finish(); }
+    const newcomer2 = project("newcomer-busy");
+    const n2St = fs.statSync(newcomer2, { bigint: true });
+    const dbBusy = new Database(storePath);
+    try {
+      dbBusy.query("UPDATE projects SET physical_root = ?, operation_token = 'live-op', operation_pid = ? WHERE id = ?")
+        .run(`${n2St.dev}/${n2St.ino}`, process.pid, opBusy.projectId);
+    } finally { dbBusy.close(); }
+    await expect(open(newcomer2)).rejects.toThrow(/active or unrecovered operation.*Wait for that operation to finish.*retry/s);
   });
+
+  test("Note: nested mountpoint snapshot cannot prove a replaced root", async () => {
+    const root = project("nested-mount");
+    const first = await open(root);
+    try {
+      await first.allocate(allocation(root, "nested-mount", 4260), claims("nested-mount", 4260), [
+        ...targets(root).filter(t => t.role !== "env"),
+        { role: "env", target: prepareFileTarget(root, "mnt/out.env", "env") },
+      ]);
+      writeEnvAndLockfile(first);
+    } finally { first.finish(); }
+    // Delete root-level .silo.lock so only mnt/out.env remains on disk, then simulate mnt/ being on another device than root
+    rmSync(path.join(root, ".silo.lock"));
+    const rootReal = fs.realpathSync(root);
+    const mntReal = fs.realpathSync(path.join(root, "mnt"));
+    const rootSt = fs.statSync(rootReal, { bigint: true });
+    rewriteStoredDevice(String(rootSt.dev), String(rootSt.dev + 77n), first.projectId);
+
+    const realStatSync = fs.statSync;
+    const realLstatSync = fs.lstatSync;
+    const nestedDev = rootSt.dev + 555n;
+    const mapNested = (p: fs.PathLike, res: unknown): unknown => {
+      if (!res || typeof res !== "object" || !("dev" in res)) return res;
+      const s = String(p);
+      if (s === mntReal || s.startsWith(`${mntReal}${path.sep}`)) {
+        return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: nestedDev });
+      }
+      return res;
+    };
+    const s1 = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => mapNested(p, realStatSync(p, opts as Parameters<typeof fs.statSync>[1]))) as typeof fs.statSync);
+    const s2 = spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => mapNested(p, realLstatSync(p, opts as Parameters<typeof fs.lstatSync>[1]))) as typeof fs.lstatSync);
+    try {
+      expect(() => ProjectOperation.inspect(root, storePath)).toThrow("ROOT_CONFLICT");
+      await expect(open(root)).rejects.toThrow("ROOT_CONFLICT");
+    } finally { s1.mockRestore(); s2.mockRestore(); }
+  });
+
+  test("Note: busy store maps SQLITE_BUSY to LEASE_STORE_UNAVAILABLE across prune, release and SlotQueue", async () => {
+    const root = project("busy-map");
+    const first = await open(root);
+    try {
+      await first.allocate(allocation(root, "busy-map", 4261), claims("busy-map", 4261), targets(root));
+    } finally { first.finish(); }
+    const queue = new SlotQueue(storePath);
+    expect(queue.runs()).toEqual([]);
+
+    const holder = new Database(storePath);
+    try {
+      holder.exec("BEGIN IMMEDIATE");
+      expect(() => ProjectOperation.prune(storePath)).toThrow("LEASE_STORE_UNAVAILABLE");
+      await expect(ProjectOperation.release(first.projectId, storePath)).rejects.toThrow("LEASE_STORE_UNAVAILABLE");
+      expect(() => queue.runs()).toThrow("LEASE_STORE_UNAVAILABLE");
+      holder.exec("ROLLBACK");
+    } finally { holder.close(); }
+  }, 25_000);
 
   test("V7: aborted refresh transaction rolls back atomically so root, receipts and claims stay consistent", async () => {
     const root = project("atomic-rollback");
@@ -1489,11 +1676,12 @@ describe("volume device-number recovery (#108)", () => {
     const st = fs.statSync(root, { bigint: true });
     const oldDev = String(st.dev + 71n);
     rewriteStoredDevice(String(st.dev), oldDev, first.projectId);
-    // Inject a live-held colliding file-target claim for root's target key on opPeer so refresh aborts midway after projects.physical_root update
+    // Give opPeer a genuine live sink pointing at root/.localnet.env (same live physical parent) so refresh aborts mid-transaction on PATH_CONFLICT
     const collidingKey = `${st.dev}/${st.ino}/.localnet.env`;
     const db = new Database(storePath);
     try {
-      db.query("UPDATE projects SET operation_token = 'live-peer', operation_pid = ? WHERE id = ?").run(process.pid, opPeer.projectId);
+      db.query("INSERT INTO sinks (project_id, generation, target_key, receipt) VALUES (?, 1, ?, ?)")
+        .run(opPeer.projectId, collidingKey, JSON.stringify({ target: prepareFileTarget(root, ".localnet.env", "sink"), state: "append-uncertain", operation: "live" }));
       db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, 1, 0)")
         .run(collidingKey, opPeer.projectId);
     } finally { db.close(); }
@@ -1509,11 +1697,11 @@ describe("volume device-number recovery (#108)", () => {
       expect(afterDb.query("SELECT role, receipt FROM files WHERE project_id = ? ORDER BY role").all(first.projectId)).toEqual(beforeFiles);
     } finally { afterDb.close(); }
 
-    // Clear the conflicting peer claim and verify the next open recovers cleanly
+    // Clear the conflicting live sink claim and verify the next open recovers cleanly
     const cleanDb = new Database(storePath);
     try {
+      cleanDb.query("DELETE FROM sinks WHERE project_id = ? AND target_key = ?").run(opPeer.projectId, collidingKey);
       cleanDb.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ?").run(collidingKey, opPeer.projectId);
-      cleanDb.query("UPDATE projects SET operation_token = NULL, operation_pid = NULL WHERE id = ?").run(opPeer.projectId);
     } finally { cleanDb.close(); }
     const recovered = await open(root);
     try {

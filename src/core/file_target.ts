@@ -97,9 +97,13 @@ export const prepareFileTarget = (basePath: string, relativePath: string, role: 
   };
 };
 
+export const stalePlaceholderDevice = (projectId: string, oldDevice: string): string =>
+  oldDevice.startsWith("stale:") ? oldDevice : `stale:${projectId}:${oldDevice}`;
+
 export const parsePhysicalId = (identity: string): { device: string; inode: string } | null => {
   const parts = identity.split("/");
-  if (parts.length !== 2 || !/^\d+$/.test(parts[0]!) || !/^\d+$/.test(parts[1]!)) return null;
+  if (parts.length !== 2 || !/^\d+$/.test(parts[1]!)) return null;
+  if (!/^\d+$/.test(parts[0]!) && !/^stale:[^/]+$/.test(parts[0]!)) return null;
   return { device: parts[0]!, inode: parts[1]! };
 };
 
