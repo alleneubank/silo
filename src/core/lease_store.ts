@@ -461,9 +461,8 @@ const discardProject = (db: Database, projectId: string): void => {
   db.query("DELETE FROM projects WHERE id = ?").run(projectId);
 };
 
-type RefreshPlan = { row: ProjectRow; newPhysical: string };
-type FileTargetUpdate = { projectId: string; generation: number; role: string; oldKey: string; newKey: string; receipt: FileReceipt };
-type SinkTargetUpdate = { projectId: string; generation: number; oldKey: string; newKey: string; receipt: string };
+type FileTargetUpdate = { role: string; oldKey: string; newKey: string; receipt: FileReceipt; target: FileTarget };
+type SinkTargetUpdate = { oldKey: string; newKey: string; receipt: string; target: FileTarget };
 
 const rebindFileReceipt = (receipt: FileReceipt, refreshed: { target: FileTarget; oldDevice: string; newDevice: string }): FileReceipt => ({
   ...receipt,
@@ -487,47 +486,6 @@ const tryRootIdentity = (root: string): { ok: true; identity: RootIdentity } | {
 const peerDeviceBusy = (peer: ProjectRow): boolean =>
   peer.operation_token !== null && (peer.operation_pid === null || !processAbsent(peer.operation_pid));
 
-const inspectPeerForRefresh = (db: Database, requesterCanonical: string, wantPhysical: string, occupant: ProjectRow, creating: boolean):
-  | { kind: "discard" }
-  | { kind: "refresh"; newPhysical: string }
-  | { kind: "park"; oldDevice: string; newPhysical: string } => {
-  const parkOrThrow = (throwForCreating: () => SiloError): { kind: "park"; oldDevice: string; newPhysical: string } => {
-    if (creating) throw throwForCreating();
-    const parsed = parsePhysicalId(occupant.physical_root);
-    assert(parsed !== null, "Active project physical_root must parse");
-    const placeholder = stalePlaceholderDevice(occupant.id, parsed.device);
-    return { kind: "park", oldDevice: parsed.device, newPhysical: `${placeholder}/${parsed.inode}` };
-  };
-
-  const probe = tryRootIdentity(occupant.root);
-  if (!probe.ok) {
-    if (unallocatedAndUnlocked(occupant)) return { kind: "discard" };
-    if (probe.missing) return parkOrThrow(() => differentPathConflict(requesterCanonical, occupant));
-    return parkOrThrow(() => unprovablePeerConflict(requesterCanonical, wantPhysical, occupant, probe.reason));
-  }
-  const occIdentity = probe.identity;
-  if (occIdentity.canonical !== occupant.root) {
-    if (unallocatedAndUnlocked(occupant)) return { kind: "discard" };
-    return parkOrThrow(() => unprovablePeerConflict(requesterCanonical, wantPhysical, occupant, "its recorded path now resolves elsewhere"));
-  }
-  if (occIdentity.physical === occupant.physical_root) {
-    throw differentPathConflict(requesterCanonical, occupant);
-  }
-  if (unallocatedAndUnlocked(occupant)) return { kind: "discard" };
-  if (peerDeviceBusy(occupant)) {
-    return parkOrThrow(() => busyPeerConflict(requesterCanonical, wantPhysical, occupant));
-  }
-  const parsed = parsePhysicalId(occupant.physical_root);
-  if (!parsed || parsed.inode !== occIdentity.inode) {
-    return parkOrThrow(() => unprovablePeerConflict(requesterCanonical, wantPhysical, occupant, "its directory inode differs"));
-  }
-  if (occupant.generation > 0) {
-    const proof = verifyRootContinuity(db, occupant, occIdentity);
-    if (!proof.ok) return parkOrThrow(() => unprovablePeerConflict(requesterCanonical, wantPhysical, occupant, proof.observation));
-  }
-  return { kind: "refresh", newPhysical: occIdentity.physical };
-};
-
 const rebindTargetToDevice = (target: FileTarget, oldDevice: string, newDevice: string): FileTarget | null => {
   if (target.parentDevice !== oldDevice) return null;
   const prefix = `${oldDevice}/${target.parentInode}/`;
@@ -536,29 +494,19 @@ const rebindTargetToDevice = (target: FileTarget, oldDevice: string, newDevice: 
   return { ...target, parentDevice: newDevice, key: `${newDevice}/${target.parentInode}/${leaf}` };
 };
 
-const collectTargetUpdates = (db: Database, project: Pick<ProjectRow, "id" | "generation">, parkedDevices?: ReadonlyMap<string, string>): { files: FileTargetUpdate[]; sinks: SinkTargetUpdate[] } => {
+const collectTargetUpdates = (db: Database, project: Pick<ProjectRow, "id" | "generation">): { files: FileTargetUpdate[]; sinks: SinkTargetUpdate[] } => {
   if (project.generation === 0) return { files: [], sinks: [] };
-  const resolveTarget = (target: FileTarget): { target: FileTarget; oldDevice: string; newDevice: string } | null => {
-    const parked = parkedDevices?.get(target.parentDevice);
-    if (parked !== undefined) {
-      const next = rebindTargetToDevice(target, target.parentDevice, parked);
-      return next ? { target: next, oldDevice: target.parentDevice, newDevice: parked } : null;
-    }
-    if (parkedDevices !== undefined) return null;
-    return refreshTargetDevice(target);
-  };
   const files: FileTargetUpdate[] = [];
   const fileRows = db.query<{ role: string; receipt: string }, [string, number]>(
     "SELECT role, receipt FROM files WHERE project_id = ? AND generation = ?",
   ).all(project.id, project.generation);
   for (const row of fileRows) {
     const parsed = FileReceiptSchema.parse(JSON.parse(row.receipt));
-    const refreshed = resolveTarget(parsed.target);
+    const refreshed = refreshTargetDevice(parsed.target);
     if (!refreshed) continue;
     files.push({
-      projectId: project.id, generation: project.generation, role: row.role,
-      oldKey: parsed.target.key, newKey: refreshed.target.key,
-      receipt: rebindFileReceipt(parsed, refreshed),
+      role: row.role, oldKey: parsed.target.key, newKey: refreshed.target.key,
+      receipt: rebindFileReceipt(parsed, refreshed), target: refreshed.target,
     });
   }
   const sinks: SinkTargetUpdate[] = [];
@@ -568,167 +516,116 @@ const collectTargetUpdates = (db: Database, project: Pick<ProjectRow, "id" | "ge
   for (const row of sinkRows) {
     const parsed = JSON.parse(row.receipt) as Record<string, unknown>;
     const target = FileTargetSchema.parse(parsed.target);
-    const refreshed = resolveTarget(target);
+    const refreshed = refreshTargetDevice(target);
     if (!refreshed) continue;
     sinks.push({
-      projectId: project.id, generation: project.generation,
       oldKey: row.target_key, newKey: refreshed.target.key,
-      receipt: JSON.stringify({ ...parsed, target: refreshed.target }),
+      receipt: JSON.stringify({ ...parsed, target: refreshed.target }), target: refreshed.target,
     });
   }
   return { files, sinks };
 };
 
-const peerHoldsLiveTargetKey = (db: Database, peer: ProjectRow, key: string): boolean => {
-  if (peer.generation === 0) return false;
-  const targets: FileTarget[] = [
-    ...db.query<JsonRow, [string, number]>("SELECT receipt FROM files WHERE project_id = ? AND generation = ?").all(peer.id, peer.generation)
-      .map(r => FileReceiptSchema.parse(JSON.parse(r.receipt)).target),
-    ...db.query<JsonRow, [string, number]>("SELECT receipt FROM sinks WHERE project_id = ? AND generation = ?").all(peer.id, peer.generation)
-      .map(r => FileTargetSchema.parse((JSON.parse(r.receipt) as Record<string, unknown>).target)),
-  ];
-  const matching = targets.find(t => t.key === key);
-  if (!matching) return false;
-  const stat = literalParentStat(matching);
-  return stat !== null && String(stat.dev) === matching.parentDevice && String(stat.ino) === matching.parentInode;
+/**
+ * Parks one stale project's physical_root onto its unique `stale:<id>:<dev>`
+ * placeholder without reading the peer's disk. Keeps its inode, ports, names,
+ * resources, and operation token intact.
+ */
+const parkPeerRoot = (db: Database, peer: ProjectRow): void => {
+  const parsed = parsePhysicalId(peer.physical_root);
+  assert(parsed !== null, "Active project physical_root must parse");
+  const placeholder = stalePlaceholderDevice(peer.id, parsed.device);
+  db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${placeholder}/${parsed.inode}`, peer.id);
 };
 
 /**
- * Atomically refreshes st_dev across projects, files, sinks and file-target
- * claims, resolving chains/swaps of provably stale peers in one transaction.
- * When the requester already has its own proven record (!creating), an
- * unprovable or busy peer holding a stale device is parked on a unique
- * `stale:<id>:<dev>` placeholder (keeping its inode, ports, names and token)
- * so the proven project is never blocked by another project's state.
+ * Parks one stale file-target claim (and its owning files/sinks row) onto the
+ * holder's unique placeholder without reading the peer's disk. Returns false
+ * when the holder recorded the same canonical parent and folded leaf (a live
+ * PATH_CONFLICT).
  */
-const refreshDevices = (db: Database, requesterCanonical: string, initialPlans: RefreshPlan[], extraTargetProjects: ProjectRow[], blockedPhysicals: string[], creating: boolean): void => {
-  const planned = new Map<string, RefreshPlan>(initialPlans.map(plan => [plan.row.id, plan]));
-  const parkedByProject = new Map<string, Map<string, string>>();
-  const discardIds = new Set<string>();
-  const queue = [...blockedPhysicals];
-  let steps = 0;
+const parkPeerFileTarget = (db: Database, peerId: string, peerGeneration: number, key: string, requesterTarget: FileTarget): boolean => {
+  const requesterLeaf = path.basename(requesterTarget.path).toLowerCase();
+  const samePath = (target: FileTarget): boolean =>
+    target.parent === requesterTarget.parent && path.basename(target.path).toLowerCase() === requesterLeaf;
 
-  const targetProjects = new Map<string, ProjectRow>();
-  const targetQueue: ProjectRow[] = [];
-  const enqueueTarget = (project: ProjectRow): void => {
-    if (targetProjects.has(project.id)) return;
-    targetProjects.set(project.id, project);
-    targetQueue.push(project);
-  };
-  const parkPeerDevice = (peer: ProjectRow, oldDevice: string): void => {
-    const placeholder = stalePlaceholderDevice(peer.id, oldDevice);
-    let devices = parkedByProject.get(peer.id);
-    if (!devices) { devices = new Map<string, string>(); parkedByProject.set(peer.id, devices); }
-    devices.set(oldDevice, placeholder);
-    const parsedRoot = parsePhysicalId(peer.physical_root);
-    if (parsedRoot?.device === oldDevice && !planned.has(peer.id)) {
-      planned.set(peer.id, { row: peer, newPhysical: `${placeholder}/${parsedRoot.inode}` });
-    }
-    enqueueTarget(peer);
-  };
-  const drainPhysicalQueue = (): void => {
-    while (queue.length > 0) {
-      assert(++steps <= MAX_PROJECTS * 2, "Device refresh chain exceeded project bound");
-      const wantPhysical = queue.shift()!;
-      const occupant = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND physical_root = ?").get(wantPhysical);
-      if (!occupant || planned.has(occupant.id) || discardIds.has(occupant.id)) continue;
-      const decision = inspectPeerForRefresh(db, requesterCanonical, wantPhysical, occupant, creating);
-      if (decision.kind === "discard") {
-        discardIds.add(occupant.id);
-      } else if (decision.kind === "park") {
-        planned.set(occupant.id, { row: occupant, newPhysical: decision.newPhysical });
-        parkPeerDevice(occupant, decision.oldDevice);
-      } else {
-        planned.set(occupant.id, { row: occupant, newPhysical: decision.newPhysical });
-        enqueueTarget(occupant);
-        queue.push(decision.newPhysical);
-      }
-    }
-  };
-
-  drainPhysicalQueue();
-  for (const plan of planned.values()) enqueueTarget(plan.row);
-  for (const project of extraTargetProjects) enqueueTarget(project);
-
-  const fileUpdates: FileTargetUpdate[] = [];
-  const sinkUpdates: SinkTargetUpdate[] = [];
-  const checkedTargets = new Set<string>();
-  let targetSteps = 0;
-
-  while (targetQueue.length > 0) {
-    assert(++targetSteps <= MAX_PROJECTS * 2, "Target refresh scan exceeded project bound");
-    const project = targetQueue.shift()!;
-    if (checkedTargets.has(project.id) || discardIds.has(project.id)) continue;
-    checkedTargets.add(project.id);
-    const updates = collectTargetUpdates(db, project, parkedByProject.get(project.id));
-    fileUpdates.push(...updates.files);
-    sinkUpdates.push(...updates.sinks);
-    for (const key of [...updates.files.map(u => u.newKey), ...updates.sinks.map(u => u.newKey)]) {
-      const claimHolder = db.query<{ project_id: string }, [string]>(
-        "SELECT project_id FROM claims WHERE domain = 'file-target' AND resource = ?",
-      ).get(key);
-      if (!claimHolder || targetProjects.has(claimHolder.project_id) || discardIds.has(claimHolder.project_id)) continue;
-      const peer = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE id = ? AND retired = 0").get(claimHolder.project_id);
-      if (!peer) continue;
-      if (peerHoldsLiveTargetKey(db, peer, key)) continue;
-      const keyDevice = key.split("/")[0]!;
-      const probe = tryRootIdentity(peer.root);
-      if (!peerDeviceBusy(peer) && probe.ok && probe.identity.canonical === peer.root && probe.identity.physical !== peer.physical_root) {
-        const decision = inspectPeerForRefresh(db, requesterCanonical, key, peer, creating);
-        if (decision.kind === "discard") {
-          discardIds.add(peer.id);
-        } else if (decision.kind === "park") {
-          parkPeerDevice(peer, keyDevice);
-        } else {
-          planned.set(peer.id, { row: peer, newPhysical: decision.newPhysical });
-          enqueueTarget(peer);
-          queue.push(decision.newPhysical);
-        }
-      } else if (!peerDeviceBusy(peer) && probe.ok && probe.identity.physical === peer.physical_root) {
-        enqueueTarget(peer);
-      } else if (!creating) {
-        parkPeerDevice(peer, keyDevice);
-      }
-    }
-    drainPhysicalQueue();
+  const fileRows = db.query<{ role: string; receipt: string }, [string, number]>(
+    "SELECT role, receipt FROM files WHERE project_id = ? AND generation = ?",
+  ).all(peerId, peerGeneration);
+  for (const row of fileRows) {
+    const parsed = FileReceiptSchema.parse(JSON.parse(row.receipt));
+    if (parsed.target.key !== key) continue;
+    if (samePath(parsed.target)) return false;
+    const placeholder = stalePlaceholderDevice(peerId, parsed.target.parentDevice);
+    const rebound = rebindTargetToDevice(parsed.target, parsed.target.parentDevice, placeholder);
+    assert(rebound !== null, "File target key must match its parentDevice/parentInode prefix");
+    const nextReceipt = rebindFileReceipt(parsed, { target: rebound, oldDevice: parsed.target.parentDevice, newDevice: placeholder });
+    db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(key, peerId, peerGeneration);
+    db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(FileReceiptSchema.parse(nextReceipt)), peerId, peerGeneration, row.role);
+    db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, ?, 0)").run(rebound.key, peerId, peerGeneration);
+    return true;
   }
 
-  for (const id of discardIds) discardProject(db, id);
+  const sinkRows = db.query<{ target_key: string; receipt: string }, [string, number]>(
+    "SELECT target_key, receipt FROM sinks WHERE project_id = ? AND generation = ?",
+  ).all(peerId, peerGeneration);
+  for (const row of sinkRows) {
+    if (row.target_key !== key) continue;
+    const parsed = JSON.parse(row.receipt) as Record<string, unknown>;
+    const target = FileTargetSchema.parse(parsed.target);
+    if (samePath(target)) return false;
+    const placeholder = stalePlaceholderDevice(peerId, target.parentDevice);
+    const rebound = rebindTargetToDevice(target, target.parentDevice, placeholder);
+    assert(rebound !== null, "Sink target key must match its parentDevice/parentInode prefix");
+    db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(key, peerId, peerGeneration);
+    db.query("UPDATE sinks SET target_key = ?, receipt = ? WHERE project_id = ? AND generation = ? AND target_key = ?")
+      .run(rebound.key, JSON.stringify({ ...parsed, target: rebound }), peerId, peerGeneration, key);
+    db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, ?, 0)").run(rebound.key, peerId, peerGeneration);
+    return true;
+  }
+  return false;
+};
 
-  if (planned.size > 0) {
-    for (const plan of planned.values()) {
-      db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`pending:${plan.row.id}`, plan.row.id);
-    }
-    for (const plan of planned.values()) {
-      db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(plan.newPhysical, plan.row.id);
-    }
+/**
+ * Atomically refreshes one proven project's physical_root and file/sink
+ * targets inside the caller's BEGIN IMMEDIATE transaction without reading any
+ * peer's disk. Any peer holding a needed physical_root or distinct-path
+ * file-target key has that one stale entry parked on its own placeholder.
+ */
+const refreshProvenProject = (db: Database, project: ProjectRow, newPhysical: string): void => {
+  if (project.physical_root !== newPhysical) {
+    const occupant = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND physical_root = ?").get(newPhysical);
+    if (occupant && occupant.id !== project.id) parkPeerRoot(db, occupant);
+    db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(newPhysical, project.id);
   }
 
-  if (fileUpdates.length > 0 || sinkUpdates.length > 0) {
-    const insertFileTargetClaim = (key: string, projectId: string, generation: number): void => {
-      const conflict = db.query<{ root: string }, [string]>(
-        "SELECT projects.root FROM claims JOIN projects ON projects.id = claims.project_id WHERE claims.domain = 'file-target' AND claims.resource = ?",
-      ).get(key);
-      if (conflict) {
-        throw new SiloError(`PATH_CONFLICT: file-target/${key} belongs to ${conflict.root}; choose another name or output.`, "PATH_CONFLICT", { details: { owner: conflict.root, resource: { domain: "file-target", resource: key } } });
-      }
-      db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, ?, 0)").run(key, projectId, generation);
-    };
-    for (const u of fileUpdates) {
-      db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(u.oldKey, u.projectId, u.generation);
+  const { files: fileUpdates, sinks: sinkUpdates } = collectTargetUpdates(db, project);
+  if (fileUpdates.length === 0 && sinkUpdates.length === 0) return;
+
+  const claimTarget = (key: string, target: FileTarget): void => {
+    const holder = db.query<{ project_id: string; generation: number; root: string }, [string]>(
+      "SELECT claims.project_id, claims.generation, projects.root FROM claims JOIN projects ON projects.id = claims.project_id WHERE claims.domain = 'file-target' AND claims.resource = ?",
+    ).get(key);
+    if (holder && (holder.project_id === project.id || !parkPeerFileTarget(db, holder.project_id, holder.generation, key, target))) {
+      throw new SiloError(`PATH_CONFLICT: file-target/${key} belongs to ${holder.root}; choose another name or output.`, "PATH_CONFLICT", { details: { owner: holder.root, resource: { domain: "file-target", resource: key } } });
     }
-    for (const u of sinkUpdates) {
-      db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(u.oldKey, u.projectId, u.generation);
-      db.query("DELETE FROM sinks WHERE project_id = ? AND generation = ? AND target_key = ?").run(u.projectId, u.generation, u.oldKey);
-    }
-    for (const u of fileUpdates) {
-      db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(FileReceiptSchema.parse(u.receipt)), u.projectId, u.generation, u.role);
-      insertFileTargetClaim(u.newKey, u.projectId, u.generation);
-    }
-    for (const u of sinkUpdates) {
-      db.query("INSERT INTO sinks (project_id, generation, target_key, receipt) VALUES (?, ?, ?, ?)").run(u.projectId, u.generation, u.newKey, u.receipt);
-      insertFileTargetClaim(u.newKey, u.projectId, u.generation);
-    }
+    db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, ?, 0)").run(key, project.id, project.generation);
+  };
+
+  for (const u of fileUpdates) {
+    db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(u.oldKey, project.id, project.generation);
+  }
+  for (const u of sinkUpdates) {
+    db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(u.oldKey, project.id, project.generation);
+    db.query("DELETE FROM sinks WHERE project_id = ? AND generation = ? AND target_key = ?").run(project.id, project.generation, u.oldKey);
+  }
+  for (const u of fileUpdates) {
+    db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(FileReceiptSchema.parse(u.receipt)), project.id, project.generation, u.role);
+    claimTarget(u.newKey, u.target);
+  }
+  for (const u of sinkUpdates) {
+    db.query("INSERT INTO sinks (project_id, generation, target_key, receipt) VALUES (?, ?, ?, ?)").run(project.id, project.generation, u.newKey, u.receipt);
+    claimTarget(u.newKey, u.target);
   }
 };
 
@@ -739,8 +636,37 @@ const clearRootConflicts = (db: Database, root: RootIdentity): void => {
     if (!unallocatedAndUnlocked(row)) throw differentPathConflict(root.canonical, row);
     discardProject(db, row.id);
   }
-  // Resolve any occupant of root.physical (discard stale/missing idle rows, or refresh provably stale peers).
-  refreshDevices(db, root.canonical, [], [], [root.physical], true);
+  const occupant = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND physical_root = ?").get(root.physical);
+  if (!occupant) return;
+
+  const probe = tryRootIdentity(occupant.root);
+  if (!probe.ok) {
+    if (unallocatedAndUnlocked(occupant)) { discardProject(db, occupant.id); return; }
+    throw probe.missing ? differentPathConflict(root.canonical, occupant) : unprovablePeerConflict(root.canonical, root.physical, occupant, probe.reason);
+  }
+  if (probe.identity.canonical !== occupant.root) {
+    if (unallocatedAndUnlocked(occupant)) { discardProject(db, occupant.id); return; }
+    throw unprovablePeerConflict(root.canonical, root.physical, occupant, "its recorded path now resolves elsewhere");
+  }
+  if (probe.identity.physical === occupant.physical_root) {
+    throw differentPathConflict(root.canonical, occupant);
+  }
+  if (unallocatedAndUnlocked(occupant)) { discardProject(db, occupant.id); return; }
+  if (peerDeviceBusy(occupant)) throw busyPeerConflict(root.canonical, root.physical, occupant);
+  const parsed = parsePhysicalId(occupant.physical_root);
+  if (!parsed || parsed.inode !== probe.identity.inode) {
+    throw unprovablePeerConflict(root.canonical, root.physical, occupant, "its directory inode differs");
+  }
+  if (occupant.generation > 0) {
+    let proof: ContinuityResult;
+    try { proof = verifyRootContinuity(db, occupant, probe.identity); }
+    catch (error) {
+      const code = error instanceof Error && "code" in error ? String(error.code) : "unreadable";
+      throw unprovablePeerConflict(root.canonical, root.physical, occupant, `its recorded files could not be read (${code})`);
+    }
+    if (!proof.ok) throw unprovablePeerConflict(root.canonical, root.physical, occupant, proof.observation);
+  }
+  refreshProvenProject(db, occupant, probe.identity.physical);
 };
 
 const readAllocation = (db: Database, project: ProjectRow): { allocation: Allocation; phase: LifecyclePhase; problem: string | null } | null => {
@@ -854,9 +780,7 @@ export class ProjectOperation {
         if (!operationAvailable(row, options.recover === true)) {
           throw new SiloError(`BUSY: project ${row.root} has operation ${row.operation_token} (pid ${row.operation_pid}). Use status; recover through down only after its owner is absent.`, "BUSY");
         }
-        const initialPlans: RefreshPlan[] = row.physical_root !== identity.physical ? [{ row, newPhysical: identity.physical }] : [];
-        const blocked = initialPlans.length > 0 ? [identity.physical] : [];
-        refreshDevices(db, identity.canonical, initialPlans, [row], blocked, false);
+        refreshProvenProject(db, row, identity.physical);
         row = { ...row, physical_root: identity.physical };
         takeOperation(db, row.id, token);
         return { ...row, operation_token: token, operation_pid: process.pid };

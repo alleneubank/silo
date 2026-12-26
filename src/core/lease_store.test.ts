@@ -1709,4 +1709,183 @@ describe("volume device-number recovery (#108)", () => {
       recovered.file("lock").verify();
     } finally { recovered.finish(); }
   });
+
+  test("Spec2-1a: exchanged devices with nested output recreated in peer (before and after peer root refresh) never block proven project", async () => {
+    for (const refreshPeerFirst of [false, true]) {
+      const rootP = project(`nest-p-${refreshPeerFirst ? "after" : "before"}`);
+      const rootQ = project(`nest-q-${refreshPeerFirst ? "after" : "before"}`);
+      const pReal = fs.realpathSync(rootP);
+      const qReal = fs.realpathSync(rootQ);
+      const pCfgDir = path.join(pReal, "config");
+      const qCfgDir = path.join(qReal, "config");
+      mkdirSync(pCfgDir, { recursive: true });
+      mkdirSync(qCfgDir, { recursive: true });
+
+      const realStatSync = fs.statSync;
+      const realLstatSync = fs.lstatSync;
+      let swapped = false;
+      let qCfgRecreated = false;
+      const mapStat = (p: fs.PathLike, res: unknown): unknown => {
+        if (!res || typeof res !== "object" || !("dev" in res) || !("ino" in res)) return res;
+        const s = String(p);
+        const isP = s === pReal || s.startsWith(`${pReal}${path.sep}`);
+        const isQ = s === qReal || s.startsWith(`${qReal}${path.sep}`);
+        if (!isP && !isQ) return res;
+        const dev = isP ? (swapped ? 20002n : 20001n) : (swapped ? 20001n : 20002n);
+        let ino = (res as fs.BigIntStats).ino;
+        if (s === pReal || s === qReal) ino = 600n;
+        else if (s === pCfgDir) ino = 17n;
+        else if (s === qCfgDir) ino = qCfgRecreated ? 99n : 17n;
+        return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev, ino });
+      };
+      const statSpy = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => mapStat(p, realStatSync(p, opts as Parameters<typeof fs.statSync>[1]))) as typeof fs.statSync);
+      const lstatSpy = spyOn(fs, "lstatSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => mapStat(p, realLstatSync(p, opts as Parameters<typeof fs.lstatSync>[1]))) as typeof fs.lstatSync);
+      try {
+        const portP = refreshPeerFirst ? 4310 : 4300;
+        const portQ = refreshPeerFirst ? 4311 : 4301;
+        const opP = await open(rootP);
+        try {
+          await opP.allocate(allocation(rootP, `np-${portP}`, portP), claims(`np-${portP}`, portP), [
+            ...targets(rootP).filter(t => t.role !== "env"),
+            { role: "env", target: prepareFileTarget(rootP, "config/.env", "env") },
+          ]);
+          writeEnvAndLockfile(opP);
+        } finally { opP.finish(); }
+        const opQ = await open(rootQ);
+        try {
+          await opQ.allocate(allocation(rootQ, `nq-${portQ}`, portQ), claims(`nq-${portQ}`, portQ), [
+            ...targets(rootQ).filter(t => t.role !== "env"),
+            { role: "env", target: prepareFileTarget(rootQ, "config/.env", "env") },
+          ]);
+          writeEnvAndLockfile(opQ);
+        } finally { opQ.finish(); }
+
+        // Recreate Q's config/ folder (new inode 99 != 17) while Q's .silo.lock stays intact, then swap devices D1 <-> D2
+        qCfgRecreated = true;
+        swapped = true;
+
+        if (refreshPeerFirst) {
+          const qRefreshed = await open(rootQ);
+          qRefreshed.finish();
+        }
+
+        const pAfter = await open(rootP);
+        try {
+          pAfter.file("env").verify();
+          pAfter.file("lock").verify();
+          const proof = await pAfter.prepareRetirement();
+          pAfter.file("env").remove();
+          pAfter.file("lock").remove();
+          pAfter.retire(proof);
+        } finally { pAfter.finish(); }
+
+        // Q kept its ports, names and project record, with only its colliding env target parked
+        const qStatus = ProjectOperation.inspect(rootQ, storePath);
+        expect(qStatus?.projectId).toBe(opQ.projectId);
+        expect(qStatus?.claims).toContainEqual({ domain: "host-port", resource: String(portQ) });
+        expect(qStatus?.claims).toContainEqual({ domain: "instance-name", resource: `nq-${portQ}` });
+      } finally {
+        statSpy.mockRestore();
+        lstatSpy.mockRestore();
+      }
+    }
+  });
+
+  test("Spec2-1b: peer with mode 000 root or unreadable snapshots never blocks proven project (root and target-only routes) and creating project refuses with ROOT_CONFLICT", async () => {
+    const cases = [
+      { route: "root", mode: "dir-000" },
+      { route: "root", mode: "snap-000" },
+      { route: "target-only", mode: "dir-000" },
+      { route: "target-only", mode: "snap-000" },
+    ] as const;
+    const restorePerms: Array<() => void> = [];
+    try {
+      for (const [idx, item] of cases.entries()) {
+        const a = project(`unreadable-a-${idx}`);
+        const b = project(`unreadable-b-${idx}`);
+        const portA = 4320 + idx * 2;
+        const portB = 4321 + idx * 2;
+        const opA = await open(a);
+        try {
+          await opA.allocate(allocation(a, `ua-${idx}`, portA), claims(`ua-${idx}`, portA), targets(a));
+          writeEnvAndLockfile(opA);
+        } finally { opA.finish(); }
+        const opB = await open(b);
+        try {
+          await opB.allocate(allocation(b, `ub-${idx}`, portB), claims(`ub-${idx}`, portB), targets(b));
+          writeEnvAndLockfile(opB);
+        } finally { opB.finish(); }
+
+        const aSt = fs.statSync(a, { bigint: true });
+        rewriteStoredDevice(String(aSt.dev), String(aSt.dev + BigInt(300 + idx)), opA.projectId);
+        const db = new Database(storePath);
+        try {
+          if (item.route === "root") {
+            db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${aSt.dev}/${aSt.ino}`, opB.projectId);
+          } else {
+            const bEnv = db.query<{ receipt: string }, [string]>("SELECT receipt FROM files WHERE project_id = ? AND role = 'env'").get(opB.projectId)!;
+            const r = JSON.parse(bEnv.receipt) as FileReceipt;
+            const oldKey = r.target.key;
+            const collidingKey = `${aSt.dev}/${aSt.ino}/.localnet.env`;
+            r.target.parentDevice = String(aSt.dev);
+            r.target.parentInode = String(aSt.ino);
+            r.target.key = collidingKey;
+            db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND role = 'env'").run(JSON.stringify(r), opB.projectId);
+            db.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ?").run(collidingKey, oldKey, opB.projectId);
+          }
+        } finally { db.close(); }
+
+        if (item.mode === "dir-000") {
+          chmodSync(b, 0o000);
+          restorePerms.push(() => chmodSync(b, 0o700));
+        } else {
+          chmodSync(path.join(b, ".localnet.env"), 0o000);
+          chmodSync(path.join(b, ".silo.lock"), 0o000);
+          restorePerms.push(() => { chmodSync(path.join(b, ".localnet.env"), 0o600); chmodSync(path.join(b, ".silo.lock"), 0o600); });
+        }
+
+        // Proven project A succeeds without touching peer B's disk
+        const aRec = await open(a);
+        try {
+          aRec.file("env").verify();
+          aRec.file("lock").verify();
+          const proof = await aRec.prepareRetirement();
+          aRec.file("env").remove();
+          aRec.file("lock").remove();
+          aRec.retire(proof);
+        } finally { aRec.finish(); }
+      }
+
+      // Brand-new project (creating) colliding with a mode-000 peer whose inode matches refuses with ROOT_CONFLICT naming the peer and EACCES, never raw EACCES
+      const lockedDir = project("creating-000-peer");
+      const opLocked = await open(lockedDir);
+      try {
+        await opLocked.allocate(allocation(lockedDir, "c000", 4350), claims("c000", 4350), targets(lockedDir));
+        writeEnvAndLockfile(opLocked);
+      } finally { opLocked.finish(); }
+      const newcomer = project("creating-000-newcomer");
+      const lockedReal = fs.realpathSync(lockedDir);
+      const newcomerReal = fs.realpathSync(newcomer);
+      const lockedSt = fs.statSync(lockedReal, { bigint: true });
+      const dbC = new Database(storePath);
+      try {
+        dbC.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${lockedSt.dev + 444n}/${lockedSt.ino}`, opLocked.projectId);
+      } finally { dbC.close(); }
+      chmodSync(lockedDir, 0o000);
+      restorePerms.push(() => chmodSync(lockedDir, 0o700));
+      const realStatSync = fs.statSync;
+      const eqInoSpy = spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: unknown) => {
+        const res = realStatSync(p, opts as Parameters<typeof fs.statSync>[1]);
+        if (String(p) === newcomerReal && typeof res === "object" && "dev" in res && "ino" in res) {
+          return Object.assign(Object.create(Object.getPrototypeOf(res)), res, { dev: lockedSt.dev + 444n, ino: lockedSt.ino });
+        }
+        return res;
+      }) as typeof fs.statSync);
+      try {
+        await expect(open(newcomer)).rejects.toThrow(new RegExp(`ROOT_CONFLICT.*${opLocked.projectId}.*could not be read.*EACCES`, "s"));
+      } finally { eqInoSpy.mockRestore(); }
+    } finally {
+      for (const restore of restorePerms.reverse()) restore();
+    }
+  });
 });

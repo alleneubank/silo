@@ -70,18 +70,19 @@ project and mutex. Hash collisions refuse. An inode match at another path
 grants no project authority. `status` verifies read-only without writing. A
 writable operation refreshes the verified project's `st_dev` across `projects`,
 `files`, `sinks` and `file-target` `claims` in one `BEGIN IMMEDIATE`
-transaction while keeping `<dev>/<ino>` and store formats 3/4. When a proven
-project's refreshed `<dev>/<ino>` or `file-target` claim collides with a stale
-peer, the transaction discards a stale idle peer, refreshes a provably stale
-non-live peer alongside the requester, or parks an unprovable/unmounted/busy
-peer's stale device on a unique `stale:<id>:<dev>` placeholder (preserving its
-inode, ports, names, resources and operation token; refused by released
-1.4.x clients until the peer returns and passes its own proof). A brand-new
-project without an existing record refuses when a peer cannot be discarded or
-proved. Registration can atomically discard a conflicting idle record whose
-path is missing or stale. Allocated or locked records keep their ownership.
-Checks: `src/core/lease_store.test.ts` and `src/commands/ci.test.ts`, volume
-device-number recovery, missing recorded root, aliases and prune cases.
+transaction while keeping `<dev>/<ino>` and store formats 3/4, without reading
+any peer's disk. Any peer holding a colliding `physical_root` or distinct-path
+`file-target` key has only that colliding entry moved onto its own unique
+`stale:<id>:<dev>` placeholder (preserving its inode, ports, names, resources
+and operation token; refused by released 1.4.x clients until the peer next
+runs a command and passes its own proof). A peer holding the same canonical
+parent and folded leaf remains `PATH_CONFLICT`. A brand-new project without an
+existing record discards a stale/missing idle peer, refreshes a provably stale
+non-live peer, and otherwise refuses with `ROOT_CONFLICT` naming the peer
+(including when the peer's path or files cannot be read). Allocated or locked
+records keep their ownership. Checks: `src/core/lease_store.test.ts` and
+`src/commands/ci.test.ts`, volume device-number recovery, missing recorded
+root, aliases and prune cases.
 
 ## Lifecycle authority
 

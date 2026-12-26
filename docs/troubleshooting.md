@@ -121,8 +121,11 @@ and names the project ID and what it observed:
   remove any recorded snapshot files still on disk (including any default
   kubeconfig in `~/.kube`), and run `silo release <id>` — release permanently
   gives up the project's ports, names and ID, and leftover snapshot files moved
-  back fail with `PATH_CONFLICT` until removed. Run `silo prune --json` to
-  remove unallocated, unlocked records for missing roots.
+  back fail with `PATH_CONFLICT` until removed. On macOS APFS, backdating a
+  project root's timestamps (such as `touch -t`) also moves its birth time back,
+  so a project with no exported snapshots refuses after a device change and
+  needs the same move-aside and `silo release <id>` step. Run
+  `silo prune --json` to remove unallocated, unlocked records for missing roots.
 
 ## NAME_CONFLICT / PATH_CONFLICT / PATH_CHANGED
 
