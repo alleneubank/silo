@@ -1889,3 +1889,31 @@ describe("volume device-number recovery (#108)", () => {
     }
   });
 });
+
+test("a disk mounted above the output folder does not make its files look deleted", async () => {
+  const root = fs.realpathSync(project("covered"));
+  const op = await open(root);
+  try {
+    await op.allocate(allocation(root, "covered"), claims("covered", 3000), [
+      ...targets(root).filter(t => t.role !== "env"), { role: "env", target: prepareFileTarget(root, "out/env/.localnet.env", "env") },
+    ]);
+    writeEnvAndLockfile(op);
+  } finally { op.finish(); }
+  const outDir = path.join(root, "out");
+  renameSync(path.join(outDir, "env"), path.join(root, "covered-env"));
+  const realLstatSync = fs.lstatSync;
+  const mounted = spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: unknown) => {
+    const stat = realLstatSync(file, options as Parameters<typeof fs.lstatSync>[1]);
+    return String(file) === outDir && typeof stat?.dev === "bigint" ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: stat.dev + 700n }) : stat;
+  }) as typeof fs.lstatSync);
+  try {
+    const covered = await open(root);
+    try {
+      expect(() => covered.file("env").publish("must not be written\n")).toThrow();
+      expect(existsSync(path.join(outDir, "env"))).toBe(false);
+    } finally { covered.finish(); }
+  } finally { mounted.mockRestore(); }
+  renameSync(path.join(root, "covered-env"), path.join(outDir, "env"));
+  const uncovered = await open(root);
+  try { uncovered.file("env").verify(); } finally { uncovered.finish(); }
+});

@@ -98,7 +98,7 @@ in that root (`status` is read-only and does not rewrite the store); once
 refreshed, 1.4.0–1.4.5 works on that project again until the next restart.
 
 When a real conflict occurs (an unmounted disk, a different directory inode,
-missing or unverifiable snapshots after a device change, an older 1.4.x record
+unverifiable snapshots after a device change, an older 1.4.x record
 that never exported snapshots, a moved directory, or a busy peer), silo refuses
 and names the project ID and what it observed:
 
@@ -128,6 +128,10 @@ and names the project ID and what it observed:
   `silo prune --json` to remove unallocated, unlocked records for missing roots.
 
 ## NAME_CONFLICT / PATH_CONFLICT / PATH_CHANGED
+
+Generated files, or their folders, that were deleted on the project's own disk
+do not cause these errors: `silo env` writes them again, and `silo down --clean`
+retires the project without them.
 
 Silo does not adopt same-name clusters, registries, networks, volumes,
 containers, or unreceipted output files. Read-only inspection commands and

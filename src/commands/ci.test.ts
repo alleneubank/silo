@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ProjectOperation, processAbsent } from "../core/lease_store";
@@ -7,7 +7,7 @@ import { withTimeout } from "../utils/timeout";
 import { Database } from "bun:sqlite";
 import { startOwnedCommand } from "../core/owned_command";
 import { privateAccount } from "../core/fixtures/private_account";
-import { resourceReceiptKey } from "../core/lease_types";
+import { FileReceiptSchema, resourceReceiptKey, type FileReceipt } from "../core/lease_types";
 
 let base: string;
 let account: string;
@@ -741,3 +741,144 @@ test("V6: 61 concurrent worktrees refresh stale st_dev in one store without busy
     } finally { db.close(); }
   } finally { rmSync(burstBase, { recursive: true }); }
 }, 120_000);
+
+/** An exported project in a Git worktree that ignores its generated files: build/.localnet.env, .silo.lock and .localnet/. */
+const exportedProject = (name: string) => {
+  const root = path.join(realpathSync(base), name);
+  const storeFile = path.join(account, ".silo/leases.sqlite");
+  const envFile = path.join(root, "build/.localnet.env");
+  const silo = (...args: string[]) => {
+    const { exitCode, stdout } = Bun.spawnSync([process.execPath, path.join(base, "cli.js"), ...args, "--json"], {
+      cwd: root, env: cleanLocalEnv(bin, account), stdout: "pipe", stderr: "pipe", timeout: 15_000,
+    });
+    return { exitCode, result: JSON.parse(stdout.toString()) };
+  };
+  const git = (...args: string[]) => expect(Bun.spawnSync(["git", ...args], { cwd: root }).exitCode).toBe(0);
+  mkdirSync(root);
+  writeFileSync(path.join(root, "silo.toml"), 'version = 1\noutput = "build/.localnet.env"\n[ports]\nTILT_PORT = "random"\n[k3d]\nenabled = true\nkubeconfigPath = ".localnet/kubeconfig"\n');
+  writeFileSync(path.join(root, ".gitignore"), "build/\n.localnet/\n.silo.lock\n");
+  git("init", "--quiet");
+  git("add", ".");
+  const { exitCode, result } = silo("env", name);
+  expect(exitCode).toBe(0);
+  const id = result.project.projectId as string;
+  const device = String(statSync(root, { bigint: true }).dev);
+  const editRecord = (role: "env" | "lock", edit: (receipt: FileReceipt) => FileReceipt) => {
+    const db = new Database(storeFile);
+    try {
+      const row = db.query<{ receipt: string }, [string, string]>("SELECT receipt FROM files WHERE project_id = ? AND role = ?").get(id, role)!;
+      const before = FileReceiptSchema.parse(JSON.parse(row.receipt));
+      const after = edit(before);
+      db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND role = ?").run(JSON.stringify(after), id, role);
+      db.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ?").run(after.target.key, before.target.key, id);
+    } finally { db.close(); }
+  };
+  const setBirthTime = (birth: string | undefined) => {
+    const db = new Database(storeFile);
+    try {
+      const row = db.query<{ snapshot: string }, [string]>("SELECT snapshot FROM allocations WHERE project_id = ?").get(id)!;
+      db.query("UPDATE allocations SET snapshot = ? WHERE project_id = ?").run(JSON.stringify({ ...JSON.parse(row.snapshot), rootBirthtimeNs: birth }), id);
+    } finally { db.close(); }
+  };
+  return {
+    root, id, envFile, silo, editRecord, setBirthTime,
+    ports: result.project.allocation.state.ports as Record<string, number>,
+    gitClean: () => git("clean", "-fdxq"),
+    /** The project's disk had another number when silo last wrote the store. */
+    renumberDisk: () => shiftStoreDevices(storeFile, device, String(BigInt(device) + 160n), [id]),
+    /** The env file was written on a disk with this number. */
+    recordEnvOnDisk: (disk: string) => editRecord("env", receipt => ({
+      ...receipt,
+      target: { ...receipt.target, parentDevice: disk, key: receipt.target.key.replace(/^\d+/, disk) },
+      published: receipt.published && { ...receipt.published, identity: receipt.published.identity.replace(/^\d+/, disk) },
+    })),
+    device,
+  };
+};
+type ExportedProject = ReturnType<typeof exportedProject>;
+
+const deletions: [string, (project: ExportedProject) => void][] = [
+  ["the generated files", ({ root, envFile }) => { rmSync(envFile); rmSync(path.join(root, ".silo.lock")); }],
+  ["the output folder", ({ root }) => rmSync(path.join(root, "build"), { recursive: true })],
+  ["everything Git ignores", ({ gitClean }) => gitClean()],
+  ["everything Git ignores and a new disk number", ({ gitClean, renumberDisk }) => { gitClean(); renumberDisk(); }],
+  ["everything Git ignores in a project recorded by silo 1.4.5", ({ gitClean, setBirthTime }) => { gitClean(); setBirthTime(undefined); }],
+  ["everything Git ignores after an interrupted down --clean", ({ gitClean, editRecord }) => {
+    editRecord("env", receipt => ({ ...receipt, published: null }));
+    editRecord("lock", receipt => ({ ...receipt, pending: { action: "delete" } }));
+    gitClean();
+  }],
+];
+for (const [index, [deleted, remove]] of deletions.entries()) {
+  test(`issue #111: silo env and down --clean both work after deleting ${deleted}`, () => {
+    const kept = exportedProject(`deleted-env-${index}`);
+    const retired = exportedProject(`deleted-clean-${index}`);
+    remove(kept);
+    remove(retired);
+    const env = kept.silo("env");
+    const clean = retired.silo("down", "--clean");
+    expect({ env: env.exitCode, clean: clean.exitCode }).toEqual({ env: 0, clean: 0 });
+
+    expect(env.result.project.projectId).toBe(kept.id);
+    expect(env.result.project.allocation.state.ports).toEqual(kept.ports);
+    expect(readFileSync(kept.envFile, "utf8")).toContain(`TILT_PORT=${kept.ports.TILT_PORT}`);
+    expect(existsSync(path.join(kept.root, ".silo.lock"))).toBe(true);
+    expect(kept.silo("down", "--clean").exitCode).toBe(0);
+    expect(retired.silo("status").result.project).toBeNull();
+    expect(existsSync(retired.envFile)).toBe(false);
+  }, 30_000);
+}
+
+const setAside = ({ root }: ExportedProject) => {
+  renameSync(path.join(root, "build"), path.join(root, "aside"));
+  return () => { rmSync(path.join(root, "build"), { recursive: true }); renameSync(path.join(root, "aside"), path.join(root, "build")); };
+};
+/** Each entry prepares the refusal and returns the step that ends it. */
+const refusals: [string, (project: ExportedProject) => () => void][] = [
+  ["an edited file", ({ envFile }) => {
+    const original = readFileSync(envFile);
+    appendFileSync(envFile, "MINE=1\n");
+    return () => writeFileSync(envFile, original);
+  }],
+  ["a link in place of the output folder", project => {
+    const putBack = setAside(project);
+    mkdirSync(path.join(project.root, "elsewhere"));
+    symlinkSync("elsewhere", path.join(project.root, "build"));
+    return () => { unlinkSync(path.join(project.root, "build")); mkdirSync(path.join(project.root, "build")); putBack(); };
+  }],
+  ["the empty mount folder of a detached disk", project => {
+    const attach = setAside(project);
+    mkdirSync(path.join(project.root, "build"));
+    project.recordEnvOnDisk(String(BigInt(project.device) + 161n));
+    return attach;
+  }],
+  ["the empty mount folder of a detached disk whose number the project's disk now has", project => {
+    const attach = setAside(project);
+    mkdirSync(path.join(project.root, "build"));
+    project.renumberDisk();
+    project.recordEnvOnDisk(project.device);
+    return attach;
+  }],
+  ["another disk's folder with the same path and numbers", project => {
+    const files = [project.envFile, path.join(project.root, ".silo.lock")];
+    project.setBirthTime("1");
+    for (const file of files) renameSync(file, `${file}.aside`);
+    return () => { for (const file of files) renameSync(`${file}.aside`, file); };
+  }],
+];
+for (const [index, [obstacle, arrange]] of refusals.entries()) {
+  test(`issue #111: ${obstacle} is not taken for a deleted file`, () => {
+    const project = exportedProject(`refused-${index}`);
+    const contents = () => readdirSync(project.root, { recursive: true }).map(String).filter(file => !file.startsWith(".git/")).sort()
+      .map(file => [file, statSync(path.join(project.root, file)).isFile() ? readFileSync(path.join(project.root, file), "utf8") : null]);
+    const resolve = arrange(project);
+    const before = contents();
+    expect({ env: project.silo("env").exitCode, retry: project.silo("env").exitCode, clean: project.silo("down", "--clean").exitCode }).toEqual({ env: 1, retry: 1, clean: 1 });
+    expect(contents()).toEqual(before);
+    expect(project.silo("status").result.project.projectId).toBe(project.id);
+
+    resolve();
+    expect(project.silo("env").exitCode).toBe(0);
+    expect(project.silo("down", "--clean").exitCode).toBe(0);
+  }, 30_000);
+}

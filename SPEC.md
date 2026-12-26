@@ -59,7 +59,8 @@ volume's `st_dev` changed across a remount or restart (on filesystems whose
 inodes survive remounts). For an allocated project, continuity is proved by at
 least one expected in-root silo-authored snapshot on the root's own device
 matching its literal parent inode, file inode and SHA-256 digest; a pending
-delete whose file is already absent counts as no snapshot left. When no
+delete whose file is already absent, and a file deleted from the project's own
+disk, count as no snapshot left. When no
 snapshot remains on disk, continuity requires a non-zero root birth time
 matching the stored `rootBirthtimeNs`; legacy 1.4.0–1.4.5 records without
 `rootBirthtimeNs` and filesystems reporting no birth time (`0n`) refuse with

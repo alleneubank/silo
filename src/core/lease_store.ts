@@ -370,6 +370,27 @@ const snapshotMatchesOnDisk = (receipt: FileReceipt, parentDevice: string): bool
 
 type ContinuityResult = { ok: true } | { ok: false; kind: "proof" | "legacy-no-snapshot"; observation: string };
 
+/** A parked project or file keeps its number behind `stale:<project>:`. */
+const recordedDevice = (projectId: string, device: string): string => device.replace(stalePlaceholderDevice(projectId, ""), "");
+
+const onProjectDisk = (project: Pick<ProjectRow, "id" | "physical_root">, target: FileTarget): boolean => {
+  const root = parsePhysicalId(project.physical_root);
+  return root !== null && recordedDevice(project.id, target.parentDevice) === recordedDevice(project.id, root.device);
+};
+
+/** Nothing is left at the recorded paths, and every folder that is left on the way there is a real one on `device`. */
+const deletedFromDevice = (receipt: FileReceipt, device: string): boolean => {
+  const { base, parent } = receipt.target;
+  const folders = path.relative(base, parent).split(path.sep).filter(Boolean);
+  for (let depth = 0; depth <= folders.length; depth++) {
+    const folder = path.join(base, ...folders.slice(0, depth));
+    if (pathMissing(folder)) return depth > 0;
+    const stat = lstatSync(folder, { bigint: true });
+    if (!stat.isDirectory() || String(stat.dev) !== device) return false;
+  }
+  return pathMissing(receipt.target.path) && (receipt.pending?.action !== "publish" || pathMissing(receipt.pending.temporary));
+};
+
 /**
  * Proves an unmoved allocated directory after a volume st_dev change.
  * Prefers silo-authored in-root snapshots on the root's own device (inode +
@@ -390,7 +411,7 @@ const verifyRootContinuity = (db: Database, row: ProjectRow, identity: RootIdent
     const expectsOnDisk = snapshot.pending?.action === "publish"
       || (snapshot.pending === null && snapshot.published !== null)
       || (snapshot.pending?.action === "delete" && snapshot.published !== null && !pathMissing(snapshot.target.path));
-    if (!expectsOnDisk) continue;
+    if (!expectsOnDisk || (onProjectDisk(row, snapshot.target) && deletedFromDevice(snapshot, identity.device))) continue;
     expectedSnapshots += 1;
     const parentStat = literalParentStat(snapshot.target);
     if (!parentStat || String(parentStat.dev) !== identity.device || String(parentStat.ino) !== snapshot.target.parentInode) continue;
@@ -494,7 +515,26 @@ const rebindTargetToDevice = (target: FileTarget, oldDevice: string, newDevice: 
   return { ...target, parentDevice: newDevice, key: `${newDevice}/${target.parentInode}/${leaf}` };
 };
 
-const collectTargetUpdates = (db: Database, project: Pick<ProjectRow, "id" | "generation">): { files: FileTargetUpdate[]; sinks: SinkTargetUpdate[] } => {
+/** Keeps "same number as the project folder" true only for files on the project's own disk when that number changes. */
+const renumberMissingTarget = (project: ProjectRow, receipt: FileReceipt, newDevice: string): FileReceipt | null => {
+  const { target } = receipt;
+  const oldDevice = recordedDevice(project.id, parsePhysicalId(project.physical_root)!.device);
+  if (oldDevice === newDevice) return null;
+  const nextDevice = onProjectDisk(project, target) ? target.parentDevice.replace(oldDevice, newDevice)
+    : recordedDevice(project.id, target.parentDevice) === newDevice ? stalePlaceholderDevice(project.id, `other-disk:${newDevice}`)
+    : target.parentDevice;
+  const next = rebindTargetToDevice(target, target.parentDevice, nextDevice);
+  return next && nextDevice !== target.parentDevice ? rebindFileReceipt(receipt, { target: next, oldDevice: target.parentDevice, newDevice: nextDevice }) : null;
+};
+
+/** A deleted file has no published snapshot any more; its folder is made again so the owner can write or retire it. */
+const restoreDeletedTarget = (project: ProjectRow, receipt: FileReceipt, device: string): FileReceipt | null => {
+  if (receipt.role === "config" || !onProjectDisk(project, receipt.target) || !deletedFromDevice(receipt, device)) return null;
+  const target = prepareFileTarget(receipt.target.base, path.relative(receipt.target.base, receipt.target.path), receipt.role);
+  return { ...receipt, target, published: null, pending: null };
+};
+
+const collectTargetUpdates = (db: Database, project: ProjectRow, device: string, restoreDeleted: boolean): { files: FileTargetUpdate[]; sinks: SinkTargetUpdate[] } => {
   if (project.generation === 0) return { files: [], sinks: [] };
   const files: FileTargetUpdate[] = [];
   const fileRows = db.query<{ role: string; receipt: string }, [string, number]>(
@@ -503,11 +543,9 @@ const collectTargetUpdates = (db: Database, project: Pick<ProjectRow, "id" | "ge
   for (const row of fileRows) {
     const parsed = FileReceiptSchema.parse(JSON.parse(row.receipt));
     const refreshed = refreshTargetDevice(parsed.target);
-    if (!refreshed) continue;
-    files.push({
-      role: row.role, oldKey: parsed.target.key, newKey: refreshed.target.key,
-      receipt: rebindFileReceipt(parsed, refreshed), target: refreshed.target,
-    });
+    const receipt = (restoreDeleted ? restoreDeletedTarget(project, parsed, device) : null)
+      ?? (refreshed ? rebindFileReceipt(parsed, refreshed) : renumberMissingTarget(project, parsed, device));
+    if (receipt) files.push({ role: row.role, oldKey: parsed.target.key, newKey: receipt.target.key, receipt, target: receipt.target });
   }
   const sinks: SinkTargetUpdate[] = [];
   const sinkRows = db.query<{ target_key: string; receipt: string }, [string, number]>(
@@ -592,14 +630,14 @@ const parkPeerFileTarget = (db: Database, peerId: string, peerGeneration: number
  * peer's disk. Any peer holding a needed physical_root or distinct-path
  * file-target key has that one stale entry parked on its own placeholder.
  */
-const refreshProvenProject = (db: Database, project: ProjectRow, newPhysical: string): void => {
+const refreshProvenProject = (db: Database, project: ProjectRow, newPhysical: string, restoreDeleted = false): void => {
   if (project.physical_root !== newPhysical) {
     const occupant = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND physical_root = ?").get(newPhysical);
     if (occupant && occupant.id !== project.id) parkPeerRoot(db, occupant);
     db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(newPhysical, project.id);
   }
 
-  const { files: fileUpdates, sinks: sinkUpdates } = collectTargetUpdates(db, project);
+  const { files: fileUpdates, sinks: sinkUpdates } = collectTargetUpdates(db, project, parsePhysicalId(newPhysical)!.device, restoreDeleted);
   if (fileUpdates.length === 0 && sinkUpdates.length === 0) return;
 
   const claimTarget = (key: string, target: FileTarget): void => {
@@ -780,7 +818,9 @@ export class ProjectOperation {
         if (!operationAvailable(row, options.recover === true)) {
           throw new SiloError(`BUSY: project ${row.root} has operation ${row.operation_token} (pid ${row.operation_pid}). Use status; recover through down only after its owner is absent.`, "BUSY");
         }
-        refreshProvenProject(db, row, identity.physical);
+        // Another disk at the same path can carry the same numbers. A recorded birth time tells the two folders apart.
+        const birth = readAllocation(db, row)?.allocation.rootBirthtimeNs;
+        refreshProvenProject(db, row, identity.physical, birth === undefined || birth === String(identity.birthtimeNs));
         row = { ...row, physical_root: identity.physical };
         takeOperation(db, row.id, token);
         return { ...row, operation_token: token, operation_pid: process.pid };
