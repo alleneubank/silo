@@ -3,7 +3,7 @@
  * checks these archives into vendor/janitor/<platform>/janitor; silo checks the
  * binary digest again before it first executes its copy.
  */
-export const JANITOR_VERSION = "0.3.3";
+export const JANITOR_VERSION = "0.3.4";
 
 export const JANITOR_PLATFORMS = ["macos-arm64", "macos-x86_64", "linux-aarch64", "linux-x86_64"] as const;
 export type JanitorPlatform = typeof JANITOR_PLATFORMS[number];
@@ -18,24 +18,24 @@ type JanitorArtifact = {
 
 export const JANITOR_ARTIFACTS: Readonly<Record<JanitorPlatform, JanitorArtifact>> = {
   "macos-arm64": {
-    archive: "janitor-0.3.3-macos-arm64.zip",
-    archiveSha256: "fe3c754dfb68814571d565f3e2c4ba79cd1b2a45e72026da9272205fb650ff83",
-    binarySha256: "8ba3501cfd96695aadaab1536175804cfb86dffab2b39f203a549b8d5135fe4a",
+    archive: "janitor-0.3.4-macos-arm64.zip",
+    archiveSha256: "760e5908de6fb1266b2c870e220cad864f9d79bbd63c1810d88d45e95da925db",
+    binarySha256: "626a6a9de6b3db04f1053b8b5160a68e62885d09f18e971dde5a3da6761463c8",
   },
   "macos-x86_64": {
-    archive: "janitor-0.3.3-macos-x86_64.zip",
-    archiveSha256: "015fbc388d192e09c64d40824e92b041aeff5ab41d97675ad3f35d7936f1b8ba",
-    binarySha256: "ac2837c55775abc13c6dcbcfcadd3b43601a738927084e4c2b824c70b3de06ad",
+    archive: "janitor-0.3.4-macos-x86_64.zip",
+    archiveSha256: "ff64808511f70fc8fa99cc6e96fecdfa67048b74f3dc599442ae5d3f584ce78d",
+    binarySha256: "d8e961c4a44982d4e24e0acc1ee4e70dc2baa1fe863c9d8baf41f8956c225e70",
   },
   "linux-aarch64": {
-    archive: "janitor-0.3.3-linux-aarch64.tar.gz",
-    archiveSha256: "21fe90b936fc193c08098f7b9dfc3f8699daba3f6e2d9db35d1287915798e5b7",
-    binarySha256: "8831343f20dd1999bec85ad33a7624da50b047a6c923f6a597f8ddcbf5c397b1",
+    archive: "janitor-0.3.4-linux-aarch64.tar.gz",
+    archiveSha256: "e3c7b1400076858830fd2b84768bb262b4ecd11cc47c68701df53e3b1c6492f5",
+    binarySha256: "3cdf0f92d096dbb7506c1f1bf040ca431354516092ec26479c4d20bea5420db9",
   },
   "linux-x86_64": {
-    archive: "janitor-0.3.3-linux-x86_64.tar.gz",
-    archiveSha256: "c0fa63bef21d09d5fa952405c414218cf97f1a05f93c1bd018f9c3e8b0db613d",
-    binarySha256: "089cebef8d2e400d3d2ad5acdcfbf8ae5788dc45f13f78bd3ba605aa36c52e6e",
+    archive: "janitor-0.3.4-linux-x86_64.tar.gz",
+    archiveSha256: "5c79bf1c53c18587605634bb6ed95f808438b3100c4c5f1d6e32192eca00a122",
+    binarySha256: "4cbd649947e4215bb958fcff507e6bc30319cb0e118aa9831e5ccba52bbe72a7",
   },
 };
 
