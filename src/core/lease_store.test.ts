@@ -1473,7 +1473,10 @@ describe("volume device-number recovery (#108)", () => {
     // peer: B is parked on a unique stale placeholder device keeping its inode, ports and names,
     // while a brand-new project (no existing row) colliding with an unmounted or busy peer refuses.
     const peerForms = ["missing", "recloned", "unprovable", "busy", "file-at-path", "file-target-only"] as const;
+    // Each case has its own store: a folder deleted in one case can give its inode, and so its claims, to a later one.
+    const useStore = (name: string): void => { storePath = path.join(base, `store-${name}`, "leases.sqlite"); };
     for (const [idx, form] of peerForms.entries()) {
+      useStore(form);
       const a = project(`proven-a-${form}`);
       const b = project(`peer-b-${form}`);
       const portA = 4200 + idx * 2;
@@ -1573,6 +1576,7 @@ describe("volume device-number recovery (#108)", () => {
     }
 
     // A brand-new project (creating) colliding with an unmounted or busy peer STILL refuses with Finding 3 texts
+    useStore("creating-unmounted");
     const unmounted = project("creating-unmounted");
     const opU = await open(unmounted);
     try {
@@ -1588,6 +1592,7 @@ describe("volume device-number recovery (#108)", () => {
     } finally { dbN.close(); }
     await expect(open(newcomer1)).rejects.toThrow(/separate disk that is not mounted.*attach that disk first/s);
 
+    useStore("creating-busy");
     const busyPeer = project("creating-busy");
     const opBusy = await open(busyPeer);
     try {
