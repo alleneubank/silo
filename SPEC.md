@@ -675,12 +675,12 @@ refuse; non-colliding peer resources remain untouched.
 ## Configuration and distribution
 
 The supported runtime is pinned Bun 1.4.5 (SQLite 3.54.1 in the Linux artifact)
-and Janitor 0.3.3 with process-group-only supervision. The package distributes
+and Janitor 0.3.4 with process-group-only supervision. The package distributes
 `dist/cli.js`, built with `bun build --target=bun`, plus bundled docs, skill
 and Tilt extension. The same built entrypoint executes gated children.
 
 **Bundled Janitor.** silo ships the Janitor release pinned in
-`src/core/janitor_release.ts` (0.3.3; macOS arm64/x86_64, Linux
+`src/core/janitor_release.ts` (0.3.4; macOS arm64/x86_64, Linux
 aarch64/x86_64) as Bun file assets, beside `dist/cli.js` and inside standalone
 executables, and never resolves `janitor` from `PATH`. Owner decision, Allen,
 2026-11-20: "lets build that into silo then rather than requriing another
