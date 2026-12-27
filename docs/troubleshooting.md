@@ -156,6 +156,57 @@ help. Leave the current folder where it is: other projects can have files in it
 that silo recognizes by the folder's number. If the new folder is refused too,
 choose one more.
 
+## Generated files were deleted
+
+`git clean -fdx` and `git stash --all` also remove silo's `.localnet.env` and
+`.silo.lock`. After that `silo env`, `up` and `down` refuse, with
+`PATH_CHANGED` or, when the output folder is gone too, with `ENOENT`. If the
+files are only out of sight because a disk is not attached, attach it instead
+of following these steps.
+
+The steps give up the old reservation and make a new one. The name can stay.
+The project ID changes, and so may every port that has no fixed number in
+`silo.toml`. A fixed number is kept while that port is free.
+
+1. In the project folder, run `silo status` and note the ID after `Project:`.
+2. After `git stash --all`, run `git stash pop` first. The files it brings back
+   are copies that silo does not accept. Delete them, or the file at your
+   `output` path if you set one:
+
+   ```bash
+   rm .localnet.env .silo.lock
+   ```
+
+3. Move the folder aside, release the project, and move the folder back:
+
+   ```bash
+   cd ..
+   mv my-app my-app.aside
+   silo release PROJECT_ID
+   mv my-app.aside my-app
+   cd my-app
+   silo env NAME
+   ```
+
+If `silo release` answers `snapshot file still exists at` and a path, the
+project's kubeconfig was left behind. Delete that file and run `silo release`
+again.
+
+With any other `CLEANUP_REQUIRED`, move the folder back. The project keeps its
+record, and these steps do not help it. This happens when:
+
+- a k3d cluster is still recorded for the project, or
+- Tilt is still running, or was stopped with Ctrl+C and `silo down` had not
+  finished before the files were deleted.
+
+There is no supported way out for such a project today. To avoid it, run
+`silo down --clean` before `git clean` (`silo down --delete-cluster --clean`
+with a cluster), or spare the files:
+
+```bash
+git clean -fdx -e .localnet.env -e .silo.lock
+```
+
 ## PORT_BIND_CONFLICT
 
 A native process occupied a claimed port after probing, or a backend published
