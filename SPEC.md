@@ -118,6 +118,21 @@ startup allows 30 s per recorded supervisor. Checks: `owned_command.test.ts`,
 delayed-ps, startup-expiry and non-leader cases; near-deadline lock rehearsal
 in `evidence/guest-fixes-r17`.
 
+REQ-LAUNCH-003: a stop (SIGINT, SIGTERM or SIGHUP) that reaches a waiting
+executor before its grant prevents the start: the executor exits 77 and the
+command never runs. This holds for every executor that has reported its group
+and was not itself suspended. Before that report a stop may end the executor
+by the signal; nothing has started then either. One known case is not covered. On
+Linux, if the executor was suspended with SIGSTOP and is continued while a stop
+is waiting, the command may still start: the kernel can hand the stop to a
+helper thread of the runtime, and the executor's last check can run before that
+thread has passed it on. Silo never suspends an executor. A command started
+this way did not exist when the stop was sent, so it gets no SIGTERM from it.
+It runs until it finishes or, when Janitor is stopping the group, until
+Janitor's SIGKILL after the grace period. A stop that arrives after the
+executor's last check does not prevent the start. Check:
+`owned_command.test.ts`, stop delivered before its valid grant.
+
 The gated executor appends an immutable completion fact (started, exit status,
 project/generation/launch/group) to the existing canonical store. It cannot
 allocate, delete resources or change lifecycle state. The operation owner
