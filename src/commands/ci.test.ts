@@ -19,11 +19,12 @@ beforeAll(async () => {
   bin = path.join(base, "bin");
   mkdirSync(account);
   mkdirSync(bin);
-  writeFileSync(path.join(bin, "tilt"), "#!/bin/sh\nprintf ready > ready\nif test -f reconcile-probe; then touch cancel-probe; exit 0; fi\nif test -f quick-ci; then exit 0; fi\nif test -f failing-ci; then exit 1; fi\nexec sleep 60\n", { mode: 0o755 });
+  writeFileSync(path.join(bin, "tilt"), "#!/bin/sh\nprintf ready > ready\nif test -f reconcile-probe; then touch cancel-probe; exit 0; fi\nif test -d planned-container; then mv planned-container container; fi\nif test -f quick-ci; then exit 0; fi\nif test -f failing-ci; then exit 1; fi\nexec sleep 60\n", { mode: 0o755 });
   writeFileSync(path.join(bin, "docker"), `#!/bin/sh
 if test -f cancel-probe; then echo $$ > probe.pid; printf ready > probe-ready; exec sleep 60; fi
 if test -f k3d-fixture; then exec bun ${JSON.stringify(path.resolve(import.meta.dir, "fixtures/docker.ts"))} "$@"; fi
 if test -f setup-block; then echo $$ > setup.pid; printf ready > setup-ready; sleep 3; fi
+if test -d container; then case "$*" in 'container ls '*) exec cat container/row.json ;; 'container inspect '*) exec cat container/inspect.json ;; esac; fi
 case "$*" in
   'context inspect --format {{.Endpoints.docker.Host}}') echo unix:///private-fixture.sock ;;
   'info --format {{json .}}') echo '{"ID":"fixture-engine","OSType":"linux"}' ;;
@@ -742,7 +743,7 @@ test("V6: 61 concurrent worktrees refresh stale st_dev in one store without busy
   } finally { rmSync(burstBase, { recursive: true }); }
 }, 120_000);
 
-test("ci reports a program on a project port and still starts", async () => {
+test("ci reports a program on a project port, and on the next start that it did not check the port", async () => {
   // Only macOS looks for listeners. This build looks on every platform.
   let looksEverywhere = false;
   const everyPlatform: Bun.BunPlugin = {
@@ -770,21 +771,37 @@ test("ci reports a program on a project port and still starts", async () => {
     return { exitCode, result: JSON.parse(stdout), stderr };
   };
   const reserved = await silo("env", "listener");
-  const port: number = reserved.result.project.allocation.state.ports.APP_PORT;
+  const { projectId, generation, allocation } = reserved.result.project;
+  const port: number = allocation.state.ports.APP_PORT;
   expect(reserved.result).not.toHaveProperty("portCheck");
 
   const program = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
   try {
+    // This start leaves a running container that publishes the port, although the program still holds it.
+    const name = `${allocation.state.identity.composeName}-web-1`, id = "a".repeat(64);
+    mkdirSync(path.join(root, "planned-container"));
+    writeFileSync(path.join(root, "planned-container/row.json"), JSON.stringify({ ID: id, Names: name }));
+    writeFileSync(path.join(root, "planned-container/inspect.json"), JSON.stringify([{
+      Id: id, Name: `/${name}`, Created: "2026-01-01T00:00:00Z", State: { Running: true }, HostConfig: { NetworkMode: "bridge" }, Mounts: [],
+      Config: { Labels: { "io.silo.project": projectId, "io.silo.generation": String(generation) } },
+      NetworkSettings: { Ports: { "80/tcp": [{ HostPort: String(port) }] } },
+    }]));
     const started = await silo("ci");
-    expect(started.exitCode, started.stderr).toBe(0);
-    expect(started.result.portCheck).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port }] });
-    expect(started.stderr).toContain(`Something already listens on APP_PORT (${port})`);
+    expect(started.exitCode, JSON.stringify(started.result)).toBe(0);
+    expect(started.result.portCheck).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port }], unchecked: [] });
+    expect(started.stderr).toContain(`Another program may already be using APP_PORT (${port})`);
+
+    const skipped = { complete: true, listeners: [], unchecked: [{ name: "APP_PORT", port }] };
+    const again = await silo("ci");
+    expect(again.exitCode, JSON.stringify(again.result)).toBe(0);
+    expect(again.result.portCheck).toEqual(skipped);
+    expect(again.stderr).not.toContain("silo warn");
 
     unlinkSync(path.join(root, "quick-ci"));
     writeFileSync(path.join(root, "failing-ci"), "");
     const failed = await silo("ci");
     expect(failed.exitCode).toBe(1);
-    expect(failed.result).toMatchObject({ code: "COMMAND_FAILED", portCheck: { complete: true, listeners: [{ name: "APP_PORT", port }] } });
+    expect(failed.result).toMatchObject({ code: "COMMAND_FAILED", portCheck: skipped });
   } finally { program.stop(true); }
   expect(looksEverywhere).toBe(true);
 }, 60_000);

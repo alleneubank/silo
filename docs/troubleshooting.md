@@ -149,17 +149,22 @@ is not killed and its HTTP response is not treated as readiness. Identify
 and resolve it through its owner, then run `down` to reconcile. A remaining
 TCP/UDP listener blocks clean and reallocation.
 
-## "Something already listens on ..."
+## "Another program may already be using ..."
 
 On macOS, `up` and `ci` print this warning when a program already listens on one
 of the project's ports, and then start as usual. Nothing is wrong if that is
 intended, such as an app run by hand on its assigned port.
 
-Otherwise clients may reach that program instead of the project. In our tests,
-OrbStack started a container on a taken port without an error, and `docker ps`
-showed the port as published. **The exit status does not show it either: a
-script that reads only the exit status of `silo ci` still sees success.** With
-`--json`, read `portCheck` as described in `silo doc commands`.
+**The warning comes at the first start. When the project's containers already
+run, a second start cannot see the other program and prints nothing, even if that
+program still answers.** Run `silo down`, then start again, to see the warning
+again.
+
+If it is not intended, clients may reach that program instead of the project. In
+our tests, OrbStack started a container on a taken port without an error, and
+`docker ps` showed the port as published. **The exit status does not show it
+either: a script that reads only the exit status of `silo ci` still sees
+success.** With `--json`, read `portCheck` as described in `silo doc commands`.
 
 1. Run the two `lsof` commands from the warning. In the UDP list, `->` marks a
    connected client, not a listener; the command leaves those out.
@@ -176,26 +181,31 @@ script that reads only the exit status of `silo ci` still sees success.** With
    range that contains it, and `/tcp` or `/udp` must match the `lsof` command
    that showed the listener. `NAMES` shows whose container it is. If `lsof` shows OrbStack, the port
    belongs to a container or Linux machine; do not stop OrbStack itself.
-3. If it is another program, free the port through its owner.
+3. If it is another program, free the port through its owner. Until then, silo
+   refuses to move the project to another port (`--force` after a change of
+   `silo.toml`) or to clean it (`down --clean`), with `CLEANUP_REQUIRED`.
 4. Then bring the project back on that port:
    - **The list in step 2 shows a container of the project:** run
-     `docker restart <ID>`, and check that it answers. In our tests, OrbStack did
-     not publish the port again by itself. The container keeps its ID, so silo
-     still owns it.
+     `docker restart <ID>`. In our tests, OrbStack did not publish the port again
+     by itself. The container keeps its ID, so silo still owns it.
    - **Anything else,** such as `TILT_PORT` or a program that Tilt runs: use
      silo in the warned project's folder, or with the same `--config` as the
      start. Run `silo status` and check that `Instance` names that project;
      `silo down` stops whichever project it finds. If the start failed or the
      stack still runs, run `silo down`. Then start again.
 
-The warning misses:
+   Check that the project answers on both `localhost` and `127.0.0.1`: another
+   program can hold only one of them.
 
-- a program that takes the port after the check, for example while a container
-  restarts during `up`
+The warning misses the programs below. With `--json`, `unchecked` names the ports
+of the first three:
+
 - a program beside a running container of the project that publishes the port
 - every program, while a container of the project uses host networking
 - a program that took the port of a container of the project which stopped during
   the check: silo looks at the containers and at the ports at different moments
+- a program that takes the port after the check, for example while a container
+  restarts during `up`
 - programs of other user accounts
 
 "Could not check this project's ports" means that the check failed or took over

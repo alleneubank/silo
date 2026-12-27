@@ -30,7 +30,7 @@ const networkAddress = Object.values(networkInterfaces()).flat().find(address =>
 describe("checkPortListeners", () => {
   for (const hostname of ["127.0.0.1", "0.0.0.0", "::1", ...(networkAddress ? [networkAddress] : [])]) test(`reports a program listening on ${hostname === networkAddress ? "a network address" : hostname}, and only its port`, async () => {
     const port = await listen(hostname);
-    expect(await checkPortListeners({ FREE_PORT: await freePort(), APP_PORT: port }, [], unchanged)).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port }] });
+    expect(await checkPortListeners({ FREE_PORT: await freePort(), APP_PORT: port }, [], unchanged)).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port }], unchecked: [] });
   });
 
   test("reports a UDP socket that accepts from anyone, not a connected one", async () => {
@@ -43,25 +43,32 @@ describe("checkPortListeners", () => {
     expect((await checkPortListeners({ APP_PORT: port, CLIENT_PORT: clientPort }, [], unchanged)).listeners).toEqual([{ name: "APP_PORT", port }]);
   });
 
-  test("a running container explains the port it publishes, but no other", async () => {
+  test("a port that a running container publishes is unchecked, but no other", async () => {
     const published = await listen(), other = await listen();
     const owned = [publishing(published)];
-    expect(await checkPortListeners({ WEB_PORT: published, APP_PORT: other }, owned, unchanged)).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port: other }] });
+    expect(await checkPortListeners({ WEB_PORT: published, APP_PORT: other }, owned, unchanged)).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port: other }], unchecked: [{ name: "WEB_PORT", port: published }] });
   });
 
-  test("a running container on the host's network may hold any port", async () => {
+  test("beside a running container on the host's network every port is unchecked, busy or not", async () => {
+    const port = await listen(), free = await freePort();
+    expect(await checkPortListeners({ APP_PORT: port, FREE_PORT: free }, [{ running: true, hostNetwork: true, publishedPorts: [] }], unchanged))
+      .toEqual({ complete: true, listeners: [], unchecked: [{ name: "APP_PORT", port }, { name: "FREE_PORT", port: free }] });
+  });
+
+  test("the port of a container that restarted since its first inspection is unchecked", async () => {
     const port = await listen();
-    expect(await checkPortListeners({ APP_PORT: port }, [{ running: true, hostNetwork: true, publishedPorts: [] }], unchanged)).toEqual({ complete: true, listeners: [] });
+    expect(await checkPortListeners({ APP_PORT: port }, [publishing(port, false)], async () => publishing(port))).toEqual({ complete: true, listeners: [], unchecked: [{ name: "APP_PORT", port }] });
   });
 
-  test("a container that restarted since its first inspection explains its port", async () => {
-    const port = await listen();
-    expect(await checkPortListeners({ APP_PORT: port }, [publishing(port, false)], async () => publishing(port))).toEqual({ complete: true, listeners: [] });
-  });
-
-  test("a stopped container explains nothing", async () => {
+  test("a stopped container leaves its port checked", async () => {
     const port = await listen(), owned = [publishing(port, false)];
-    expect((await checkPortListeners({ APP_PORT: port }, owned, unchanged)).listeners).toEqual([{ name: "APP_PORT", port }]);
+    expect(await checkPortListeners({ APP_PORT: port }, owned, unchanged)).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port }], unchecked: [] });
+  });
+
+  test("the port of a container that stops during the check is unchecked", async () => {
+    const web = await listen(), port = await listen();
+    expect(await checkPortListeners({ WEB_PORT: web, APP_PORT: port }, [publishing(web)], async () => publishing(web, false)))
+      .toEqual({ complete: true, listeners: [{ name: "APP_PORT", port }], unchecked: [{ name: "WEB_PORT", port: web }] });
   });
 
   test("many busy ports take one listing", async () => {
@@ -75,8 +82,8 @@ describe("checkPortListeners", () => {
     const port = await freePort();
     const slowly = async <T>(value: T, signal: AbortSignal) => Promise.race([Bun.sleep(150).then(() => value), untilAborted(signal)]);
     const check = (timeoutMs: number) => checkPortListeners({ APP_PORT: port }, [publishing(port, false)], (container, signal) => slowly(container, signal), signal => slowly(new Set([port]), signal), timeoutMs);
-    expect(await check(10_000)).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port }] });
-    expect(await check(200)).toEqual({ complete: false, listeners: [] });
+    expect(await check(10_000)).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port }], unchecked: [] });
+    expect(await check(200)).toEqual({ complete: false, listeners: [], unchecked: [] });
   });
 
   test("containers are inspected again one at a time, up to the first failure", async () => {
@@ -91,13 +98,13 @@ describe("checkPortListeners", () => {
       return container;
     };
     const owned = [1, 2, 3].map(other => publishing(other));
-    expect(await checkPortListeners({ APP_PORT: port }, owned, inspect(0), async () => new Set([port]))).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port }] });
-    expect(await checkPortListeners({ APP_PORT: port }, owned, inspect(2), async () => new Set([port]))).toEqual({ complete: false, listeners: [] });
+    expect(await checkPortListeners({ APP_PORT: port }, owned, inspect(0), async () => new Set([port]))).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port }], unchecked: [] });
+    expect(await checkPortListeners({ APP_PORT: port }, owned, inspect(2), async () => new Set([port]))).toEqual({ complete: false, listeners: [], unchecked: [] });
     expect({ started, together, running }).toEqual({ started: [1, 2, 3, 1, 2], together: 1, running: 0 });
   });
 
   test("a failing listing leaves the check incomplete without throwing", async () => {
-    expect(await checkPortListeners({ APP_PORT: 30_000 }, [], unchanged, async () => { throw new Error("listing failed"); })).toEqual({ complete: false, listeners: [] });
+    expect(await checkPortListeners({ APP_PORT: 30_000 }, [], unchanged, async () => { throw new Error("listing failed"); })).toEqual({ complete: false, listeners: [], unchecked: [] });
   });
 
   test("an interrupt during the listing still interrupts the command", async () => {

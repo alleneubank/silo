@@ -3,7 +3,9 @@ import { operationSignal } from "../utils/interrupt";
 import { logger } from "../utils/logger";
 import type { InspectedObject } from "./docker";
 
-export type PortCheck = { complete: boolean; listeners: { name: string; port: number }[] };
+type NamedPort = { name: string; port: number };
+/** `unchecked`: ports that a running container of the project may hold, where another program would go unnoticed. */
+export type PortCheck = { complete: boolean; listeners: NamedPort[]; unchecked: NamedPort[] };
 type PortHolder = Pick<InspectedObject, "running" | "hostNetwork" | "publishedPorts">;
 
 /** Docker lists no ports for a container on the host's network, so such a container may hold any of them. */
@@ -16,16 +18,18 @@ export const checkPortListeners = async <Container extends PortHolder>(ports: Re
   try {
     const signal = AbortSignal.timeout(timeoutMs);
     const listening = await readPorts(signal);
-    const found = Object.entries(ports).filter(([, port]) => listening.has(port) && !owned.some(mayHold(port)));
+    const named = Object.entries(ports).map(([name, port]) => ({ name, port }));
+    const found = named.filter(({ port }) => listening.has(port) && !owned.some(mayHold(port)));
     // A container of the project may have restarted since its first inspection. One at a time, so a failure leaves no inspection running.
     const current: PortHolder[] = [];
     if (found.length > 0) for (const container of owned) current.push(await inspectAgain(container, signal));
-    const listeners = found.filter(([, port]) => !current.some(mayHold(port))).map(([name, port]) => ({ name, port }));
-    for (const { name, port } of listeners) logger.warn(`Something already listens on ${name} (${port}). Unless it is intended or this project's own, clients may reach it instead. To see it: lsof -nP -iTCP:${port} -sTCP:LISTEN; lsof -nP -iUDP:${port} | grep -v -e '->'`);
-    return { complete: true, listeners };
+    const unchecked = named.filter(({ port }) => [...owned, ...current].some(mayHold(port)));
+    const listeners = found.filter(entry => !unchecked.includes(entry));
+    for (const { name, port } of listeners) logger.warn(`Another program may already be using ${name} (${port}). Requests can go to it instead of this project, which is fine if that is intended. See silo doc troubleshooting for what to do. To find it: lsof -nP -iTCP:${port} -sTCP:LISTEN; lsof -nP -iUDP:${port} | grep -v -e '->'`);
+    return { complete: true, listeners, unchecked };
   } catch (error) {
     operationSignal()?.throwIfAborted();
     logger.warn(`Could not check this project's ports for other listeners: ${error instanceof Error ? error.message : String(error)}`);
-    return { complete: false, listeners: [] };
+    return { complete: false, listeners: [], unchecked: [] };
   }
 };

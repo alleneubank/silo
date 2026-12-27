@@ -59,8 +59,11 @@ ports once before hooks, cluster or Tilt. One socket listing covers all ports.
 A listener is explained by a running container of the project that publishes its
 port or uses host networking; containers are inspected again before anything is
 reported, one at a time up to the first failure. Each unexplained listener gives one warning on stderr. The start
-continues and its exit status does not change. The whole check has 2 s; a failure
-or timeout gives `complete: false` and no listeners. Once the check has returned,
+continues and its exit status does not change. Every port that such a container
+may hold, at either inspection, is in `unchecked`, whether or not anything
+listens on it, and gives no warning: another program there would go unnoticed.
+`complete` says only that the check finished. The whole check has 2 s; a failure
+or timeout gives `complete: false` and empty lists. Once the check has returned,
 JSON results and errors carry `portCheck`, except that an interrupted `ci` keeps
 its fixed response. The field is absent when `up` finds its stack already live,
 which does not check, and when an interrupt ends `up` during the check. An

@@ -18,7 +18,7 @@ last output of a failed command, or sees that a container did not publish its
 assigned port or published an unclaimed one. Other conflicts go unnoticed or get
 another code: a program that listens only on `::1`, for example, goes unnoticed
 beside a container published on `127.0.0.1`. In our tests, OrbStack on macOS
-reported none, so there `up` and `ci` check for listeners first and warn: see "Something already listens on" in `silo doc troubleshooting`.
+reported none, so there `up` and `ci` check for listeners first and warn: see "Another program may already be using" in `silo doc troubleshooting`.
 
 All ports, final resource names, overlapping Docker namespace prefixes, and
 physical file targets commit together under SQLite `BEGIN IMMEDIATE`. A unique
