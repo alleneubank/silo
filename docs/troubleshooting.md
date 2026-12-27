@@ -141,6 +141,21 @@ refuse. A replaced snapshot or parent directory is not deleted. Restore the
 owner's original recorded object only when its identity is understood; do not
 edit `.silo.lock` or the SQLite store to manufacture permission.
 
+`PATH_CONFLICT: file-target/... belongs to PROJECT` for the env file means that
+another project has claimed this file name in this folder. That project can
+still use the file, or its folder was deleted without `silo down --clean` and
+the file system gave the folder's number to yours. In both cases, set `output`
+in `silo.toml` to a file in another folder of your project, then rerun:
+
+```toml
+output = "silo-out/dev.env"
+```
+
+Use a new folder, or one kept for silo output. Another instance name does not
+help. Leave the current folder where it is: other projects can have files in it
+that silo recognizes by the folder's number. If the new folder is refused too,
+choose one more.
+
 ## PORT_BIND_CONFLICT
 
 A native process occupied a claimed port after probing, or a backend published

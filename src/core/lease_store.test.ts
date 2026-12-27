@@ -1035,6 +1035,37 @@ describe("atomic account leases", () => {
   });
 });
 
+test("an env file claimed by another project is refused with an output folder as the way out", async () => {
+  const outer = project("outer");
+  const inner = project("outer/web");
+  const holder = await open(inner);
+  try {
+    await holder.allocate(allocation(inner, "inner", 4300), claims("inner", 4300), targets(inner));
+  } finally { holder.finish(); }
+  const held = ProjectOperation.inspect(inner, storePath);
+
+  const withOutput = (output: string) => [
+    { role: "env" as const, target: prepareFileTarget(outer, output, "env") },
+    ...targets(outer).filter(t => t.role !== "env"),
+  ];
+  const requester = await open(outer);
+  try {
+    const refusal = await requester.allocate(allocation(outer, "outer", 4301), claims("outer", 4301), withOutput("web/.localnet.env"))
+      .then(() => null, (error: unknown) => error);
+    expect(refusal).toMatchObject({ code: "PATH_CONFLICT", details: { owner: fs.realpathSync(inner) } });
+    const text = (refusal as Error).message;
+    expect(text).toContain(`belongs to ${fs.realpathSync(inner)}`);
+    expect(text).toContain("set output to a file in another folder of this project");
+    expect(text).toContain("Another instance name does not help");
+    expect(text).not.toContain("choose another name");
+
+    await requester.allocate(allocation(outer, "outer", 4301), claims("outer", 4301), withOutput("silo-out/.localnet.env"));
+    writeEnvAndLockfile(requester);
+    expect(readFileSync(path.join(outer, "silo-out/.localnet.env"), "utf8")).toContain("4301");
+  } finally { requester.finish(); }
+  expect(ProjectOperation.inspect(inner, storePath)).toEqual(held);
+});
+
 describe("volume device-number recovery (#108)", () => {
   const rewriteStoredDevice = (oldDev: string, newDev: string, projectId?: string) => {
     const db = new Database(storePath);
