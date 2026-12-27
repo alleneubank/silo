@@ -283,6 +283,8 @@ export const openDatabase = (storePath: string, readonly: boolean, create = !rea
   }
 };
 
+const OUTPUT_WAY_OUT = "in silo.toml, set output to a file in another folder of this project: a new one, or one kept for silo output. Another instance name does not help. The claim stays even if that project's folder was deleted.";
+
 const unallocatedAndUnlocked = (row: ProjectRow): boolean => row.generation === 0 && row.operation_token === null;
 
 const RELEASE_WARNING = "release permanently gives up the project's ports, names, and ID, and any leftover snapshot files moved back will fail with PATH_CONFLICT until removed";
@@ -1054,7 +1056,7 @@ export class ProjectOperation {
     return new Set([...claimed, ...slotted]);
   }
 
-  private insertClaim(claim: Claim, generation: number): void {
+  private insertClaim(claim: Claim, generation: number, wayOut = "choose another name or output."): void {
     const conflict = this.db.query<{ resource: string; root: string }, [string, string, string, number, string, string]>(
       `SELECT resource, root FROM claims JOIN projects ON projects.id = claims.project_id
        WHERE domain = ? AND (resource = ? OR (is_prefix = 1 AND substr(?, 1, length(resource)) = resource)
@@ -1067,7 +1069,7 @@ export class ProjectOperation {
     if (conflict || slotHolder) {
       const owner = conflict?.root ?? `a slot run in ${slotHolder!.root}`;
       const code = claim.domain === "host-port" ? "PORT_CLAIM_CONFLICT" : claim.domain === "file-target" ? "PATH_CONFLICT" : "NAME_CONFLICT";
-      throw new SiloError(`${code}: ${claim.domain}/${claim.resource} belongs to ${owner}; choose another name or output.`, code, { details: { owner, resource: claim } });
+      throw new SiloError(`${code}: ${claim.domain}/${claim.resource} belongs to ${owner}; ${wayOut}`, code, { details: { owner, resource: claim } });
     }
     this.db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES (?, ?, ?, ?, ?)").run(claim.domain, claim.resource, this.projectId, generation, claim.prefix ? 1 : 0);
   }
@@ -1120,7 +1122,7 @@ export class ProjectOperation {
       this.db.query("INSERT INTO allocations (project_id, generation, snapshot, phase) VALUES (?, ?, ?, 'reserved')").run(this.projectId, generation, JSON.stringify(AllocationSchema.parse(persistedAllocation)));
       for (const claim of claims) this.insertClaim(claim, generation);
       for (const receipt of receipts) {
-        this.insertClaim({ domain: "file-target", resource: receipt.target.key }, generation);
+        this.insertClaim({ domain: "file-target", resource: receipt.target.key }, generation, receipt.role === "env" ? OUTPUT_WAY_OUT : undefined);
         this.db.query("INSERT INTO files (project_id, generation, role, receipt) VALUES (?, ?, ?, ?)").run(this.projectId, generation, receipt.role, JSON.stringify(receipt));
       }
       this.db.query("UPDATE projects SET generation = ? WHERE id = ? AND operation_token = ? AND generation = ?").run(generation, this.projectId, this.token, this.generation);

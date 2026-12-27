@@ -11,7 +11,7 @@ import { prepareTiltEnvironment, withAllocation } from "./prepare";
 
 export const up = async (name: string | undefined, options: {
   config: string; force: boolean; profile: string | undefined;
-  executorEntrypoint?: string;
+  executorEntrypoint?: string; onPortCheck?: Parameters<typeof prepareTiltEnvironment>[1];
 }): Promise<boolean> => {
   const started = await withAllocation(name, options, async (owner, allocation): Promise<{ command: RunningCommand; root: string; projectId: string; generation: number } | null> => {
     let existing;
@@ -27,7 +27,7 @@ export const up = async (name: string | undefined, options: {
       logger.info("Run down before changing it. Parallel stacks need separate roots and names.");
       return null;
     }
-    const env = await prepareTiltEnvironment(owner);
+    const env = await prepareTiltEnvironment(owner, options.onPortCheck);
     const config = storedConfig(allocation);
     const command = await startTilt(owner, env, config.tilt?.webMode);
     const current = owner.current()!.allocation;

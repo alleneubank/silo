@@ -4,7 +4,7 @@ import { SiloError } from "../utils/errors";
 import { ObservedBackendReceiptSchema } from "../core/lease_types";
 import type { Allocation, AnonymousVolume, BackendReceipt, ObservedBackendReceipt } from "../core/lease_types";
 
-export type BackendContext = { readonly root: string };
+export type BackendContext = { readonly root: string; readonly signal?: AbortSignal | undefined };
 
 export const MAX_OBJECTS = 10_000;
 const TOOL_TIMEOUT_MS = 5000;
@@ -19,6 +19,7 @@ const InspectSchema = z.object({
   Id: z.string().optional(), Name: z.string(), Created: z.string().optional(), CreatedAt: z.string().optional(),
   Labels: LabelsSchema, Config: z.object({ Labels: LabelsSchema }).optional(),
   HostConfig: z.object({
+    NetworkMode: z.string().optional(),
     Binds: z.array(z.string()).max(256).nullable().optional(),
     Mounts: z.array(z.object({ Type: z.string(), Source: z.string().optional(), Target: z.string() })).max(256).optional(),
     VolumesFrom: z.array(z.string()).max(256).nullable().optional(),
@@ -29,11 +30,11 @@ const InspectSchema = z.object({
 });
 export type NamespaceEntry = { kind: BackendReceipt["kind"]; name: string; id: string };
 export type InspectedObject = {
-  receipt: ObservedBackendReceipt; publishedPorts: number[]; bindings: Record<string, number[]>; running: boolean;
+  receipt: ObservedBackendReceipt; publishedPorts: number[]; bindings: Record<string, number[]>; running: boolean; hostNetwork: boolean;
   volumeMounts: { name: string; destination: string }[];
 };
 export const query = async (argv: string[], context: BackendContext): Promise<string> => {
-  const result = await runCommand(argv, { cwd: context.root, timeoutMs: TOOL_TIMEOUT_MS, context: argv.slice(0, 3).join(" "), stdio: "pipe" });
+  const result = await runCommand(argv, { cwd: context.root, timeoutMs: TOOL_TIMEOUT_MS, context: argv.slice(0, 3).join(" "), stdio: "pipe", ...(context.signal && { signal: context.signal }) });
   if (result.exitCode !== 0) throw new SiloError(`ENGINE_UNAVAILABLE: ${argv.slice(0, 3).join(" ")} failed; absence is not established`, "ENGINE_UNAVAILABLE");
   return result.stdout;
 };
@@ -91,7 +92,7 @@ export const inspectObject = async (entry: NamespaceEntry, source: BackendReceip
   const publishedPorts = Object.values(bindings).flat();
   if (publishedPorts.some(p => !Number.isSafeInteger(p) || p < 1 || p > 65535)) throw new SiloError("ENGINE_UNAVAILABLE: invalid Docker publication", "ENGINE_UNAVAILABLE");
   const volumeMounts = (value.Mounts ?? []).flatMap(mount => mount.Type === "volume" ? [{ name: mount.Name, destination: mount.Destination }] : []);
-  return { receipt, publishedPorts, bindings, running: value.State?.Running ?? false, volumeMounts };
+  return { receipt, publishedPorts, bindings, running: value.State?.Running ?? false, hostNetwork: value.HostConfig?.NetworkMode === "host", volumeMounts };
 };
 
 /** The first container referencing the named volume; every container state can hold a reference, including created and stopped. */

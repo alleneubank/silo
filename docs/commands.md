@@ -267,6 +267,53 @@ must be a separate append-only target and cannot alias a generated file.
 and the current project. Errors carry a stable `code` and message, with
 read-only listings for `LEGACY_STATE`. Diagnostics go to stderr.
 
+On macOS, results and errors of `up` and `ci` also carry the check for other
+programs on the project's ports:
+
+```json
+"portCheck": {
+  "complete": true,
+  "listeners": [{ "name": "APP_PORT", "port": 3000 }],
+  "unchecked": [{ "name": "API_PORT", "port": 3001 }]
+}
+```
+
+- `complete`: the check finished. If it is `false`, both lists are empty and any
+  port may be taken.
+- `listeners`: another program may already be using these ports.
+- `unchecked`: silo did not check these ports, because a running container of the
+  project publishes them or uses host networking. Another program may use them
+  too. This is normal when the project's containers already run, such as on a
+  second `ci`.
+
+A listener does not change the exit status. **A script that must not reach
+another program goes on only if the command succeeded, `complete` is `true`,
+`listeners` is empty, and none of the ports it needs is in `unchecked`.** If a
+port it needs is in `unchecked`, run `silo down` and start again: `down` removes
+the project's Compose containers, so the next start checks their ports. This
+example runs `down` first, for a script on macOS with `jq` that needs two ports:
+
+```bash
+silo down || exit 1
+result=$(silo ci --json) || exit 1
+jq -e '.portCheck | .complete == true and .listeners == [] and
+  (any(.unchecked[].name; IN("APP_PORT", "API_PORT")) | not)' <<<"$result" >/dev/null ||
+  { echo "Another program may be using a port of this project" >&2; exit 1; }
+```
+
+`silo down` keeps a k3d cluster, so the ports that its containers publish stay in
+`unchecked`: `K3D_API_PORT`, `K3D_REGISTRY_PORT`, and any port that `k3d.args`
+publishes. If the script needs one of them, use `silo down --delete-cluster`,
+which deletes the cluster. What an empty result can still miss is in
+`silo doc troubleshooting`.
+
+Without `portCheck`, do not conclude anything; the example then stops. silo does
+not check on Linux, when `up` finds its stack already running, or when the
+command fails earlier. An interrupted `ci` never carries it, even after a
+finished check; an interrupted `up` carries it only if the check had finished.
+
+`up` prints its JSON when Tilt ends. The warning on stderr comes before the start.
+
 Interrupting `up`, `ci` or `down` with SIGINT, SIGTERM or SIGHUP (closing the
 terminal) exits 130, 143 or 129 and names `status` and `down` as the next steps. With `--json`, it returns one
 `INTERRUPTED` error with a top-level `signal` field. The first interrupt stops
