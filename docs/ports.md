@@ -13,10 +13,11 @@ Ports are scalar host-wide claims: TCP, UDP, IPv4 and IPv6 use the same number
 domain, shared with `silo run` slot port blocks. Native binds are availability hints, not reservations.
 A non-silo process can win a later bind; silo fails rather than renumbering an
 exported generation, killing the listener, or treating its response as success.
-On Linux, Docker reports such a port and the start fails with
-`PORT_BIND_CONFLICT`. On macOS, OrbStack starts the container without an error,
-so `up` and `ci` check for listeners first and warn. The warning does not stop
-the start: see "Something already listens on" in `silo doc troubleshooting`.
+When Docker or Tilt reports that a port is taken, the start fails with
+`PORT_BIND_CONFLICT`. They do not report every conflict: a program that listens
+only on `::1` goes unnoticed beside a container published on `127.0.0.1`. On
+macOS, OrbStack reports none, so `up` and `ci` check for listeners first and
+warn: see "Something already listens on" in `silo doc troubleshooting`.
 
 All ports, final resource names, overlapping Docker namespace prefixes, and
 physical file targets commit together under SQLite `BEGIN IMMEDIATE`. A unique

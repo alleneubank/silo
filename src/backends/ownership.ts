@@ -73,7 +73,6 @@ const exactK3dNames = async (claims: Claim[], owned: BackendReceipt[], context: 
   }
 };
 
-/** Resolves to the claimed objects that already exist, each matching its receipt. */
 export const assertNamesAvailable = async (claims: Claim[], context: BackendContext, owned: BackendReceipt[] = []): Promise<InspectedObject[]> => {
   await exactK3dNames(claims, owned, context);
   const entries = await enumerate(context);

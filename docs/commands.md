@@ -274,12 +274,20 @@ programs on the project's ports:
 "portCheck": { "complete": true, "listeners": [{ "name": "APP_PORT", "port": 3000 }] }
 ```
 
-A listener does not change the exit status, so a script that must not run
-against another program has to read this field. `complete: false` means silo
-could not check every port. The field is absent when no check ran: on Linux,
-when `up` finds its stack already running, when `ci` was interrupted, or when
-the command failed before the check. `up` prints its JSON when Tilt ends; the
-warning on stderr comes before the start.
+A listener does not change the exit status, so a script that must not reach
+another program reads both fields:
+
+- `complete: false`: silo could not check the ports. `listeners` is empty, and
+  the ports may be taken.
+- `complete: true` with an empty list: silo found nothing to report. It does not
+  report a program beside a running container of the project that publishes the
+  same port, or any program while such a container uses host networking.
+- No `portCheck`: do not conclude anything. silo does not check on Linux, when
+  `up` finds its stack already running, or when the command fails earlier. An
+  interrupted `ci` never carries it, even after a finished check; an interrupted
+  `up` carries it only if the check had finished.
+
+`up` prints its JSON when Tilt ends. The warning on stderr comes before the start.
 
 Interrupting `up`, `ci` or `down` with SIGINT, SIGTERM or SIGHUP (closing the
 terminal) exits 130, 143 or 129 and names `status` and `down` as the next steps. With `--json`, it returns one

@@ -159,28 +159,34 @@ Otherwise clients may reach that program instead of the project. OrbStack starts
 a container on a taken port without an error, and `docker ps` shows the port as
 published. **The exit status does not show it either: a script that reads only
 the exit status of `silo ci` still sees success.** With `--json`, read
-`portCheck.listeners`.
+`portCheck` as described in `silo doc commands`.
 
-1. Run the two `lsof` commands from the warning to see what listens. If it is
-   OrbStack, the port usually belongs to another container or Linux machine; do
-   not stop OrbStack itself.
-2. Free the port through its owner.
-3. Run `docker restart <container>` for the project's container. In tests,
-   OrbStack did not publish the port again by itself, and restarting another
-   container did not help. A restart keeps the container's ID, so silo still
-   owns it.
+1. Run the two `lsof` commands from the warning. In the UDP list, `->` marks a
+   connected client, not a listener; the command leaves those out.
+2. Check that the listener is not the project's own, such as a container that
+   was restarting during the check. `docker ps --filter publish=<port>` names
+   the container that publishes the port. If `lsof` shows OrbStack, the port
+   belongs to a container or Linux machine; do not stop OrbStack itself.
+3. If it is another program, free the port through its owner.
+4. Then bring the project back on that port:
+   - **A container of the project publishes it** (`docker ps --filter
+     publish=<port>`): run `docker restart <container>`, and check that it
+     answers. In tests, OrbStack did not publish the port again by itself. The
+     container keeps its ID, so silo still owns it.
+   - **Anything else,** such as `TILT_PORT` or a program that Tilt runs: run
+     `silo status`. If the start failed or the stack still runs, run `silo down`.
+     Then start again.
 
-The warning cannot show everything. It misses:
+The warning misses:
 
 - a program that takes the port after the check, for example while a container
   restarts during `up`
-- a program beside a container of the project that is already running and
-  publishes the port
-- every port, while a container of the project uses host networking
+- a program beside a running container of the project that publishes the port
+- every program, while a container of the project uses host networking
 - programs of other user accounts
 
-"Could not check every port for other listeners" means that the check itself
-failed or took too long. The start continues.
+"Could not check this project's ports" means that the check failed or took over
+two seconds. The start continues.
 
 ## CLEANUP_REQUIRED
 

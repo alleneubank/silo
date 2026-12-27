@@ -8,6 +8,7 @@ import { janitorBinary } from "../core/janitor";
 import { runHooks } from "../hooks/runner";
 import { ensureCluster, writeKubeconfig } from "../backends/k3d";
 import { advertiseLocalRegistry } from "../backends/registry";
+import { inspectObject } from "../backends/docker";
 import { checkPortListeners, type PortCheck } from "../backends/port_listeners";
 import { assertEngine, assertNamesAvailable } from "../backends/ownership";
 import { resolveRegistryAdvertiseSettings } from "../core/registry";
@@ -42,7 +43,8 @@ export const prepareTiltEnvironment = async (owner: ProjectOperation, onPortChec
   await assertEngine(owner);
   const owned = await assertNamesAvailable(owner.resourceClaims(), owner, owner.resources());
   // On macOS the engine runs in a virtual machine and may not report a port that is already taken.
-  if (process.platform === "darwin") onPortCheck?.(await checkPortListeners(current.allocation.state.ports, owned));
+  if (process.platform === "darwin") onPortCheck?.(await checkPortListeners(current.allocation.state.ports, owned, signal =>
+    Promise.all(owned.filter(object => object.receipt.kind === "container").map(({ receipt }) => inspectObject(receipt, receipt.source, { root: owner.root, signal })))));
   writeEnvAndLockfile(owner);
   const env = processEnvironment(owner);
   await runHooks(owner, { hooks: config.hooks["pre-up"], env, phase: "pre-up" });

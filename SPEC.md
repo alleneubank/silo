@@ -54,16 +54,16 @@ Published generation ports never drift to match a backend's accidental bind.
 Silo never kills a non-silo listener or treats its response as readiness.
 
 REQ-PORT-001: on macOS, where the Docker engine runs in a virtual machine and
-may publish a taken port without an error, `up` and `ci` check once before hooks,
-cluster or Tilt for listeners on the generation's ports. A port is
-skipped when a running container of the project publishes it, and every port is
-skipped while one of them uses host networking. Each other listener gives
-one warning on stderr. The start continues and its exit status does not change.
-JSON results and errors carry `portCheck` with `complete` and `listeners`
-(`name`, `port`); the field is absent when no check ran. A listing that fails or
-exceeds 2 s ends the check with `complete: false`. An interrupt still stops the
-command. Checks: `src/backends/port_listeners.test.ts` and
-`src/commands/ci.test.ts`, listener warning case.
+may publish a taken port without an error, `up` and `ci` check the generation's
+ports once before hooks, cluster or Tilt. One socket listing covers all ports.
+A listener is explained by a running container of the project that publishes its
+port or uses host networking; containers are inspected again before anything is
+reported. Each unexplained listener gives one warning on stderr. The start
+continues and its exit status does not change. The whole check has 2 s; a failure
+or timeout gives `complete: false` and no listeners. JSON results and errors carry
+`portCheck`, except that an interrupted `ci` keeps its fixed response. An
+interrupt stops the listing. Checks: `src/backends/port_listeners.test.ts`,
+`src/utils/exec.test.ts`, and `src/commands/ci.test.ts`, listener warning case.
 
 REQ-ROOT-001: project lookup matches the canonical path and directory inode
 and requires either the recorded `st_dev` or continuity proof when only the
