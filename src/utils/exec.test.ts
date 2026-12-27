@@ -43,3 +43,19 @@ exit 7
     }
   }, 30_000);
 }
+
+test("a command that exits during a cancellable probe stops the probe", async () => {
+  const pidFile = path.join(base, "abandoned.pid");
+  const source = `import { runCommand } from ${JSON.stringify(path.join(import.meta.dir, "exec.ts"))};
+void runCommand(["/bin/sh", "-c", 'echo $$ > "$0"; exec sleep 60', ${JSON.stringify(pidFile)}], { timeoutMs: 30_000, context: "probe", stdio: "pipe", signal: new AbortController().signal });
+while (!(await Bun.file(${JSON.stringify(pidFile)}).text().catch(() => "")).endsWith("\\n")) await Bun.sleep(10);
+process.exit(3);`;
+  const proc = Bun.spawn([process.execPath, "-e", source], { stdout: "ignore", stderr: "pipe", timeout: 15_000 });
+  expect(await proc.exited, await new Response(proc.stderr).text()).toBe(3);
+  const probe = Number(readFileSync(pidFile, "utf8"));
+  const deadline = Date.now() + 5000;
+  while (!processAbsent(probe) && Date.now() < deadline) await Bun.sleep(10);
+  const stopped = processAbsent(probe);
+  if (!stopped) process.kill(probe, "SIGKILL");
+  expect(stopped).toBe(true);
+});

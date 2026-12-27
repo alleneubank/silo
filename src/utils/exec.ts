@@ -34,6 +34,10 @@ const toText = async (reader: ReadableStreamDefaultReader<Uint8Array>): Promise<
   throw new Error("Unreachable output limit");
 };
 
+/** A detached command misses the terminal's signals, so an exit that skips its cancellation stops it here. */
+const runningCommands = new Set<Bun.Subprocess>();
+process.on("exit", () => { for (const command of runningCommands) command.kill("SIGKILL"); });
+
 export async function runCommand(cmd: string[], options: CommandOptions): Promise<CommandResult> {
   const { cwd, env, timeoutMs, context, stdio = "inherit" } = options;
   const signal = operationSignal(options.signal);
@@ -45,6 +49,7 @@ export async function runCommand(cmd: string[], options: CommandOptions): Promis
     // executor probes remain in Janitor's group and stop with the executor.
     stdin: "ignore", stdout: stdio, stderr: stdio, detached: options.ownGroup === true || signal !== undefined,
   });
+  runningCommands.add(proc);
   const stdout = typeof proc.stdout === "object" ? proc.stdout.getReader() : null;
   const stderr = typeof proc.stderr === "object" ? proc.stderr.getReader() : null;
   const cancel = async () => {
@@ -67,6 +72,7 @@ export async function runCommand(cmd: string[], options: CommandOptions): Promis
     signal?.throwIfAborted();
     throw error;
   } finally {
+    runningCommands.delete(proc);
     await Promise.all([stdout?.cancel(), stderr?.cancel()]);
     stdout?.releaseLock();
     stderr?.releaseLock();
