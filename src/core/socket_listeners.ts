@@ -27,12 +27,12 @@ const missing = (error: unknown): boolean => error instanceof Error && "code" in
 
 // Validate the whole observation, through its final newline, before using any
 // row as evidence of absence.
-const linuxAccepts = async (table: Table, chunks: AsyncIterable<string>, port: number): Promise<boolean> => {
+const linuxTablePorts = async (table: Table, chunks: AsyncIterable<string>): Promise<Set<number>> => {
   const endpoint = table.endsWith("6") ? /^[0-9A-F]{32}:[0-9A-F]{4}$/ : /^[0-9A-F]{8}:[0-9A-F]{4}$/;
   const validState = table.startsWith("tcp") ? /^(0[1-9A-D])$/ : /^(01|07)$/;
   const acceptingState = table.startsWith("tcp") ? "0A" : "07";
   let headerSeen = false;
-  let accepts = false;
+  const accepts = new Set<number>();
   const consume = (line: string): void => {
     if (!headerSeen) {
       headerSeen = true;
@@ -48,7 +48,7 @@ const linuxAccepts = async (table: Table, chunks: AsyncIterable<string>, port: n
         !validState.test(state) || !/^[0-9A-F]{8}:[0-9A-F]{8}$/.test(queues) ||
         !/^[0-9A-F]{2}:[0-9A-F]{8}$/.test(timer) || !/^[0-9A-F]{8}$/.test(retransmits) ||
         ![uid, timeout, inode].every(value => /^\d+$/.test(value))) refuse(`${table}: malformed socket row`);
-    if (state === acceptingState && Number.parseInt(local.slice(-4), 16) === port) accepts = true;
+    if (state === acceptingState) accepts.add(Number.parseInt(local.slice(-4), 16));
   };
   let pending = "";
   for await (const chunk of chunks) {
@@ -61,9 +61,9 @@ const linuxAccepts = async (table: Table, chunks: AsyncIterable<string>, port: n
   return accepts;
 };
 
-const linuxAbsent = async (port: number, source: Extract<Observation, { platform: "linux" }>, signal: AbortSignal): Promise<boolean> => {
+const linuxPorts = async (source: Extract<Observation, { platform: "linux" }>, signal: AbortSignal): Promise<Set<number>> => {
   const observations = await Promise.all(TABLES.map(async table => {
-    try { return { table, accepts: await linuxAccepts(table, source.readTable(`/proc/net/${table}`, signal), port) }; }
+    try { return { table, accepts: await linuxTablePorts(table, source.readTable(`/proc/net/${table}`, signal)) }; }
     catch (error) {
       if (table.endsWith("6") && missing(error)) return { table, accepts: null };
       throw error;
@@ -75,7 +75,7 @@ const linuxAbsent = async (port: number, source: Extract<Observation, { platform
   if (missingIPv6.length > 0 && (missingIPv6.length !== 2 || await source.exists(IPV6_SYSCTL, signal))) {
     refuse("missing IPv6 socket table without proof that IPv6 is unavailable");
   }
-  return !observations.some(({ accepts }) => accepts === true);
+  return new Set(observations.flatMap(({ accepts }) => [...accepts ?? []]));
 };
 
 const TCP_STATES = new Set(["CLOSED", "LISTEN", "SYN_SENT", "SYN_RCVD", "ESTABLISHED", "CLOSE_WAIT", "FIN_WAIT_1", "CLOSING", "LAST_ACK", "FIN_WAIT_2", "TIME_WAIT"]);
@@ -93,7 +93,7 @@ const endpointPort = (endpoint: string): number => {
   return port;
 };
 
-const lsofAccepts = (line: string, port: number): boolean => {
+const lsofPort = (line: string): number | null => {
   const fields = line.split("\0");
   if (fields.pop() !== "" || !/^f\d+$/.test(fields.shift() ?? "")) refuse("lsof: malformed file record");
   const values = new Map<string, string>();
@@ -110,19 +110,19 @@ const lsofAccepts = (line: string, port: number): boolean => {
   if (endpoints[1] !== undefined) endpointPort(endpoints[1]);
   if (protocol === "UDP") {
     if (values.has("T")) refuse("lsof: unexpected UDP state");
-    return localPort === port && endpoints.length === 1;
+    return endpoints.length === 1 ? localPort : null;
   }
   const state = values.get("T") ?? "";
   if (!state.startsWith("ST=") || !TCP_STATES.has(state.slice(3))) refuse("lsof: missing or unknown TCP state");
-  return localPort === port && state === "ST=LISTEN";
+  return state === "ST=LISTEN" ? localPort : null;
 };
 
-const darwinAbsent = async (port: number, source: Extract<Observation, { platform: "darwin" }>, signal: AbortSignal): Promise<boolean> => {
+const darwinPorts = async (source: Extract<Observation, { platform: "darwin" }>, signal: AbortSignal): Promise<Set<number>> => {
   const { exitCode, stdout, stderr } = await source.listSockets(signal);
   if (exitCode !== 0 || stderr !== "" || !stdout.endsWith("\0\n") || stdout.length > OBSERVATION_BYTES_MAX) refuse("lsof: failed or incomplete listing");
   let files = 0;
   let processSeen = false;
-  let accepts = false;
+  const accepts = new Set<number>();
   for (const line of stdout.slice(0, -1).split("\n")) {
     if (line.endsWith("\0") && /^p[1-9]\d*$/.test(line.slice(0, -1))) {
       if (processSeen && files === 0) refuse("lsof: incomplete process record");
@@ -130,25 +130,26 @@ const darwinAbsent = async (port: number, source: Extract<Observation, { platfor
       files = 0;
     } else {
       if (!processSeen) refuse("lsof: missing process record");
-      const accepting = lsofAccepts(line, port);
-      accepts ||= accepting;
+      const port = lsofPort(line);
+      if (port !== null) accepts.add(port);
       files++;
     }
   }
   if (!processSeen || files === 0) refuse("lsof: no complete socket records");
-  return !accepts;
+  return accepts;
+};
+
+/** Every port with a TCP listener or a peerless UDP socket, from one complete listing. */
+const observePorts = async (source: Observation, signal: AbortSignal): Promise<Set<number>> => {
+  if (source.platform === "linux") return await linuxPorts(source, signal);
+  if (source.platform === "darwin") return await darwinPorts(source, signal);
+  return refuse("listener observation is supported only on Linux and macOS");
 };
 
 /** A failed observation rejects; callers retain ownership on rejection. */
 export const createListenerProbe = (source: Observation, timeoutMs = SOCKET_TABLE_TIMEOUT_MS) => (port: number): Promise<boolean> => {
   const cancellation = new AbortController();
-  const observe = async () => {
-    switch (source.platform) {
-      case "linux": return await linuxAbsent(port, source, cancellation.signal);
-      case "darwin": return await darwinAbsent(port, source, cancellation.signal);
-      case "unsupported": return refuse("listener observation is supported only on Linux and macOS");
-    }
-  };
+  const observe = async () => !(await observePorts(source, cancellation.signal)).has(port);
   return withTimeout({ result: observe(), cancel: () => cancellation.abort() }, timeoutMs, `socket observation for port ${port}`, operationSignal());
 };
 
@@ -174,3 +175,4 @@ const nativeObservation = (): Observation => {
 };
 
 export const checkListenerAbsent = createListenerProbe(nativeObservation());
+export const readListeningPorts = (signal: AbortSignal): Promise<Set<number>> => observePorts(nativeObservation(), signal);

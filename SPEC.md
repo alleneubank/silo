@@ -53,6 +53,23 @@ explicit name/path conflicts refuse. Generated names have a bounded retry.
 Published generation ports never drift to match a backend's accidental bind.
 Silo never kills a non-silo listener or treats its response as readiness.
 
+REQ-PORT-001: on macOS, where the Docker engine runs in a virtual machine and
+may publish a taken port without an error, `up` and `ci` check the generation's
+ports once before hooks, cluster or Tilt. One socket listing covers all ports.
+A listener is explained by a running container of the project that publishes its
+port or uses host networking; containers are inspected again before anything is
+reported, one at a time up to the first failure. Each unexplained listener gives one warning on stderr. The start
+continues and its exit status does not change. Every port that such a container
+may hold, at either inspection, is in `unchecked`, whether or not anything
+listens on it, and gives no warning: another program there would go unnoticed.
+`complete` says only that the check finished. The whole check has 2 s; a failure
+or timeout gives `complete: false` and empty lists. Once the check has returned,
+JSON results and errors carry `portCheck`, except that an interrupted `ci` keeps
+its fixed response. The field is absent when `up` finds its stack already live,
+which does not check, and when an interrupt ends `up` during the check. An
+interrupt stops the listing or inspection. Checks: `src/backends/port_listeners.test.ts`,
+`src/utils/exec.test.ts`, and `src/commands/ci.test.ts`, listener warning case.
+
 REQ-ROOT-001: project lookup matches the canonical path and directory inode
 and requires either the recorded `st_dev` or continuity proof when only the
 volume's `st_dev` changed across a remount or restart (on filesystems whose
