@@ -4,6 +4,7 @@ import path from "node:path";
 import { writeFileSync } from "node:fs";
 import { withTimeout } from "./utils/timeout";
 import { SiloError } from "./utils/errors";
+import type { PortCheck } from "./backends/port_listeners";
 import { logger, setVerbose, setStructuredOutput } from "./utils/logger";
 import { assertNoLegacyState } from "./core/legacy_check";
 import { DOC_TOPICS } from "./commands/doc-topics";
@@ -348,6 +349,7 @@ Examples:
 let jsonOutput = Bun.argv.includes("--json");
 let jsonResultStarted = false;
 let removeInterruptHandlers = () => {};
+let portCheck: PortCheck | undefined;
 let operationInterrupts: OperationInterrupts | undefined;
 const JSON_OUTPUT_TIMEOUT_MS = 30_000;
 type JsonEmission = { kind: "result"; value: unknown } | { kind: "interrupt"; signal: InterruptSignal };
@@ -406,7 +408,7 @@ const printJsonResult = async (config: string, enabled: boolean, changed: boolea
   if (!enabled) return;
   const { readStatus } = await import("./commands/status");
   operationInterrupts?.signal.throwIfAborted();
-  await writeJsonResult({ kind: "result", value: readStatus(config, changed) });
+  await writeJsonResult({ kind: "result", value: { ...readStatus(config, changed), ...(portCheck && { portCheck }) } });
 };
 
 const main = async (): Promise<void> => {
@@ -496,6 +498,7 @@ const main = async (): Promise<void> => {
         const mod = await import("./commands/up");
         const changed = await mod.up(args[0], {
           executorEntrypoint: import.meta.path,
+          onPortCheck: check => { portCheck = check; },
           config: values.config,
           force: values.force,
           profile: values.profile,
@@ -564,6 +567,7 @@ const main = async (): Promise<void> => {
         const mod = await import("./commands/ci");
         const changed = await mod.ci(args[0], {
           executorEntrypoint: import.meta.path,
+          onPortCheck: check => { portCheck = check; },
           config: values.config,
           force: values.force,
           profile: values.profile,
@@ -636,7 +640,7 @@ main().catch(async (error: unknown) => {
   if (jsonOutput) {
     if (jsonResultStarted) console.error(`silo error: ${error instanceof Error ? error.message : "JSON output failed"}`);
     else {
-      try { await writeJsonResult({ kind: "result", value: errorResult(error) }); }
+      try { await writeJsonResult({ kind: "result", value: { ...errorResult(error), ...(portCheck && { portCheck }) } }); }
       catch (writeError) { console.error(`silo error: ${writeError instanceof Error ? writeError.message : "JSON output failed"}`); }
     }
     return;

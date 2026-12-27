@@ -19,7 +19,7 @@ beforeAll(async () => {
   bin = path.join(base, "bin");
   mkdirSync(account);
   mkdirSync(bin);
-  writeFileSync(path.join(bin, "tilt"), "#!/bin/sh\nprintf ready > ready\nif test -f reconcile-probe; then touch cancel-probe; exit 0; fi\nif test -f quick-ci; then exit 0; fi\nexec sleep 60\n", { mode: 0o755 });
+  writeFileSync(path.join(bin, "tilt"), "#!/bin/sh\nprintf ready > ready\nif test -f reconcile-probe; then touch cancel-probe; exit 0; fi\nif test -f quick-ci; then exit 0; fi\nif test -f failing-ci; then exit 1; fi\nexec sleep 60\n", { mode: 0o755 });
   writeFileSync(path.join(bin, "docker"), `#!/bin/sh
 if test -f cancel-probe; then echo $$ > probe.pid; printf ready > probe-ready; exec sleep 60; fi
 if test -f k3d-fixture; then exec bun ${JSON.stringify(path.resolve(import.meta.dir, "fixtures/docker.ts"))} "$@"; fi
@@ -741,3 +741,50 @@ test("V6: 61 concurrent worktrees refresh stale st_dev in one store without busy
     } finally { db.close(); }
   } finally { rmSync(burstBase, { recursive: true }); }
 }, 120_000);
+
+test("ci reports a program on a project port and still starts", async () => {
+  // Only macOS looks for listeners. This build looks on every platform.
+  let looksEverywhere = false;
+  const everyPlatform: Bun.BunPlugin = {
+    name: "listener-check-on-every-platform",
+    setup(build) {
+      build.onLoad({ filter: /\/commands\/prepare\.ts$/ }, async args => {
+        const source = await Bun.file(args.path).text();
+        const contents = source.replace('process.platform === "darwin"', "true");
+        looksEverywhere = contents !== source;
+        return { contents, loader: "ts" };
+      });
+    },
+  };
+  const outdir = path.join(base, "listener-check");
+  const build = await Bun.build({ entrypoints: [path.resolve(import.meta.dir, "../cli.ts")], target: "bun", outdir, plugins: [privateAccount(account), everyPlatform] });
+  if (!build.success) throw new AggregateError(build.logs, "Private CLI build failed");
+  const root = path.join(base, "listener");
+  mkdirSync(root);
+  writeFileSync(path.join(root, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\nAPP_PORT = "random"\n');
+  writeFileSync(path.join(root, "quick-ci"), "");
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: account, CI: "false", GITHUB_ACTIONS: "false" };
+  const silo = async (...args: string[]) => {
+    const proc = Bun.spawn([process.execPath, path.join(outdir, "cli.js"), ...args, "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+    const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    return { exitCode, result: JSON.parse(stdout), stderr };
+  };
+  const reserved = await silo("env", "listener");
+  const port: number = reserved.result.project.allocation.state.ports.APP_PORT;
+  expect(reserved.result).not.toHaveProperty("portCheck");
+
+  const program = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
+  try {
+    const started = await silo("ci");
+    expect(started.exitCode, started.stderr).toBe(0);
+    expect(started.result.portCheck).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port }] });
+    expect(started.stderr).toContain(`Something already listens on APP_PORT (${port})`);
+
+    unlinkSync(path.join(root, "quick-ci"));
+    writeFileSync(path.join(root, "failing-ci"), "");
+    const failed = await silo("ci");
+    expect(failed.exitCode).toBe(1);
+    expect(failed.result).toMatchObject({ code: "COMMAND_FAILED", portCheck: { complete: true, listeners: [{ name: "APP_PORT", port }] } });
+  } finally { program.stop(true); }
+  expect(looksEverywhere).toBe(true);
+}, 60_000);

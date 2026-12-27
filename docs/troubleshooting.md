@@ -149,6 +149,39 @@ is not killed and its HTTP response is not treated as readiness. Identify
 and resolve it through its owner, then run `down` to reconcile. A remaining
 TCP/UDP listener blocks clean and reallocation.
 
+## "Something already listens on ..."
+
+On macOS, `up` and `ci` print this warning when a program already listens on one
+of the project's ports, and then start as usual. Nothing is wrong if that is
+intended, such as an app run by hand on its assigned port.
+
+Otherwise clients may reach that program instead of the project. OrbStack starts
+a container on a taken port without an error, and `docker ps` shows the port as
+published. **The exit status does not show it either: a script that reads only
+the exit status of `silo ci` still sees success.** With `--json`, read
+`portCheck.listeners`.
+
+1. Run the two `lsof` commands from the warning to see what listens. If it is
+   OrbStack, the port usually belongs to another container or Linux machine; do
+   not stop OrbStack itself.
+2. Free the port through its owner.
+3. Run `docker restart <container>` for the project's container. In tests,
+   OrbStack did not publish the port again by itself, and restarting another
+   container did not help. A restart keeps the container's ID, so silo still
+   owns it.
+
+The warning cannot show everything. It misses:
+
+- a program that takes the port after the check, for example while a container
+  restarts during `up`
+- a program beside a container of the project that is already running and
+  publishes the port
+- every port, while a container of the project uses host networking
+- programs of other user accounts
+
+"Could not check every port for other listeners" means that the check itself
+failed or took too long. The start continues.
+
 ## CLEANUP_REQUIRED
 
 After Ctrl+C, inspect `status`. A reconciled `retained` instance can restart

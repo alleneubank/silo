@@ -267,6 +267,20 @@ must be a separate append-only target and cannot alias a generated file.
 and the current project. Errors carry a stable `code` and message, with
 read-only listings for `LEGACY_STATE`. Diagnostics go to stderr.
 
+On macOS, results and errors of `up` and `ci` also carry the check for other
+programs on the project's ports:
+
+```json
+"portCheck": { "complete": true, "listeners": [{ "name": "APP_PORT", "port": 3000 }] }
+```
+
+A listener does not change the exit status, so a script that must not run
+against another program has to read this field. `complete: false` means silo
+could not check every port. The field is absent when no check ran: on Linux,
+when `up` finds its stack already running, when `ci` was interrupted, or when
+the command failed before the check. `up` prints its JSON when Tilt ends; the
+warning on stderr comes before the start.
+
 Interrupting `up`, `ci` or `down` with SIGINT, SIGTERM or SIGHUP (closing the
 terminal) exits 130, 143 or 129 and names `status` and `down` as the next steps. With `--json`, it returns one
 `INTERRUPTED` error with a top-level `signal` field. The first interrupt stops

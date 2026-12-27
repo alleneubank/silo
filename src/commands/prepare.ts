@@ -8,6 +8,7 @@ import { janitorBinary } from "../core/janitor";
 import { runHooks } from "../hooks/runner";
 import { ensureCluster, writeKubeconfig } from "../backends/k3d";
 import { advertiseLocalRegistry } from "../backends/registry";
+import { checkPortListeners, type PortCheck } from "../backends/port_listeners";
 import { assertEngine, assertNamesAvailable } from "../backends/ownership";
 import { resolveRegistryAdvertiseSettings } from "../core/registry";
 import { SiloError } from "../utils/errors";
@@ -25,7 +26,7 @@ const processEnvironment = (owner: ProjectOperation): Record<string, string> => 
   };
 };
 
-export const prepareTiltEnvironment = async (owner: ProjectOperation): Promise<Record<string, string>> => {
+export const prepareTiltEnvironment = async (owner: ProjectOperation, onPortCheck?: (check: PortCheck) => void): Promise<Record<string, string>> => {
   const current = owner.current();
   if (!current) throw new Error("Cannot launch an unallocated project");
   if (current.phase === "cleanup-required" || owner.launches().some(l => l.phase === "granted" || (l.phase === "exited" && !l.reconciled))) {
@@ -39,7 +40,9 @@ export const prepareTiltEnvironment = async (owner: ProjectOperation): Promise<R
   // Install the supervisor before any hook, cluster or registry effect.
   janitorBinary(process.env);
   await assertEngine(owner);
-  await assertNamesAvailable(owner.resourceClaims(), owner, owner.resources());
+  const owned = await assertNamesAvailable(owner.resourceClaims(), owner, owner.resources());
+  // On macOS the engine runs in a virtual machine and may not report a port that is already taken.
+  if (process.platform === "darwin") onPortCheck?.(await checkPortListeners(current.allocation.state.ports, owned));
   writeEnvAndLockfile(owner);
   const env = processEnvironment(owner);
   await runHooks(owner, { hooks: config.hooks["pre-up"], env, phase: "pre-up" });

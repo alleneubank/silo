@@ -73,15 +73,19 @@ const exactK3dNames = async (claims: Claim[], owned: BackendReceipt[], context: 
   }
 };
 
-export const assertNamesAvailable = async (claims: Claim[], context: BackendContext, owned: BackendReceipt[] = []): Promise<void> => {
+/** Resolves to the claimed objects that already exist, each matching its receipt. */
+export const assertNamesAvailable = async (claims: Claim[], context: BackendContext, owned: BackendReceipt[] = []): Promise<InspectedObject[]> => {
   await exactK3dNames(claims, owned, context);
   const entries = await enumerate(context);
+  const existing: InspectedObject[] = [];
   for (const entry of entries.filter(e => selected(e, claims))) {
     const prior = owned.find(r => r.kind === entry.kind && r.name === entry.name);
     if (!prior) return conflict(entry);
     const current = await inspectObject(entry, prior.source, context);
     assertResourceMatch(prior, current.receipt, entry);
+    existing.push(current);
   }
+  return existing;
 };
 
 /** k3d tools omit runtime labels; its cluster label and owned cache bind the generation. */

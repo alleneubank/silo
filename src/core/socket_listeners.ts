@@ -173,4 +173,6 @@ const nativeObservation = (): Observation => {
   }
 };
 
-export const checkListenerAbsent = createListenerProbe(nativeObservation());
+export const createNativeListenerProbe = (timeoutMs?: number) => createListenerProbe(nativeObservation(), timeoutMs);
+
+export const checkListenerAbsent = createNativeListenerProbe();
