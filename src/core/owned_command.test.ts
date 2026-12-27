@@ -43,11 +43,11 @@ const entrypoint = (distribution: Distribution): string[] => {
   return [process.execPath, path.join(base, "bundle", "owned_cli.js")];
 };
 
-const bundledExecutor = (root: string, timeout: number, env: Record<string, string> = {}) => {
+const bundledExecutor = <Input extends "pipe" | number>(root: string, timeout: number, stdin: Input, env: Record<string, string> = {}) => {
   mkdirSync(root);
   const id = randomUUID();
   const proc = Bun.spawn([...entrypoint("bundled.js"), "__silo_execute", id, root, randomUUID(), "1", "parent"], {
-    cwd: root, env: { ...process.env, ...env }, detached: true, stdin: "pipe", stdout: "pipe", stderr: "pipe", timeout,
+    cwd: root, env: { ...process.env, ...env }, detached: true, stdin, stdout: "pipe", stderr: "pipe", timeout,
   });
   writeFileSync(path.join(root, "executor.pid"), String(proc.pid));
   return { id, proc, reader: proc.stdout.getReader(), stderr: new Response(proc.stderr).text() };
@@ -171,7 +171,7 @@ for (const distribution of ["source", "standalone"] as const) {
 for (const refusal of ["held-open grant timeout", "cancellation before grant"] as const) {
   test(`bundled executor exits after ${refusal} while its grant writer stays open`, async () => {
     const root = path.join(base, refusal.replaceAll(" ", "-"));
-    const { id, proc, reader, stderr } = bundledExecutor(root, 55_000);
+    const { id, proc, reader, stderr } = bundledExecutor(root, 55_000, "pipe");
     try {
       const handshake = await withTimeout({ result: reader.read(), cancel: () => reader.cancel() }, 5000, "test executor handshake");
       expect(new TextDecoder().decode(handshake.value)).toBe(`SILO_GATE ${id} ${proc.pid} ${proc.pid}\n`);
@@ -202,7 +202,14 @@ for (let attempt = 0; attempt < 16; attempt++) {
   const signal = (["SIGINT", "SIGTERM", "SIGHUP"] as const)[attempt % 3];
   test(`bundled executor refuses a stop delivered before its valid grant (${attempt}, ${signal})`, async () => {
     const root = path.join(base, `stop-first-${attempt}`);
-    const { id, proc, reader, stderr } = bundledExecutor(root, 15_000, { SILO_FIXTURE_HOLD_BEFORE_GRANT: root });
+    // Bun closes a "pipe" stdin some time after end() resolves. The executor must find the whole grant and its end
+    // at the release, so this test writes and closes a named pipe itself. Its own read end keeps a write to an
+    // executor that has already ended from failing first.
+    const fifo = path.join(base, `stop-first-${attempt}.fifo`);
+    expect(Bun.spawnSync(["mkfifo", fifo], { timeout: 1000 }).exitCode).toBe(0);
+    const grantReader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+    const grantWriter = openSync(fifo, constants.O_WRONLY);
+    const { id, proc, reader, stderr } = bundledExecutor(root, 15_000, grantReader, { SILO_FIXTURE_HOLD_BEFORE_GRANT: root });
     try {
       const deadline = Date.now() + 5000;
       while (!existsSync(path.join(root, "held"))) {
@@ -219,8 +226,8 @@ for (let attempt = 0; attempt < 16; attempt++) {
         supervisorPid: process.pid, supervisorIdentity: "test-parent", leaderPid: proc.pid, groupId: proc.pid,
         exitCode: null, reconciled: false, terminal: false,
       };
-      proc.stdin.write(JSON.stringify(grant));
-      await proc.stdin.end();
+      writeFileSync(grantWriter, JSON.stringify(grant));
+      closeSync(grantWriter);
       writeFileSync(path.join(root, "release"), "");
       const [exitCode, trailing, diagnostic] = await withTimeout({
         result: Promise.all([proc.exited, reader.read(), stderr]),
@@ -233,6 +240,7 @@ for (let attempt = 0; attempt < 16; attempt++) {
       await proc.exited;
       await reader.cancel();
       reader.releaseLock();
+      closeSync(grantReader);
     }
   }, 20_000);
 }
