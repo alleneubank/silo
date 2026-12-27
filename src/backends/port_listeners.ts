@@ -11,14 +11,15 @@ const mayHold = (port: number) => ({ running, hostNetwork, publishedPorts }: Por
   running && (hostNetwork || publishedPorts.includes(port));
 
 /** Warns about listeners that the project's containers do not explain. A check that fails or takes too long is reported, never thrown. */
-export const checkPortListeners = async (ports: Record<string, number>, owned: PortHolder[], inspectAgain: (signal: AbortSignal) => Promise<PortHolder[]>,
+export const checkPortListeners = async <Container extends PortHolder>(ports: Record<string, number>, owned: Container[], inspectAgain: (container: Container, signal: AbortSignal) => Promise<PortHolder>,
   readPorts = readListeningPorts, timeoutMs = 2000): Promise<PortCheck> => {
   try {
     const signal = AbortSignal.timeout(timeoutMs);
     const listening = await readPorts(signal);
     const found = Object.entries(ports).filter(([, port]) => listening.has(port) && !owned.some(mayHold(port)));
-    // A container of the project may have restarted since its first inspection.
-    const current = found.length === 0 ? [] : await inspectAgain(signal);
+    // A container of the project may have restarted since its first inspection. One at a time, so a failure leaves no inspection running.
+    const current: PortHolder[] = [];
+    if (found.length > 0) for (const container of owned) current.push(await inspectAgain(container, signal));
     const listeners = found.filter(([, port]) => !current.some(mayHold(port))).map(([name, port]) => ({ name, port }));
     for (const { name, port } of listeners) logger.warn(`Something already listens on ${name} (${port}). Unless it is intended or this project's own, clients may reach it instead. To see it: lsof -nP -iTCP:${port} -sTCP:LISTEN; lsof -nP -iUDP:${port} | grep -v -e '->'`);
     return { complete: true, listeners };

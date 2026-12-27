@@ -281,7 +281,8 @@ another program reads both fields:
   the ports may be taken.
 - `complete: true` with an empty list: silo found nothing to report. It does not
   report a program beside a running container of the project that publishes the
-  same port, or any program while such a container uses host networking.
+  same port, or any program while such a container uses host networking. The
+  whole list of what it misses is in `silo doc troubleshooting`.
 - No `portCheck`: do not conclude anything. silo does not check on Linux, when
   `up` finds its stack already running, or when the command fails earlier. An
   interrupted `ci` never carries it, even after a finished check; an interrupted

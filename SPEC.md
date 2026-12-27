@@ -58,11 +58,13 @@ may publish a taken port without an error, `up` and `ci` check the generation's
 ports once before hooks, cluster or Tilt. One socket listing covers all ports.
 A listener is explained by a running container of the project that publishes its
 port or uses host networking; containers are inspected again before anything is
-reported. Each unexplained listener gives one warning on stderr. The start
+reported, one at a time up to the first failure. Each unexplained listener gives one warning on stderr. The start
 continues and its exit status does not change. The whole check has 2 s; a failure
-or timeout gives `complete: false` and no listeners. JSON results and errors carry
-`portCheck`, except that an interrupted `ci` keeps its fixed response. An
-interrupt stops the listing. Checks: `src/backends/port_listeners.test.ts`,
+or timeout gives `complete: false` and no listeners. Once the check has returned,
+JSON results and errors carry `portCheck`, except that an interrupted `ci` keeps
+its fixed response. The field is absent when `up` finds its stack already live,
+which does not check, and when an interrupt ends `up` during the check. An
+interrupt stops the listing or inspection. Checks: `src/backends/port_listeners.test.ts`,
 `src/utils/exec.test.ts`, and `src/commands/ci.test.ts`, listener warning case.
 
 REQ-ROOT-001: project lookup matches the canonical path and directory inode

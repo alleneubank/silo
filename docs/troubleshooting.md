@@ -155,27 +155,38 @@ On macOS, `up` and `ci` print this warning when a program already listens on one
 of the project's ports, and then start as usual. Nothing is wrong if that is
 intended, such as an app run by hand on its assigned port.
 
-Otherwise clients may reach that program instead of the project. OrbStack starts
-a container on a taken port without an error, and `docker ps` shows the port as
-published. **The exit status does not show it either: a script that reads only
-the exit status of `silo ci` still sees success.** With `--json`, read
-`portCheck` as described in `silo doc commands`.
+Otherwise clients may reach that program instead of the project. In our tests,
+OrbStack started a container on a taken port without an error, and `docker ps`
+showed the port as published. **The exit status does not show it either: a
+script that reads only the exit status of `silo ci` still sees success.** With
+`--json`, read `portCheck` as described in `silo doc commands`.
 
 1. Run the two `lsof` commands from the warning. In the UDP list, `->` marks a
    connected client, not a listener; the command leaves those out.
 2. Check that the listener is not the project's own, such as a container that
-   was restarting during the check. `docker ps --filter publish=<port>` names
-   the container that publishes the port. If `lsof` shows OrbStack, the port
+   was restarting during the check. This lists the containers that publish the
+   port:
+
+   ```bash
+   docker ps --filter publish=<port>/tcp --filter publish=<port>/udp \
+     --format 'table {{.ID}}\t{{.Names}}\t{{.Ports}}'
+   ```
+
+   In `PORTS`, the number before `->` must be the port from the warning, or a
+   range that contains it, and `/tcp` or `/udp` must match the `lsof` command
+   that showed the listener. `NAMES` shows whose container it is. If `lsof` shows OrbStack, the port
    belongs to a container or Linux machine; do not stop OrbStack itself.
 3. If it is another program, free the port through its owner.
 4. Then bring the project back on that port:
-   - **A container of the project publishes it** (`docker ps --filter
-     publish=<port>`): run `docker restart <container>`, and check that it
-     answers. In tests, OrbStack did not publish the port again by itself. The
-     container keeps its ID, so silo still owns it.
-   - **Anything else,** such as `TILT_PORT` or a program that Tilt runs: run
-     `silo status`. If the start failed or the stack still runs, run `silo down`.
-     Then start again.
+   - **The list in step 2 shows a container of the project:** run
+     `docker restart <ID>`, and check that it answers. In our tests, OrbStack did
+     not publish the port again by itself. The container keeps its ID, so silo
+     still owns it.
+   - **Anything else,** such as `TILT_PORT` or a program that Tilt runs: use
+     silo in the warned project's folder, or with the same `--config` as the
+     start. Run `silo status` and check that `Instance` names that project;
+     `silo down` stops whichever project it finds. If the start failed or the
+     stack still runs, run `silo down`. Then start again.
 
 The warning misses:
 
@@ -183,6 +194,8 @@ The warning misses:
   restarts during `up`
 - a program beside a running container of the project that publishes the port
 - every program, while a container of the project uses host networking
+- a program that took the port of a container of the project which stopped during
+  the check: silo looks at the containers and at the ports at different moments
 - programs of other user accounts
 
 "Could not check this project's ports" means that the check failed or took over
