@@ -6,15 +6,17 @@ import { startOwnedCommand } from "../owned_command";
 import { prepareFileTarget } from "../file_target";
 
 /**
- * Holds the executor's main thread once its SIGTERM handler is installed, and
- * before it reads its grant: writes `held` into `directory`, then waits for
- * `release` there. A signal sent meanwhile is taken natively at the latest when
- * the thread's next system call returns, but its JavaScript handler cannot run.
+ * Holds the executor's main thread once it has reported its group, and before
+ * it reads its grant: writes `held` into `directory`, then waits for `release`
+ * there. A signal sent meanwhile is taken natively at the latest when the
+ * thread's next system call returns, but its JavaScript handler cannot run.
  */
 const holdBeforeGrant = (directory: string): void => {
-  const hold = () => {
-    if (process.listenerCount("SIGTERM") === 0) return;
-    process.off("newListener", hold);
+  const log = console.log;
+  console.log = (...values: unknown[]) => {
+    log(...values);
+    if (!String(values[0]).startsWith("SILO_GATE ")) return;
+    console.log = log;
     writeFileSync(path.join(directory, "held"), "");
     const deadline = Date.now() + 5000;
     while (!existsSync(path.join(directory, "release"))) {
@@ -22,7 +24,6 @@ const holdBeforeGrant = (directory: string): void => {
       Bun.sleepSync(5);
     }
   };
-  process.on("newListener", hold);
 };
 
 const holdDirectory = process.env.SILO_FIXTURE_HOLD_BEFORE_GRANT;

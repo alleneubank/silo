@@ -127,7 +127,7 @@ Linux, if the executor was suspended with SIGSTOP and is continued while a stop
 is waiting, the command may still start: the kernel can hand the stop to a
 helper thread of the runtime, and the executor's last check can run before that
 thread has passed it on. Silo never suspends an executor. A command started
-this way did not exist when the stop was sent, so it gets no SIGTERM from it.
+this way did not exist when the stop was sent, so it never gets that signal.
 It runs until it finishes or, when Janitor is stopping the group, until
 Janitor's SIGKILL after the grace period. A stop that arrives after the
 executor's last check does not prevent the start. Check:

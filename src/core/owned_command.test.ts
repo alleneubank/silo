@@ -198,40 +198,44 @@ for (const refusal of ["held-open grant timeout", "cancellation before grant"] a
   }, 60_000);
 }
 
-for (let attempt = 0; attempt < 16; attempt++) test(`bundled executor refuses a stop delivered before its valid grant (${attempt})`, async () => {
-  const root = path.join(base, `stop-first-${attempt}`);
-  const { id, proc, reader, stderr } = bundledExecutor(root, 10_000, { SILO_FIXTURE_HOLD_BEFORE_GRANT: root });
-  try {
-    const deadline = Date.now() + 5000;
-    while (!existsSync(path.join(root, "held"))) {
-      expect(Date.now(), "the executor did not report its installed handler").toBeLessThan(deadline);
-      await Bun.sleep(5);
+for (let attempt = 0; attempt < 16; attempt++) {
+  const signal = (["SIGINT", "SIGTERM", "SIGHUP"] as const)[attempt % 3];
+  test(`bundled executor refuses a stop delivered before its valid grant (${attempt}, ${signal})`, async () => {
+    const root = path.join(base, `stop-first-${attempt}`);
+    const { id, proc, reader, stderr } = bundledExecutor(root, 15_000, { SILO_FIXTURE_HOLD_BEFORE_GRANT: root });
+    try {
+      const deadline = Date.now() + 5000;
+      while (!existsSync(path.join(root, "held"))) {
+        if (proc.exitCode !== null || proc.signalCode !== null) throw new Error(`The executor ended before its hold: ${proc.signalCode ?? proc.exitCode}\n${await stderr}`);
+        expect(Date.now(), "the executor did not reach its hold").toBeLessThan(deadline);
+        await Bun.sleep(5);
+      }
+      const handshake = await withTimeout({ result: reader.read(), cancel: () => reader.cancel() }, 5000, "test executor handshake");
+      expect(new TextDecoder().decode(handshake.value)).toBe(`SILO_GATE ${id} ${proc.pid} ${proc.pid}\n`);
+      proc.kill(signal);
+      const grant: Extract<Launch, { phase: "granted" }> = {
+        id, phase: "granted", kind: "stop-first", effect: "none",
+        command: ["/bin/sh", "-c", "printf executed > must-not-exist"],
+        supervisorPid: process.pid, supervisorIdentity: "test-parent", leaderPid: proc.pid, groupId: proc.pid,
+        exitCode: null, reconciled: false, terminal: false,
+      };
+      proc.stdin.write(JSON.stringify(grant));
+      await proc.stdin.end();
+      writeFileSync(path.join(root, "release"), "");
+      const [exitCode, trailing, diagnostic] = await withTimeout({
+        result: Promise.all([proc.exited, reader.read(), stderr]),
+        cancel: () => { if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL"); },
+      }, 2000, "refusal of a stop delivered first");
+      expect({ exitCode, diagnostic, eof: trailing.done, executed: existsSync(path.join(root, "must-not-exist")) })
+        .toEqual({ exitCode: 77, diagnostic: "", eof: true, executed: false });
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+      await proc.exited;
+      await reader.cancel();
+      reader.releaseLock();
     }
-    proc.kill("SIGTERM");
-    const grant: Extract<Launch, { phase: "granted" }> = {
-      id, phase: "granted", kind: "stop-first", effect: "none",
-      command: ["/bin/sh", "-c", "printf executed > must-not-exist"],
-      supervisorPid: process.pid, supervisorIdentity: "test-parent", leaderPid: proc.pid, groupId: proc.pid,
-      exitCode: null, reconciled: false, terminal: false,
-    };
-    proc.stdin.write(JSON.stringify(grant));
-    await proc.stdin.end();
-    writeFileSync(path.join(root, "release"), "");
-    const handshake = await withTimeout({ result: reader.read(), cancel: () => reader.cancel() }, 5000, "test executor handshake");
-    expect(new TextDecoder().decode(handshake.value)).toBe(`SILO_GATE ${id} ${proc.pid} ${proc.pid}\n`);
-    const [exitCode, trailing, diagnostic] = await withTimeout({
-      result: Promise.all([proc.exited, reader.read(), stderr]),
-      cancel: () => { if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL"); },
-    }, 2000, "refusal of a stop delivered first");
-    expect({ exitCode, diagnostic, eof: trailing.done, executed: existsSync(path.join(root, "must-not-exist")) })
-      .toEqual({ exitCode: 77, diagnostic: "", eof: true, executed: false });
-  } finally {
-    if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
-    await proc.exited;
-    await reader.cancel();
-    reader.releaseLock();
-  }
-}, 20_000);
+  }, 20_000);
+}
 
 test("a finished non-capture command releases a blocked output pipe within its stop window", async () => {
   const root = path.join(base, "blocked-output");
