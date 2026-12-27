@@ -1035,6 +1035,37 @@ describe("atomic account leases", () => {
   });
 });
 
+test("an env file claimed by another project is refused with an output folder as the way out", async () => {
+  const outer = project("outer");
+  const inner = project("outer/web");
+  const holder = await open(inner);
+  try {
+    await holder.allocate(allocation(inner, "inner", 4300), claims("inner", 4300), targets(inner));
+  } finally { holder.finish(); }
+  const held = ProjectOperation.inspect(inner, storePath);
+
+  const withOutput = (output: string) => [
+    { role: "env" as const, target: prepareFileTarget(outer, output, "env") },
+    ...targets(outer).filter(t => t.role !== "env"),
+  ];
+  const requester = await open(outer);
+  try {
+    const refusal = await requester.allocate(allocation(outer, "outer", 4301), claims("outer", 4301), withOutput("web/.localnet.env"))
+      .then(() => null, (error: unknown) => error);
+    expect(refusal).toMatchObject({ code: "PATH_CONFLICT", details: { owner: fs.realpathSync(inner) } });
+    const text = (refusal as Error).message;
+    expect(text).toContain(`belongs to ${fs.realpathSync(inner)}`);
+    expect(text).toContain("set output to a file in another folder of this project");
+    expect(text).toContain("Another instance name does not help");
+    expect(text).not.toContain("choose another name");
+
+    await requester.allocate(allocation(outer, "outer", 4301), claims("outer", 4301), withOutput("silo-out/.localnet.env"));
+    writeEnvAndLockfile(requester);
+    expect(readFileSync(path.join(outer, "silo-out/.localnet.env"), "utf8")).toContain("4301");
+  } finally { requester.finish(); }
+  expect(ProjectOperation.inspect(inner, storePath)).toEqual(held);
+});
+
 describe("volume device-number recovery (#108)", () => {
   const rewriteStoredDevice = (oldDev: string, newDev: string, projectId?: string) => {
     const db = new Database(storePath);
@@ -1473,7 +1504,10 @@ describe("volume device-number recovery (#108)", () => {
     // peer: B is parked on a unique stale placeholder device keeping its inode, ports and names,
     // while a brand-new project (no existing row) colliding with an unmounted or busy peer refuses.
     const peerForms = ["missing", "recloned", "unprovable", "busy", "file-at-path", "file-target-only"] as const;
+    // Each case has its own store: a folder deleted in one case can give its inode, and so its claims, to a later one.
+    const useStore = (name: string): void => { storePath = path.join(base, `store-${name}`, "leases.sqlite"); };
     for (const [idx, form] of peerForms.entries()) {
+      useStore(form);
       const a = project(`proven-a-${form}`);
       const b = project(`peer-b-${form}`);
       const portA = 4200 + idx * 2;
@@ -1573,6 +1607,7 @@ describe("volume device-number recovery (#108)", () => {
     }
 
     // A brand-new project (creating) colliding with an unmounted or busy peer STILL refuses with Finding 3 texts
+    useStore("creating-unmounted");
     const unmounted = project("creating-unmounted");
     const opU = await open(unmounted);
     try {
@@ -1588,6 +1623,7 @@ describe("volume device-number recovery (#108)", () => {
     } finally { dbN.close(); }
     await expect(open(newcomer1)).rejects.toThrow(/separate disk that is not mounted.*attach that disk first/s);
 
+    useStore("creating-busy");
     const busyPeer = project("creating-busy");
     const opBusy = await open(busyPeer);
     try {
