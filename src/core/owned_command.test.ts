@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -43,11 +43,11 @@ const entrypoint = (distribution: Distribution): string[] => {
   return [process.execPath, path.join(base, "bundle", "owned_cli.js")];
 };
 
-const bundledExecutor = (root: string, timeout: number) => {
+const bundledExecutor = (root: string, timeout: number, env: Record<string, string> = {}) => {
   mkdirSync(root);
   const id = randomUUID();
   const proc = Bun.spawn([...entrypoint("bundled.js"), "__silo_execute", id, root, randomUUID(), "1", "parent"], {
-    cwd: root, detached: true, stdin: "pipe", stdout: "pipe", stderr: "pipe", timeout,
+    cwd: root, env: { ...process.env, ...env }, detached: true, stdin: "pipe", stdout: "pipe", stderr: "pipe", timeout,
   });
   writeFileSync(path.join(root, "executor.pid"), String(proc.pid));
   return { id, proc, reader: proc.stdout.getReader(), stderr: new Response(proc.stderr).text() };
@@ -198,54 +198,16 @@ for (const refusal of ["held-open grant timeout", "cancellation before grant"] a
   }, 60_000);
 }
 
-/** A FIFO with no room left, so its next writer blocks until `drain` empties it. */
-const fullPipe = (file: string) => {
-  expect(Bun.spawnSync(["mkfifo", file], { timeout: 1000 }).exitCode).toBe(0);
-  const reader = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
-  const filler = openSync(file, constants.O_WRONLY | constants.O_NONBLOCK);
-  const fill = Buffer.alloc(4096, ".");
-  let filled = 0;
-  for (let size = fill.length; size >= 1;) {
-    try { filled += writeSync(filler, fill, 0, size); }
-    catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "EAGAIN")) throw error;
-      size = Math.floor(size / 2);
-    }
-  }
-  closeSync(filler);
-  const drain = () => { for (let left = filled; left > 0;) left -= readSync(reader, fill, 0, Math.min(left, fill.length), null); };
-  return { reader, writer: openSync(file, constants.O_WRONLY), drain };
-};
-
-const SIGTERM_BIT = 1n << BigInt(os.constants.signals.SIGTERM - 1);
-
-/** Waits until the process's `caught` or `pending` signal mask holds, or no longer holds, SIGTERM. */
-const waitForSigterm = async (pid: number, mask: "caught" | "pending", present: boolean): Promise<void> => {
-  const deadline = Date.now() + 5000;
-  while (true) {
-    const read = Bun.spawnSync(["ps", "-o", `${mask}=`, "-p", String(pid)], { timeout: 1000 });
-    if (read.exitCode === 0 && ((BigInt(`0x${read.stdout.toString().trim()}`) & SIGTERM_BIT) !== 0n) === present) return;
-    expect(Date.now()).toBeLessThan(deadline);
-    await Bun.sleep(10);
-  }
-};
-
 for (let attempt = 0; attempt < 16; attempt++) test(`bundled executor refuses a stop delivered before its valid grant (${attempt})`, async () => {
   const root = path.join(base, `stop-first-${attempt}`);
-  mkdirSync(root);
-  const id = randomUUID();
-  // The executor blocks on writing its handshake, after it has installed its
-  // handlers and before it can act on the stop or read the grant.
-  const output = fullPipe(path.join(root, "output.fifo"));
-  const proc = Bun.spawn([...entrypoint("bundled.js"), "__silo_execute", id, root, randomUUID(), "1", "parent"], {
-    cwd: root, detached: true, stdin: "pipe", stdout: output.writer, stderr: "pipe", timeout: 10_000,
-  });
-  closeSync(output.writer);
-  const stderr = new Response(proc.stderr).text();
+  const { id, proc, reader, stderr } = bundledExecutor(root, 10_000, { SILO_FIXTURE_HOLD_BEFORE_GRANT: root });
   try {
-    await waitForSigterm(proc.pid, "caught", true);
+    const deadline = Date.now() + 5000;
+    while (!existsSync(path.join(root, "held"))) {
+      expect(Date.now(), "the executor did not report its installed handler").toBeLessThan(deadline);
+      await Bun.sleep(5);
+    }
     proc.kill("SIGTERM");
-    await waitForSigterm(proc.pid, "pending", false);
     const grant: Extract<Launch, { phase: "granted" }> = {
       id, phase: "granted", kind: "stop-first", effect: "none",
       command: ["/bin/sh", "-c", "printf executed > must-not-exist"],
@@ -254,17 +216,20 @@ for (let attempt = 0; attempt < 16; attempt++) test(`bundled executor refuses a 
     };
     proc.stdin.write(JSON.stringify(grant));
     await proc.stdin.end();
-    output.drain();
-    const [exitCode, diagnostic] = await withTimeout({
-      result: Promise.all([proc.exited, stderr]),
+    writeFileSync(path.join(root, "release"), "");
+    const handshake = await withTimeout({ result: reader.read(), cancel: () => reader.cancel() }, 5000, "test executor handshake");
+    expect(new TextDecoder().decode(handshake.value)).toBe(`SILO_GATE ${id} ${proc.pid} ${proc.pid}\n`);
+    const [exitCode, trailing, diagnostic] = await withTimeout({
+      result: Promise.all([proc.exited, reader.read(), stderr]),
       cancel: () => { if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL"); },
     }, 2000, "refusal of a stop delivered first");
-    expect({ exitCode, diagnostic, stdout: readFileSync(output.reader, "utf8"), executed: existsSync(path.join(root, "must-not-exist")) })
-      .toEqual({ exitCode: 77, diagnostic: "", stdout: `SILO_GATE ${id} ${proc.pid} ${proc.pid}\n`, executed: false });
+    expect({ exitCode, diagnostic, eof: trailing.done, executed: existsSync(path.join(root, "must-not-exist")) })
+      .toEqual({ exitCode: 77, diagnostic: "", eof: true, executed: false });
   } finally {
     if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
     await proc.exited;
-    closeSync(output.reader);
+    await reader.cancel();
+    reader.releaseLock();
   }
 }, 20_000);
 

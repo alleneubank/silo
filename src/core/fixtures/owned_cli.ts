@@ -5,6 +5,29 @@ import { ProjectOperation } from "../lease_store";
 import { startOwnedCommand } from "../owned_command";
 import { prepareFileTarget } from "../file_target";
 
+/**
+ * Holds the executor's main thread once its SIGTERM handler is installed, and
+ * before it reads its grant: writes `held` into `directory`, then waits for
+ * `release` there. A signal sent meanwhile is taken natively at the latest when
+ * the thread's next system call returns, but its JavaScript handler cannot run.
+ */
+const holdBeforeGrant = (directory: string): void => {
+  const hold = () => {
+    if (process.listenerCount("SIGTERM") === 0) return;
+    process.off("newListener", hold);
+    writeFileSync(path.join(directory, "held"), "");
+    const deadline = Date.now() + 5000;
+    while (!existsSync(path.join(directory, "release"))) {
+      assert(Date.now() < deadline, "held executor was not released");
+      Bun.sleepSync(5);
+    }
+  };
+  process.on("newListener", hold);
+};
+
+const holdDirectory = process.env.SILO_FIXTURE_HOLD_BEFORE_GRANT;
+if (holdDirectory !== undefined) holdBeforeGrant(holdDirectory);
+
 const blockedOutput = Bun.argv[2] === "--exercise-blocked-output";
 if (Bun.argv[2] !== "--exercise-owned-command" && !blockedOutput) {
   await import("../../cli");
