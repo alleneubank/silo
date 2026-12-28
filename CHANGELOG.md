@@ -1,5 +1,14 @@
 # @0xbigboss/silo
 
+## 1.4.6
+
+### Patch Changes
+
+- a5996e8: Bundles Janitor 0.3.4. On macOS, stopping a command cleanly, for example with `silo run --timeout`, no longer prints warnings about processes that were not left behind.
+- 99340ac: When another project has claimed the env file, the `PATH_CONFLICT` refusal now says what works: set `output` to a file in another folder. It no longer suggests another name, which did not help.
+- af55d46: On macOS, `up` and `ci` warn when something other than the project's own containers already listens on one of its ports. OrbStack starts a container on a taken port without an error, so clients could reach another program unnoticed. The start continues and the exit status does not change; with `--json`, results and errors carry `portCheck`, which also names the ports that were not checked because a running container of the project may hold them. An interrupted `ci` also stops the command it was waiting for, such as a socket listing or a Docker query.
+- 9041cad: Recognize unmoved projects after a volume's device number (`st_dev`) changes across a macOS restart or remount, including rows written by silo 1.4.0–1.4.5. `status` verifies continuity read-only, and writable commands (`env`, `up`, `ci`, `down`) atomically refresh `projects`, `files`, `sinks`, and `file-target` claims (including swapped peer volumes) while keeping `<dev>/<ino>` and store formats 3/4 compatible with older 1.4.x clients.
+
 ## 1.4.5
 
 ### Patch Changes
