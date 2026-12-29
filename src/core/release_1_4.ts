@@ -1,4 +1,7 @@
+import os from "node:os";
 import { z } from "zod";
+import { SiloError } from "../utils/errors";
+import { bootId } from "./launch_processes";
 import { AllocationSchema, FileReceiptSchema, LaunchSchema, type Allocation, type FileReceipt, type Launch, type Lifecycle } from "./lease_types";
 
 /** What silo 1.4 stored, read as today's facts. Nothing here writes. */
@@ -7,16 +10,25 @@ const LaunchRowSchema = z.object({
   id: z.string(), kind: z.string(), command: z.array(z.string()),
   phase: z.enum(["planned", "cancelled", "granted", "exited", "resolved"]),
   terminal: z.boolean(), reconciled: z.boolean(),
+  supervisorIdentity: z.string().nullable(),
   supervisorPid: z.number().nullable(), leaderPid: z.number().nullable(), groupId: z.number().nullable(), exitCode: z.number().nullable(),
 });
 
+/** Release 1.4 recorded no boot, but the supervisor's start: "<uid> <group> Tue Dec 29 22:52:05 2026 <command>", in UTC. */
+const bootOfRelease14 = (supervisorIdentity: string | null): string => {
+  const [, day, time, year] = /^\s*\d+\s+\d+\s+\w{3}\s+(\w{3}\s+\d+)\s+([\d:]{8})\s+(\d{4})\s/.exec(supervisorIdentity ?? "") ?? [];
+  const startedAt = Date.parse(`${day} ${year} ${time} UTC`);
+  if (Number.isNaN(startedAt)) throw new SiloError("Silo 1.4 recorded a command without the start of its supervisor", "LEASE_STORE_UNAVAILABLE");
+  return startedAt >= Date.now() - os.uptime() * 1000 ? bootId() : "an earlier boot";
+};
+
 export const launchOfRelease14 = (stored: unknown): Launch => {
-  const { id, kind, command, phase, terminal, exitCode, ...processes } = LaunchRowSchema.parse(stored);
+  const { id, kind, command, phase, terminal, exitCode, supervisorIdentity, ...processes } = LaunchRowSchema.parse(stored);
   if (phase === "planned") return { id, kind, command, phase };
   // An exit was recorded there before the processes were seen to be gone.
   if (!terminal && (phase === "granted" || phase === "exited")) {
     const { supervisorPid, leaderPid, groupId } = processes;
-    return LaunchSchema.parse({ id, kind, command, phase: "running", supervisorPid, leaderPid, groupId, bootId: null });
+    return LaunchSchema.parse({ id, kind, command, phase: "running", supervisorPid, leaderPid, groupId, bootId: bootOfRelease14(supervisorIdentity) });
   }
   return { id, kind, command, phase: "ended", exitCode };
 };

@@ -107,9 +107,10 @@ UUID, in their command line. A recorded number whose process does not carry it
 belongs to another program: that launch has ended, and nothing is signalled. A
 group that outlived its leader is the launch's own only when the computer has
 not restarted since (the boot ID is recorded with the launch); the kernel gives
-no new process the number of a group that still has members. A launch of silo
-1.4 has no boot ID, so such a group is unknown: silo sends no signal, names the
-group and keeps the record. Silo asks a living supervisor to stop its group.
+no new process the number of a group that still has members. For a launch of
+silo 1.4 the recorded start time of its supervisor takes the place of the boot
+ID. When the system does not answer, silo sends no signal, names the group and
+keeps the record. Silo asks a living supervisor to stop its group.
 When the supervisor is gone, silo sends SIGTERM to the group, then SIGKILL.
 Checks: `src/core/launch_processes.test.ts` and `src/commands/cleanup.test.ts`,
 `kill -9` cases.

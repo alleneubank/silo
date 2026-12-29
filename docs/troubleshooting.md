@@ -190,8 +190,8 @@ The message says what is left. The common cases:
   and the record. Once that container is gone, run the cleanup again.
 - **Docker did not remove an object.** Its answer is in the message. Remove the
   cause, then run the cleanup again.
-- **A process group of silo 1.4 whose supervisor is gone.** Silo cannot tell
-  whether it is still yours, so it stops nothing. The message names the group.
+- **A process group may still be running.** Silo could not tell whether it is this
+  project's, so it stopped nothing. The message names the group.
 
 Silo never deletes a named volume. A project that starts again under the same
 name finds its data there, also after `--clean`. To delete the data too, use

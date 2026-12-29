@@ -134,7 +134,7 @@ for (const distribution of ["source", "standalone"] as const) {
         expect(new TextDecoder().decode(handshake.value)).toBe(`SILO_GATE ${id} ${proc.pid} ${proc.pid}\n`);
         expect(existsSync(path.join(root, "must-not-exist"))).toBe(false);
         const grant: RunningLaunch = {
-          id, phase: "running", kind: "refusal-proof", bootId: null,
+          id, phase: "running", kind: "refusal-proof", bootId: "test",
           command: ["/bin/sh", "-c", "printf executed > must-not-exist"],
           supervisorPid: process.pid, leaderPid: proc.pid, groupId: proc.pid,
         };
@@ -220,7 +220,7 @@ for (let attempt = 0; attempt < 16; attempt++) {
       expect(new TextDecoder().decode(handshake.value)).toBe(`SILO_GATE ${id} ${proc.pid} ${proc.pid}\n`);
       proc.kill(signal);
       const grant: RunningLaunch = {
-        id, phase: "running", kind: "stop-first", bootId: null,
+        id, phase: "running", kind: "stop-first", bootId: "test",
         command: ["/bin/sh", "-c", "printf executed > must-not-exist"],
         supervisorPid: process.pid, leaderPid: proc.pid, groupId: proc.pid,
       };

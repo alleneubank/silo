@@ -49,6 +49,5 @@ export const observeProcesses = (launch: RunningLaunch): LaunchProcesses => {
   // The kernel gives no new process the number of a group that still has members.
   if (leader !== "absent") return { supervisor, group: settled(leader) };
   if (probeProcess(-launch.groupId) === "absent") return { supervisor, group: "gone" };
-  if (launch.bootId === null) return { supervisor, group: "unknown" };
   return { supervisor, group: launch.bootId === bootId() ? "ours" : "gone" };
 };

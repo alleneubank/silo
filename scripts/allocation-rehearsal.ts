@@ -426,7 +426,8 @@ const release14 = async (): Promise<void> => {
     const db = new Database(store);
     try { db.query("UPDATE projects SET physical_root = '99:' || rowid WHERE root = ?").run(handed); } finally { db.close(); }
     const { ports, phase } = await state(handed);
-    assert.equal(phase, "running");
+    // Without silo and its supervisor, Tilt may have ended by itself.
+    assert(phase === "running" || (both && phase === "cleanup-required"), `the phase is ${phase}`);
     assert.equal((await silo(handed, ["down"])).project?.phase, "retained");
     await proc.exited;
     processes.delete(proc);

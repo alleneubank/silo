@@ -1,8 +1,14 @@
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import { digest } from "../lease_store";
 import { AllocationSchema, FileReceiptSchema, LaunchSchema } from "../lease_types";
+
+const identityOf = (launch: object): string => {
+  const { supervisorPid } = z.object({ supervisorPid: z.number() }).parse(launch);
+  return Bun.spawnSync(["ps", "-ww", "-p", String(supervisorPid), "-o", "uid=,pgid=,lstart=,command="], { env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).stdout.toString().trim();
+};
 
 /** Rewrites every project as silo 1.4 stored it, on a disk that has since got another number. */
 export const storeAsRelease14 = (storePath: string): void => {
@@ -26,7 +32,7 @@ export const storeAsRelease14 = (storePath: string): void => {
       const { phase, ...launch } = LaunchSchema.parse(JSON.parse(receipt));
       const nobody = { supervisorPid: null, leaderPid: null, groupId: null, supervisorIdentity: null, exitCode: null };
       const stored = phase === "planned" ? { phase, ...nobody, terminal: false, reconciled: false }
-        : phase === "running" ? { phase: "granted", supervisorIdentity: "recorded by 1.4", exitCode: null, terminal: false, reconciled: false }
+        : phase === "running" ? { phase: "granted", supervisorIdentity: identityOf(launch), exitCode: null, terminal: false, reconciled: false }
         : { phase: "exited", supervisorPid: 2, leaderPid: 2, groupId: 2, supervisorIdentity: "recorded by 1.4", started: true, terminal: true, reconciled: true };
       db.query("UPDATE launches SET receipt = ? WHERE rowid = ?").run(JSON.stringify({ ...launch, effect: "workload", ...stored }), rowid);
     }

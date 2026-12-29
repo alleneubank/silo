@@ -53,7 +53,7 @@ const LaunchBaseSchema = z.object({ id: z.string(), kind: z.string(), command: z
 const ProcessesSchema = z.object({
   supervisorPid: z.number().int().min(2), leaderPid: z.number().int().min(2), groupId: z.number().int().min(2),
   /** The computer's boot when these processes started; null when silo 1.4 started them. */
-  bootId: z.string().nullable(),
+  bootId: z.string(),
 });
 /** One command silo started: planned, then running, then ended. */
 export const LaunchSchema = z.discriminatedUnion("phase", [

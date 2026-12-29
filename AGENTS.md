@@ -28,7 +28,7 @@ Cheapest first. Every step is disposable unless it says otherwise.
 | Checks | `bun run lint && bun run check` | Lint, unused code, duplicates |
 | Tests | `bun test`, or single files while working | Behavior with stand-ins for Tilt, Docker and k3d, in a throwaway account |
 | Trial | `bun run build:trial`, then `bun <checkout>/.trial/cli.js <command>` in a project folder | The real CLI with real Tilt, Docker and k3d. Its records live in `.trial/account` |
-| Rehearsal | `bun run test:allocation`, see [scripts/allocation-rehearsal.md](scripts/allocation-rehearsal.md) | Crashes, cleanup and old versions. Only in a disposable account; `e2e-example.yml` runs it on Linux |
+| Rehearsal | `bun run test:allocation`, see [scripts/allocation-rehearsal.md](scripts/allocation-rehearsal.md) | Crashes, cleanup and old versions with real Docker, Tilt and k3d. Against a trial build, or in a disposable account; `e2e-example.yml` runs it on Linux |
 
 `bun test` takes several minutes. The slow files are `run.test.ts`,
 `ci.test.ts` and `lease_store.test.ts`; they can run at the same time as

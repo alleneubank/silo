@@ -4,7 +4,7 @@ import type { ExecutorCompletion, Launch, RunningLaunch } from "../core/lease_ty
 import { processAbsent } from "../core/lease_store";
 
 const running = (pid: number): RunningLaunch => ({
-  id: "status-launch", kind: "tilt-ci", command: ["tilt", "ci"], phase: "running", supervisorPid: pid, leaderPid: pid, groupId: pid, bootId: null,
+  id: "status-launch", kind: "tilt-ci", command: ["tilt", "ci"], phase: "running", supervisorPid: pid, leaderPid: pid, groupId: pid, bootId: "test",
 });
 
 test("an absent recorded group without a completion has an unknown result", async () => {
