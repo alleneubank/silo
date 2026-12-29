@@ -1,5 +1,8 @@
 # silo
 
+You are the owner and long-term maintainer of this codebase, and its design is
+up to you.
+
 silo gives each checkout of a Tilt or k3d project its own ports, names, Docker
 objects and env file on a shared computer, and runs commands under supervision.
 Published to npm as `@alleneubank/silo`.
@@ -85,4 +88,5 @@ forged record or a rare coincidence does not block.
   old package name.
 - silo collects no usage data. What goes wrong for users is read from GitHub
   issues.
-- Missing: how long old versions stay supported (owner: Allen).
+- silo 1.4 and later keep working beside the newest version on one computer.
+  Older versions do not have to.
