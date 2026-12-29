@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ProjectOperation, processAbsent } from "../core/lease_store";
 import { withTimeout } from "../utils/timeout";
 import { Database } from "bun:sqlite";
 import { startOwnedCommand } from "../core/owned_command";
+import { storeAsRelease14 } from "../core/fixtures/release_1_4";
 import { privateAccount } from "../core/fixtures/private_account";
 import { resourceReceiptKey } from "../core/lease_types";
 
@@ -568,39 +569,6 @@ for (const startup of ["interrupted", "running"] as const) {
   }, 45_000);
 }
 
-const shiftStoreDevices = (storeFile: string, oldDev: string, fakeDev: string, projectIds?: readonly string[]) => {
-  const db = new Database(storeFile);
-  try {
-    const filter = projectIds ? `AND id IN (${projectIds.map(() => "?").join(",")})` : "";
-    const projects = db.query<{ id: string; physical_root: string }, string[]>(`SELECT id, physical_root FROM projects WHERE retired = 0 ${filter}`).all(...(projectIds ?? []));
-    for (const p of projects) {
-      if (p.physical_root.startsWith(`${oldDev}/`)) {
-        db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${fakeDev}/${p.physical_root.slice(oldDev.length + 1)}`, p.id);
-      }
-    }
-    const fFilter = projectIds ? `WHERE project_id IN (${projectIds.map(() => "?").join(",")})` : "";
-    const files = db.query<{ project_id: string; generation: number; role: string; receipt: string }, string[]>(`SELECT project_id, generation, role, receipt FROM files ${fFilter}`).all(...(projectIds ?? []));
-    for (const f of files) {
-      const r = JSON.parse(f.receipt) as { target: { parentDevice: string; key: string }; published: { identity: string } | null; pending: { action: string; identity?: string } | null };
-      if (r.target.parentDevice === oldDev) {
-        r.target.parentDevice = fakeDev;
-        r.target.key = `${fakeDev}/${r.target.key.slice(oldDev.length + 1)}`;
-      }
-      if (r.published?.identity.startsWith(`${oldDev}/`)) r.published.identity = `${fakeDev}/${r.published.identity.slice(oldDev.length + 1)}`;
-      if (r.pending?.action === "publish" && r.pending.identity?.startsWith(`${oldDev}/`)) r.pending.identity = `${fakeDev}/${r.pending.identity.slice(oldDev.length + 1)}`;
-      db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(r), f.project_id, f.generation, f.role);
-    }
-    const cFilter = projectIds ? `AND project_id IN (${projectIds.map(() => "?").join(",")})` : "";
-    const claims = db.query<{ resource: string; project_id: string; generation: number }, string[]>(`SELECT resource, project_id, generation FROM claims WHERE domain = 'file-target' ${cFilter}`).all(...(projectIds ?? []));
-    for (const c of claims) {
-      if (c.resource.startsWith(`${oldDev}/`)) {
-        db.query("UPDATE claims SET resource = ? WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?")
-          .run(`${fakeDev}/${c.resource.slice(oldDev.length + 1)}`, c.resource, c.project_id, c.generation);
-      }
-    }
-  } finally { db.close(); }
-};
-
 const cleanLocalEnv = (binDir: string, homeDir: string): Record<string, string | undefined> => {
   const next: Record<string, string | undefined> = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, HOME: homeDir, DOCKER_HOST: "unix:///private-fixture.sock" };
   delete next.CI;
@@ -609,92 +577,29 @@ const cleanLocalEnv = (binDir: string, homeDir: string): Record<string, string |
   return next;
 };
 
-test("CLI device-number recovery covers status/env/down, failed first up with replaced config, legacy 1.4.x no-snapshot manual release, and edited-then-restored snapshot", () => {
-  const storeFile = path.join(account, ".silo/leases.sqlite");
-  const env = cleanLocalEnv(bin, account);
-  const invoke = (cwd: string, ...args: string[]) => Bun.spawnSync([process.execPath, path.join(base, "cli.js"), ...args, "--json"], {
-    cwd, env, stdout: "pipe", stderr: "pipe", timeout: 15_000,
-  });
+test("a cleaned checkout keeps its ports and name, and a project of silo 1.4 with other disk numbers still opens", () => {
+  const root = path.join(base, "disposable"); mkdirSync(root);
+  writeFileSync(path.join(root, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n');
+  const invoke = (...args: string[]) => {
+    const result = Bun.spawnSync([process.execPath, path.join(base, "cli.js"), ...args, "--json"], { cwd: root, env: cleanLocalEnv(bin, account), stdout: "pipe", stderr: "pipe", timeout: 15_000 });
+    return { exitCode: result.exitCode, value: JSON.parse(result.stdout.toString()) };
+  };
+  const first = invoke("env"); expect(first.exitCode).toBe(0);
+  const files = [".localnet.env", ".silo.lock"].map(file => path.join(root, file));
+  const contents = files.map(file => readFileSync(file, "utf8"));
+  for (const file of files) unlinkSync(file);
+  storeAsRelease14(path.join(account, ".silo/leases.sqlite"));
 
-  // 1. V2 (new row): up fails on missing tilt before first export, silo.toml is replaced, st_dev changes -> status & down --clean succeed
-  const failedUpRoot = path.join(base, "dev-failed-up");
-  mkdirSync(failedUpRoot);
-  writeFileSync(path.join(failedUpRoot, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n');
-  const noTiltBin = path.join(base, "bin-no-tilt");
-  mkdirSync(noTiltBin, { recursive: true });
-  writeFileSync(path.join(noTiltBin, "docker"), readFileSync(path.join(bin, "docker")), { mode: 0o755 });
-  const failedUp = Bun.spawnSync([process.execPath, path.join(base, "cli.js"), "up", "dev-failed-up", "--json"], {
-    cwd: failedUpRoot, env: { ...env, PATH: `${noTiltBin}:/usr/bin:/bin` }, stdout: "pipe", stderr: "pipe", timeout: 15_000,
-  });
-  expect(failedUp.exitCode).toBe(1);
-  const failedStatusBefore = JSON.parse(invoke(failedUpRoot, "status").stdout.toString());
-  const failedId = failedStatusBefore.project.projectId as string;
-  expect(failedStatusBefore.project.files.filter((f: { role: string; published: unknown }) => f.role !== "config" && f.published !== null)).toEqual([]);
-  unlinkSync(path.join(failedUpRoot, "silo.toml"));
-  writeFileSync(path.join(failedUpRoot, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n# replaced\n');
-  const devStr = String(statSync(failedUpRoot, { bigint: true }).dev);
-  const fakeDev = String(statSync(failedUpRoot, { bigint: true }).dev + 123n);
-  shiftStoreDevices(storeFile, devStr, fakeDev, [failedId]);
-  const failedStatusAfter = invoke(failedUpRoot, "status");
-  expect(failedStatusAfter.exitCode, failedStatusAfter.stderr.toString()).toBe(0);
-  expect(JSON.parse(failedStatusAfter.stdout.toString()).project.projectId).toBe(failedId);
-  const failedClean = invoke(failedUpRoot, "down", "--clean");
-  expect(failedClean.exitCode, failedClean.stderr.toString()).toBe(0);
-  expect(JSON.parse(failedClean.stdout.toString()).project).toBeNull();
-
-  // 2. V2 (legacy 1.4.x row without snapshot or rootBirthtimeNs): refuses, and documented move-aside -> release -> move-back -> env recovers cleanly
-  const legacyNoSnap = path.join(base, "dev-legacy-nosnap");
-  mkdirSync(legacyNoSnap);
-  writeFileSync(path.join(legacyNoSnap, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n');
-  const legFailed = Bun.spawnSync([process.execPath, path.join(base, "cli.js"), "up", "dev-legacy-nosnap", "--json"], {
-    cwd: legacyNoSnap, env: { ...env, PATH: `${noTiltBin}:/usr/bin:/bin` }, stdout: "pipe", stderr: "pipe", timeout: 15_000,
-  });
-  expect(legFailed.exitCode).toBe(1);
-  const legId = JSON.parse(invoke(legacyNoSnap, "status").stdout.toString()).project.projectId as string;
-  const dbLeg = new Database(storeFile);
-  try {
-    const snapRow = dbLeg.query<{ snapshot: string }, [string]>("SELECT snapshot FROM allocations WHERE project_id = ?").get(legId)!;
-    const parsed = JSON.parse(snapRow.snapshot) as Record<string, unknown>;
-    delete parsed.rootBirthtimeNs;
-    dbLeg.query("UPDATE allocations SET snapshot = ? WHERE project_id = ?").run(JSON.stringify(parsed), legId);
-  } finally { dbLeg.close(); }
-  shiftStoreDevices(storeFile, devStr, fakeDev, [legId]);
-  const legBlocked = invoke(legacyNoSnap, "status");
-  expect(legBlocked.exitCode).toBe(1);
-  const legErr = JSON.parse(legBlocked.stdout.toString());
-  expect(legErr.code).toBe("ROOT_CONFLICT");
-  expect(legErr.message).toContain(`silo release ${legId}`);
-  const legAside = `${legacyNoSnap}.aside`;
-  renameSync(legacyNoSnap, legAside);
-  const legReleased = invoke(base, "release", legId);
-  expect(legReleased.exitCode, legReleased.stderr.toString()).toBe(0);
-  renameSync(legAside, legacyNoSnap);
-  const legRealloc = invoke(legacyNoSnap, "env", "dev-legacy-nosnap");
-  expect(legRealloc.exitCode, legRealloc.stderr.toString()).toBe(0);
-  const legClean = invoke(legacyNoSnap, "down", "--clean");
-  expect(legClean.exitCode, legClean.stderr.toString()).toBe(0);
-
-  // 3. V3: edited .localnet.env -> st_dev change -> env fails PATH_CHANGED -> restore bytes -> down --clean succeeds
-  const editRoot = path.join(base, "dev-edit-restore");
-  mkdirSync(editRoot);
-  writeFileSync(path.join(editRoot, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n');
-  const allocated = invoke(editRoot, "env", "dev-edit-restore");
-  expect(allocated.exitCode, allocated.stderr.toString()).toBe(0);
-  const editId = JSON.parse(allocated.stdout.toString()).project.projectId as string;
-  const envFile = path.join(editRoot, ".localnet.env");
-  const original = readFileSync(envFile);
-  writeFileSync(envFile, original.toString("utf8") + "# temp\n");
-  shiftStoreDevices(storeFile, devStr, fakeDev, [editId]);
-  const duringEdit = invoke(editRoot, "env");
-  expect(duringEdit.exitCode).toBe(1);
-  expect(JSON.parse(duringEdit.stdout.toString()).code).toBe("PATH_CHANGED");
-  writeFileSync(envFile, original);
-  const afterRestore = invoke(editRoot, "down", "--clean");
-  expect(afterRestore.exitCode, afterRestore.stderr.toString()).toBe(0);
-  expect(JSON.parse(afterRestore.stdout.toString()).project).toBeNull();
+  const again = invoke("env");
+  expect(again.exitCode).toBe(0);
+  expect(again.value).toMatchObject({ changed: true, project: { projectId: first.value.project.projectId, generation: 1 } });
+  expect(files.map(file => readFileSync(file, "utf8"))).toEqual(contents);
+  expect(invoke("env").value.changed).toBe(false);
+  for (const file of files) unlinkSync(file);
+  expect(invoke("down", "--clean")).toMatchObject({ exitCode: 0, value: { project: null } });
 }, 45_000);
 
-test("V6: 61 concurrent worktrees refresh stale st_dev in one store without busy failures", async () => {
+test("61 worktrees stored by silo 1.4 are converted at once without busy failures", async () => {
   const burstBase = mkdtempSync(path.join(os.tmpdir(), "silo-burst-61-"));
   const burstAccount = path.join(burstBase, "account");
   mkdirSync(burstAccount);
@@ -718,10 +623,8 @@ test("V6: 61 concurrent worktrees refresh stale st_dev in one store without busy
       });
       expect(res.exitCode, `setup wt-${i}: ${res.stderr.toString()}`).toBe(0);
     }
-    const st = statSync(roots[0]!, { bigint: true });
-    shiftStoreDevices(burstStore, String(st.dev), String(st.dev + 200n));
+    storeAsRelease14(burstStore);
 
-    // Fire all 61 concurrent refreshes at once
     const startMs = Date.now();
     const procs = roots.map(root => Bun.spawn([process.execPath, path.join(burstBase, "cli.js"), "env", "--json"], {
       cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 30_000,
@@ -737,7 +640,7 @@ test("V6: 61 concurrent worktrees refresh stale st_dev in one store without busy
     expect(slowestMs).toBeLessThan(30_000);
     const db = new Database(burstStore, { readonly: true });
     try {
-      const stale = db.query<{ count: number }, [string]>("SELECT count(*) AS count FROM projects WHERE retired = 0 AND physical_root NOT LIKE ?").get(`${st.dev}/%`)!.count;
+      const stale = db.query<{ count: number }, [string]>("SELECT count(*) AS count FROM projects WHERE retired = 0 AND physical_root NOT LIKE ?").get("path:%")!.count;
       expect(stale).toBe(0);
     } finally { db.close(); }
   } finally { rmSync(burstBase, { recursive: true }); }

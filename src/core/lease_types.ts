@@ -24,18 +24,14 @@ export const AllocationSchema = z.object({
   urls: z.record(z.string()), k3dArgs: z.array(z.string()).max(1024),
   hostOrder: z.array(z.string()), portOrder: z.array(z.string()), urlOrder: z.array(z.string()),
   engine: z.object({ endpoint: z.string(), id: z.string() }).nullable(),
-  rootBirthtimeNs: z.string().regex(/^[1-9]\d*$/).optional(),
 });
 export type Allocation = z.infer<typeof AllocationSchema>;
 
 export const FileReceiptSchema = z.object({
   role: z.enum(["env", "lock", "kubeconfig", "config"]),
   target: FileTargetSchema,
-  published: z.object({ identity: z.string(), hash: z.string(), generation: z.number().int().positive() }).nullable(),
-  pending: z.discriminatedUnion("action", [
-    z.object({ action: z.literal("publish"), temporary: z.string(), identity: z.string(), hash: z.string() }),
-    z.object({ action: z.literal("delete") }),
-  ]).nullable(),
+  /** Content silo 1.4 wrote without a mark. */
+  unmarkedHashes: z.array(z.string()).optional(),
 });
 export type FileReceipt = z.infer<typeof FileReceiptSchema>;
 

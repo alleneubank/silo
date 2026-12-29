@@ -6,12 +6,12 @@ Use `silo help [command]` for options and `silo doc --list` for references.
 | Command | Behavior |
 | --- | --- |
 | `init` | Create starter config exclusively; refuse an existing file. |
-| `env [name]` | Reserve all identities/files/ports atomically; export env and version-2 snapshot. Start no stack. |
+| `env [name]` | Reserve all identities/files/ports atomically; write the env file and lock. Start no stack. |
 | `up [name]` | Export, run hooks, prepare owned k3d if enabled, supervise Tilt in the foreground. Matching live up reuses it. |
 | `ci [name] [-- <tilt args>]` | Same preparation with supervised `tilt ci`; set `CI=true`. Record finished owned producers even on failure and retain their resources for down. |
 | `down` | Stop verified recorded Tilt groups; record finished owned producers before deletion, including stopped live up; remove receipted Compose containers/networks by exact ID. Retain clusters, Kubernetes workloads and claims. No Tiltfile evaluation or teardown hooks. |
 | `down --delete-cluster` | Also delete exact owned cluster objects. No name-wide adoption or deletion. |
-| `down --clean` | After terminal cleanup, delete receipted snapshots, release claims and retire the project. A later allocation gets a fresh project ID. |
+| `down --clean` | After terminal cleanup, delete the generated files, release claims and retire the project. A later allocation gets a fresh project ID. |
 | `prune [--json]` | Remove unallocated, unlocked records for missing roots from the account store. |
 | `release <id> [--json]` | Release an unused project lease whose recorded root is missing. |
 | `status [--json]` | Read authoritative ownership without repair. Supervisor liveness is not Tilt resource health. Lists host-wide slot holders and waiters. |
@@ -23,7 +23,7 @@ Use `silo help [command]` for options and `silo doc --list` for references.
 
 Use `silo status --list` to find the full project ID for a deleted checkout.
 Then run `silo release <id>` from an existing directory. Silo releases the
-lease only after it proves the recorded root, holders, remaining snapshots,
+lease only after it proves the recorded root, holders,
 backend resources and declared port listeners are absent, and all recorded
 effects are resolved. For a present root, run `silo down --clean` in that
 project. An unknown or already released ID exits 1.
@@ -260,8 +260,7 @@ releases it.
 
 `ci --timeout 300s` forwards the timeout. Passthrough cannot override managed
 listener ports/hosts or an explicit web mode. `env`/`ci --export-ci` require
-`GITHUB_ENV`; automatic CI export warns and skips if it is absent. The sink
-must be a separate append-only target and cannot alias a generated file.
+`GITHUB_ENV`; automatic CI export warns and skips if it is absent.
 
 `--json` lifecycle responses carry `schemaVersion: 1`, `legacy`, `changed`
 and the current project. Errors carry a stable `code` and message, with

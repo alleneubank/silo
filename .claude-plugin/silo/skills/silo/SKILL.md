@@ -66,8 +66,9 @@ changing its configuration or repairing an environment. Discover topics with
   drain; do not run old clients after cutover. Never manufacture a clean scan
   by deleting another project's JSON entry or lock.
 - Output and custom kubeconfig paths are literal ASCII project-relative files,
-  without expansion, traversal, symlinks or hardlinks. Existing unreceipted
-  files refuse. Separate file roles cannot share a physical target. The
+  without expansion, traversal or symlinked folders. Generated files are
+  disposable: silo writes them again when missing or changed, and refuses a
+  file it did not generate. Each needs a path of its own. The
   default kubeconfig alone may live under the invoking HOME's `.kube`.
 - Prefer `${name}.localhost` host templates for browser cookie isolation.
   k3d registry needs `K3D_REGISTRY_PORT` in `[ports]`; map only declared allocated

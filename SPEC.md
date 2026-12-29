@@ -70,36 +70,16 @@ which does not check, and when an interrupt ends `up` during the check. An
 interrupt stops the listing or inspection. Checks: `src/backends/port_listeners.test.ts`,
 `src/utils/exec.test.ts`, and `src/commands/ci.test.ts`, listener warning case.
 
-REQ-ROOT-001: project lookup matches the canonical path and directory inode
-and requires either the recorded `st_dev` or continuity proof when only the
-volume's `st_dev` changed across a remount or restart (on filesystems whose
-inodes survive remounts). For an allocated project, continuity is proved by at
-least one expected in-root silo-authored snapshot on the root's own device
-matching its literal parent inode, file inode and SHA-256 digest; a pending
-delete whose file is already absent counts as no snapshot left. When no
-snapshot remains on disk, continuity requires a non-zero root birth time
-matching the stored `rootBirthtimeNs`; legacy 1.4.0–1.4.5 records without
-`rootBirthtimeNs` and filesystems reporting no birth time (`0n`) refuse with
-`ROOT_CONFLICT` rather than matching on age or config bytes. A raw block-level
-copy of a whole volume mounted at the original path is outside the threat
-model. Symlinks, native case and normalization aliases of a root share its
-project and mutex. Hash collisions refuse. An inode match at another path
-grants no project authority. `status` verifies read-only without writing. A
-writable operation refreshes the verified project's `st_dev` across `projects`,
-`files`, `sinks` and `file-target` `claims` in one `BEGIN IMMEDIATE`
-transaction while keeping `<dev>/<ino>` and store formats 3/4, without reading
-any peer's disk. Any peer holding a colliding `physical_root` or distinct-path
-`file-target` key has only that colliding entry moved onto its own unique
-`stale:<id>:<dev>` placeholder (preserving its inode, ports, names, resources
-and operation token; refused by released 1.4.x clients until the peer next
-runs a command and passes its own proof). A peer holding the same canonical
-parent and folded leaf remains `PATH_CONFLICT`. A brand-new project without an
-existing record discards a stale/missing idle peer, refreshes a provably stale
-non-live peer, and otherwise refuses with `ROOT_CONFLICT` naming the peer
-(including when the peer's path or files cannot be read). Allocated or locked
-records keep their ownership. Checks: `src/core/lease_store.test.ts` and
-`src/commands/ci.test.ts`, volume device-number recovery, missing recorded
-root, aliases and prune cases.
+REQ-ROOT-001: a project is the real path of its folder. Symbolic links and, on
+macOS, other capital letters lead to the same project. A moved or copied folder
+is a new project; the old record stays listed until it is released. Disk and
+folder numbers play no part, so a remount or a restored backup changes nothing.
+Up to silo 1.4 the store identified a project by those numbers. The first
+command that writes converts such a project in one transaction: its
+`physical_root` becomes `path:<digest>`, which silo 1.4 refuses, its files are
+recorded by path, and its `sinks` and `file-target` claims go. Store formats 3
+and 4 stay. Checks: `src/core/lease_store.test.ts`, moved folder, aliases and
+silo 1.4 cases, and `src/commands/ci.test.ts`, silo 1.4 cases.
 
 ## Lifecycle authority
 
@@ -222,17 +202,16 @@ and `src/commands/ci.test.ts`, recovery cases.
 
 REQ-ROOT-003: `silo prune` removes only unallocated, unlocked records whose
 paths are missing. It leaves active ownership to project cleanup, makes no
-backend or snapshot changes, and opens no new store. Check:
+backend or file changes, and opens no new store. Check:
 `src/core/lease_store.test.ts`, prune case.
 
 REQ-ROOT-004: `silo release <id>` retires an allocated project by its exact
 project ID when the recorded root is absent. It uses the project operation
 fence and the terminal-resource proof for launches, backend resources and
-listeners. A live or uncertain owner, unresolved request, remaining snapshot
-(including a pending temporary file), or uncertain CI append retains the
-lease. The claim and record deletion transaction rechecks root and file
-absence. Release does not stop processes or delete external files or backend
-objects. `silo status --list` lists allocated project IDs, roots and
+listeners. A live or uncertain owner or an unresolved request retains the
+lease. Release deletes the project's generated files that are still there, such
+as a kubeconfig in `~/.kube`. The deletion transaction rechecks that the root
+is absent. Release does not stop processes or delete backend objects. `silo status --list` lists allocated project IDs, roots and
 generations read-only, including missing roots. Check: `src/commands/ci.test.ts`,
 missing-root release case, and the native release-by-ID rehearsal.
 
@@ -386,40 +365,32 @@ Output and custom kubeconfig paths use literal ASCII project-relative
 components (`A-Z a-z 0-9 _ - . /`), with no empty, `.` or `..` components.
 Absolute paths, interpolation, expansion, backslashes and separators refuse.
 The default kubeconfig alone may be outside the root at the invoking HOME's
-`.kube/<cluster>`. Parent symlinks, final symlinks and hardlinks refuse.
+`.kube/<cluster>`. Parent symlinks refuse.
 
-Physical parent device/inode plus ASCII-folded leaf identifies targets across
-roles and nested roots. On each writable operation after a volume `st_dev`
-change, any `files` or `sinks` target (in-root, sub-mountpoint or out-of-root
-`~/.kube`) whose literal parent path and parent inode match and whose `st_dev`
-alone changed has its `parentDevice`, `key`, `file-target` claim, and any
-`published`/`pending` identities carrying that parent device refreshed together;
-`OwnedFile` still requires the exact file inode and SHA-256 digest before
-overwriting or removing bytes. Config, lock and generated outputs are disjoint.
-Git/control paths and legacy registry trees cannot be export destinations.
-An existing unreceipted output refuses even when its contents look familiar.
-No arbitrary path writer or deletion grant bypasses the owned-file capability.
+REQ-FILE-001: the env file, `.silo.lock` and the kubeconfig are disposable.
+Each command that needs them writes them again when they are missing or changed:
+temporary file, fsync, rename. A hand edit is lost. Silo recognizes its files by
+content: the first line of the env file, the project fields of the lock, and an
+entry named `silo` under `extensions` in the kubeconfig, which `kubectl` keeps
+when it rewrites the file. Any other file, folder or symbolic link at such a
+path belongs to somebody else. Silo refuses to write there with `PATH_CONFLICT`,
+and cleanup leaves it in place with a warning. A kubeconfig that silo 1.4 wrote
+has no mark; its recorded hash counts instead.
 
-Exports use exclusive temporary files, fsync, durable pending inode/hash
-receipts, atomic rename and parent fsync. Recovery completes only the recorded
-rename/unlink. Parent replacement or unrelated file replacement refuses and
-leaves foreign bytes intact. Cleanup uses the stored target, never a newly
-edited config. CI exports claim a separate append-only sink with no deletion
-authority; simultaneous writers and snapshot aliases refuse.
+REQ-FILE-002: each path has one writer. The files of one project have separate
+paths, and a path that another project records is refused, compared by folder
+and by file name without letter case. A deleted project keeps its paths until
+it is released. Git and control paths and legacy registry trees cannot be
+export destinations. Changing or dropping a path while its file exists needs
+`down --clean` first. Cleanup uses the recorded path, never a newly edited
+config.
 
-Generation claim release uses one file-obligation boundary for reconfiguration
-and retirement. Every prior snapshot must transfer its exact recorded path and
-receipt or be cleaned first, including roles omitted by the next configuration.
-Disabling k3d with a published kubeconfig therefore requires `down --clean`
-before reallocation. A folded target key does not authorize changing the path's
-spelling. A failed parent sync keeps the rename/unlink pending, even if its
-filesystem effect is already visible; recovery retries the parent sync before
-checkpointing. A short or interrupted CI append keeps its uncertainty receipt
-and claims, blocking both reallocation and retirement. Silo cannot undo or
-replay such an append; its runner file must be inspected with its owner.
+REQ-FILE-003: CI exports append to the runner's file once and are not recorded.
+Checks: `src/core/lease_store.test.ts`, generated files, CI export and
+"claimed by another project" cases.
 
 `.silo.lock` version 2 carries project ID and generation. It and the env file
-are consumer snapshots, not ownership authorities. Missing snapshots do not
+are for consumers and grant no ownership. Missing files do not
 release claims. `status --json` is read-only and does not initialize a store.
 It exposes ownership, resources, launches, completion facts and problems.
 REQ-STATUS-002: `project` remains the stored inspection. Separate `launchStatus`

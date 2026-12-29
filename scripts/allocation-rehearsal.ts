@@ -120,15 +120,14 @@ async function live() {
   } finally { await squatter.stop(true); }
   await silo(a, ["down", "--clean"]);
   log({ scenario: "squatter preserved; no renumbering or release", pass: true });
-  // Crash the built artifact after rename and before its receipt checkpoint.
-  const preload = path.join(root, "crash-export.ts"), renamed = path.join(root, "renamed");
-  writeFileSync(preload, `import fs from 'node:fs';import{Database}from'bun:sqlite';const query=Database.prototype.query;Database.prototype.query=function(...sql){const stmt=query.apply(this,sql);const run=stmt.run;stmt.run=function(...args){let receipt;try{receipt=typeof args[0]==='string'?JSON.parse(args[0]):null}catch{}if(receipt?.role==='env'&&receipt.published&&receipt.pending===null&&fs.existsSync(receipt.target.path)){fs.writeFileSync(${JSON.stringify(renamed)},'renamed');process.kill(process.pid,'SIGKILL')}return run.apply(this,args)};return stmt};`);
-  const peerBeforeExportCrash = await state(b);
-  const crash = await command(a, [process.execPath, "--preload", preload, cli, "env", name(a)]);
-  assert.notEqual(crash.code, 0); assert(existsSync(renamed)); assert(existsSync(path.join(a, ".localnet.env")));
-  assert.deepEqual(await state(b), peerBeforeExportCrash);
+  await silo(a, ["env", name(a)]);
+  const interrupted = path.join(a, `.silo-${(await state(a)).projectId}-env.tmp`); writeFileSync(interrupted, "interrupted");
+  rmSync(path.join(a, ".localnet.env"));
+  const peerBeforeExport = await state(b);
+  await silo(a, ["env"]); assert(!existsSync(interrupted)); assert(existsSync(path.join(a, ".localnet.env")));
+  assert.deepEqual(await state(b), peerBeforeExport);
   await silo(a, ["down", "--clean"]);
-  log({ scenario: "native crash after rename before receipt checkpoint recovers own inode; B untouched", pass: true });
+  log({ scenario: "an interrupted export is written again; B untouched", pass: true });
   const gate = project("gate-crash");
   const canary = path.join(gate, "must-not-execute");
   writeFileSync(path.join(gate, "silo.toml"), readFileSync(path.join(gate, "silo.toml"), "utf8") + '\n[hooks]\npre-up=["touch must-not-execute"]\n');
@@ -311,12 +310,10 @@ async function backend() {
   await silo(p, ["down"]);
   const stopped = await state(p);
   const kubeconfig = stopped.allocation!.state.identity.kubeconfigPath!;
-  const kubeconfigClaim = stopped.files.find(f => f.role === "kubeconfig")!.target.key;
-  assert(stopped.claims.some(c => c.domain === "file-target" && c.resource === kubeconfigClaim));
   const kubeconfigBefore = readFileSync(kubeconfig);
   const disabledConfig = cfg.replace("[profiles.alternative.ports]", "[k3d]\nenabled=false\n[profiles.alternative.ports]");
   writeFileSync(path.join(p, "silo.toml"), disabledConfig);
-  await silo(p, ["env", name(p), "--force"], "CLEANUP_REQUIRED");
+  await silo(p, ["env", name(p), "--force"], "PATH_CONFLICT");
   const refused = await state(p);
   assert.equal(refused.generation, stopped.generation);
   assert.deepEqual(refused.claims, stopped.claims);
@@ -327,7 +324,7 @@ async function backend() {
   await silo(p, ["env", name(p), "--force"]);
   const disabled = await state(p);
   assert.equal(disabled.allocation!.state.identity.kubeconfigPath, undefined);
-  assert(!disabled.claims.some(c => c.domain === "file-target" && c.resource === kubeconfigClaim));
+  assert(!disabled.files.some(f => f.role === "kubeconfig"));
   await silo(p, ["down", "--clean"]);
   const final = (await silo(p, ["status"])).project;
   assert.equal(final, null);

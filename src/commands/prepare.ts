@@ -64,7 +64,6 @@ export const prepareTiltEnvironment = async (owner: ProjectOperation, onPortChec
   }
   await runHooks(owner, { hooks: config.hooks["post-up"], env, phase: "post-up" });
   refreshEnvAndLockfile(owner);
-  for (const role of ["env", "lock", ...(config.k3d?.enabled ? ["kubeconfig" as const] : [])] as const) owner.file(role).verify();
   return env;
 };
 

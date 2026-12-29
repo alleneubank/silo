@@ -24,7 +24,6 @@ export const down = async (options: { config: string; "delete-cluster": boolean;
       logger.info("Retired the unallocated project.");
       return true;
     }
-    for (const role of ["env", "lock", "kubeconfig"] as const) if (owner.fileReceipt(role)) owner.file(role).recover();
     let stoppedProcesses = false;
     for (const launch of owner.launches()) if (await stopOwnedCommand(launch)) stoppedProcesses = true;
     terminalGroups(owner);
@@ -71,9 +70,10 @@ export const down = async (options: { config: string; "delete-cluster": boolean;
     if (options.clean) {
       if (retained.length > 0) throw new SiloError(`CLEANUP_REQUIRED: retained resources (${retained.map(r => `${r.kind}/${r.name}`).join(", ")}); ownership snapshots and claims kept. down --delete-cluster --clean removes owned cluster containers/networks and receipt-verified image caches. Resolve other retained named volumes with their owner.`, "CLEANUP_REQUIRED");
       const proof = await owner.prepareRetirement();
-      for (const role of ["env", "kubeconfig", "lock"] as const) if (owner.fileReceipt(role)) owner.file(role).remove();
+      const kept = owner.removeFiles();
       owner.retire(proof);
-      logger.info("Retired the project, removed owned snapshots and released its claims.");
+      for (const file of kept) logger.warn(`Left ${file}: silo did not generate it.`);
+      logger.info("Retired the project, removed its generated files and released its claims.");
     } else {
       writeEnvAndLockfile(owner);
       const stopped = !stoppedProcesses ? "No owned processes were running" : hasRetainedData ? "Stopped owned processes" : "Stopped";

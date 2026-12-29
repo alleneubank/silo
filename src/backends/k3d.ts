@@ -3,6 +3,7 @@ import { SiloError } from "../utils/errors";
 import { K3D_CREATE_TIMEOUT_MS, K3D_LIST_TIMEOUT_MS } from "../core/constants";
 import type { ProjectOperation } from "../core/lease_store";
 import { commandFailure, startImageCacheCreation } from "../core/owned_command";
+import { markKubeconfig } from "../core/generated_file";
 import { inspectObject } from "./docker";
 import { K3D_CLUSTER_CREATE_KIND, assertEngine, assertNamesAvailable, captureFinishedProducers, runProducerCommand, deleteOwnedContainers, deleteOwnedNetworks, deleteOwnedImageCaches, verifyResource } from "./ownership";
 
@@ -98,7 +99,7 @@ export const writeKubeconfig = async (owner: ProjectOperation): Promise<void> =>
     cwd: owner.root, timeoutMs: K3D_LIST_TIMEOUT_MS, context: "owned kubeconfig read", stdio: "pipe",
   });
   if (result.exitCode !== 0) throw new SiloError("KUBECONFIG_FAILED: could not read owned cluster kubeconfig", "KUBECONFIG_FAILED");
-  owner.file("kubeconfig").publish(stripDebugOutput(result.stdout));
+  owner.file("kubeconfig").publish(markKubeconfig(stripDebugOutput(result.stdout)));
 };
 
 /** Deletes only exact journaled Docker objects; k3d's name/label-wide delete is not used. */
