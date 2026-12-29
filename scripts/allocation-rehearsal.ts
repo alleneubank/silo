@@ -272,6 +272,7 @@ const cluster = async (): Promise<void> => {
   projects.push({ directory: copy, compose: composeOf("copy") });
   await silo(copy, ["env", nameOf("copy"), "--force"]);
   const copied = await state(copy);
+  assert(!existsSync(path.join(copy, ".kube/config")) && existsSync(path.join(directory, ".kube/config")));
   assert(!Object.values(copied.ports).some(port => Object.values(ports).includes(port)));
   await silo(copy, ["down", "--clean"]);
   assert(await composeRuns("cluster"));

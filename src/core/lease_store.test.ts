@@ -553,7 +553,7 @@ describe("generated files", () => {
       const before = files.map(file => readFileSync(file, "utf8"));
       expect(writeEnvAndLockfile(op).changed).toBe(false);
 
-      writeFileSync(files[0]!, before[0] + "EDITED=1\n");
+      writeFileSync(files[0]!, before[0]!.replaceAll("\n", "\r\n") + "EDITED=1\r\n");
       rmSync(files[1]!); rmSync(path.join(root, "out"), { recursive: true });
       expect(writeEnvAndLockfile(op).changed).toBe(true);
       op.file("kubeconfig").publish(kubeconfig);

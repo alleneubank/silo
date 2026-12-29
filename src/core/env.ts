@@ -168,6 +168,8 @@ export const refreshEnvAndLockfile = (owner: ProjectOperation): { envPath: strin
     generation: owner.generation,
   });
 
+  // Before this project has a cluster, a kubeconfig here came with a copied folder and opens the original's cluster.
+  if (state.identity.kubeconfigPath && !state.k3dClusterCreated) owner.file("kubeconfig").remove();
   const envChanged = envFile.publish(envContent);
   const lockChanged = writeLockfile(owner);
   return { envPath: envFile.path, changed: envChanged || lockChanged };

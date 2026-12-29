@@ -33,7 +33,7 @@ const parses = (parse: () => boolean): boolean => {
 
 const isMarked = (role: FileRole, content: string): boolean => {
   switch (role) {
-    case "env": return content.split("\n", 1)[0] === ENV_FILE_MARK;
+    case "env": return content.split(/\r?\n/, 1)[0] === ENV_FILE_MARK;
     case "lock": return parses(() => LockfileMarkSchema.safeParse(JSON.parse(content)).success);
     case "kubeconfig": return parses(() => KubeconfigMarkSchema.safeParse(Bun.YAML.parse(content)).success);
     case "config": return false;
@@ -92,7 +92,7 @@ export class GeneratedFile {
     rmSync(this.temporary, { force: true });
     const occupant = this.owner.otherProjectWriting(target) === null ? readOccupant(this.receipt) : { kind: "foreign" as const };
     if (occupant.kind === "foreign") return { leftForeign: true };
-    rmSync(target.path, { force: true });
+    if (occupant.kind === "generated") rmSync(target.path, { force: true });
     return { leftForeign: false };
   }
 }

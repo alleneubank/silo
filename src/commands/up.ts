@@ -1,6 +1,7 @@
 import { ProjectOperation } from "../core/lease_store";
 import { storedConfig } from "../core/allocation";
 import { refreshEnvAndLockfile, writeEnvAndLockfile } from "../core/env";
+import { writeKubeconfig } from "../backends/k3d";
 import { startTilt } from "../backends/tilt";
 import type { PortCheck } from "../backends/port_listeners";
 import { logger, logKeyValues } from "../utils/logger";
@@ -39,6 +40,7 @@ export const up = async (name: string | undefined, options: {
     const existing = owner.phase() === "running" ? owner.launches().find(launch => launch.phase === "running" && launch.kind === "tilt-up") : undefined;
     if (existing) {
       writeEnvAndLockfile(owner);
+      if (allocation.state.k3dClusterCreated) await writeKubeconfig(owner);
       logger.info(`Instance '${allocation.state.name}' is already running; generation ${owner.generation}`);
       logKeyValues("Ports", allocation.state.ports);
       logger.info("Run down before changing it. Parallel stacks need separate roots and names.");

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
@@ -89,6 +89,29 @@ test("a cluster survives down, --clean names the option that removes it, and onl
   expect((await ok(root, "down", "--delete-cluster", "--clean")).project).toBeNull();
   expect(names()).toEqual(FOREIGN);
   expect(existsSync(path.join(root, ".localnet.env"))).toBe(false);
+}, 60_000);
+
+test("a copied folder does not get the original's cluster credentials, and a repeated up restores its own", async () => {
+  const { home, project, ok, busy } = await world("kubeconfig");
+  const root = project("dev", { k3d: true });
+  writeFileSync(path.join(root, "silo.toml"), readFileSync(path.join(root, "silo.toml"), "utf8").replace("enabled = true\n", 'enabled = true\nkubeconfigPath = "kubeconfig"\n'));
+  unlinkSync(path.join(root, "quick-ci"));
+  const proc = await busy(root, "up", "dev");
+  const deadline = Date.now() + 15_000;
+  while ((await ok(root, "status")).project.operation) assert(Date.now() < deadline);
+  const kubeconfig = path.join(root, "kubeconfig"), original = readFileSync(kubeconfig, "utf8");
+
+  const copy = path.join(home, "copy");
+  cpSync(root, copy, { recursive: true });
+  await ok(copy, "env", "copy");
+  expect(existsSync(path.join(copy, "kubeconfig"))).toBe(false);
+  expect(readFileSync(kubeconfig, "utf8")).toBe(original);
+
+  unlinkSync(kubeconfig);
+  expect((await ok(root, "up")).changed).toBe(false);
+  expect(readFileSync(kubeconfig, "utf8")).toBe(original);
+  await ok(root, "down", "--delete-cluster", "--clean");
+  await proc.exited;
 }, 60_000);
 
 test("a project whose named volume stayed starts again after down and after down --clean", async () => {

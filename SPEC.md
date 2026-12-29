@@ -423,7 +423,9 @@ entry named `silo` under `extensions` in the kubeconfig, which `kubectl` keeps
 when it rewrites the file. Any other file, folder or symbolic link at such a
 path belongs to somebody else. Silo refuses to write there with `PATH_CONFLICT`,
 and cleanup leaves it in place with a warning. A kubeconfig that silo 1.4 wrote
-has no mark; its recorded hash counts instead.
+has no mark; its recorded hash counts instead. Until the project has its own
+cluster, a kubeconfig at its path came with a copied folder and is deleted,
+because it opens the original's cluster.
 
 REQ-FILE-002: each path has one writer. The files of one project have separate
 paths, and a path that another project records is refused, compared by folder
