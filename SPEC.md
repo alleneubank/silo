@@ -132,8 +132,7 @@ The executor's group-leader check uses the same maximum. Its grant wait is
 OS stalls beyond that window remain unknown outcomes, never launch success.
 The existing execution timeout starts after grant. Identity inspection outside
 startup allows 30 s per recorded supervisor. Checks: `owned_command.test.ts`,
-delayed-ps, startup-expiry and non-leader cases; near-deadline lock rehearsal
-in `evidence/guest-fixes-r17`.
+delayed-ps, startup-expiry and non-leader cases.
 
 REQ-LAUNCH-003: a stop (SIGINT, SIGTERM or SIGHUP) that reaches a waiting
 executor before its grant prevents the start: the executor exits 77 and the
