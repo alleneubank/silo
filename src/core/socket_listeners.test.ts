@@ -145,6 +145,12 @@ const lsof = (stdout: string, exitCode = 0, stderr = "") => createListenerProbe(
 });
 
 describe("macOS listener observation", () => {
+  test("a socket held by a fileport counts like any other", async () => {
+    const connected = "ffp.\0PTCP\0n127.0.0.1:50001->127.0.0.1:50000\0TST=SYN_SENT\0\n";
+    expect(await lsof(`p123\0\n${connected}`)(50000)).toBe(true);
+    expect(await lsof(`p123\0\n${connected}${FILE.replace("f4", "ffp.")}`)(50000)).toBe(false);
+  });
+
   for (const listening of [false, true]) test(`a slow complete observation preserves ${listening ? "presence" : "absence"}`, async () => {
     const probe = createListenerProbe({
       platform: "darwin",

@@ -95,7 +95,8 @@ const endpointPort = (endpoint: string): number => {
 
 const lsofPort = (line: string): number | null => {
   const fields = line.split("\0");
-  if (fields.pop() !== "" || !/^f\d+$/.test(fields.shift() ?? "")) refuse("lsof: malformed file record");
+  // The descriptor is a number, or a name such as `fp.` for a socket held by a macOS fileport.
+  if (fields.pop() !== "" || !/^f\S+$/.test(fields.shift() ?? "")) refuse("lsof: malformed file record");
   const values = new Map<string, string>();
   for (const field of fields) {
     const tag = field[0] ?? "";
