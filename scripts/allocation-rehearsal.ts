@@ -156,9 +156,9 @@ const assertClean = async (label: string): Promise<void> => {
   assert.deepEqual(left.filter(name => name !== `volume/${composeOf(label)}_kept`), []);
 };
 
-const start = (directory: string, name: string, client = cli): Bun.Subprocess => {
+const start = (directory: string, name: string, client = cli, env = baseEnv): Bun.Subprocess => {
   const output = Bun.file(path.join(root, `up-${name}-${++commandNumber}.log`));
-  const proc = Bun.spawn([process.execPath, client, "up", name], { cwd: directory, env: baseEnv, detached: true, stdin: "ignore", stdout: output, stderr: output });
+  const proc = Bun.spawn([process.execPath, client, "up", name], { cwd: directory, env, detached: true, stdin: "ignore", stdout: output, stderr: output });
   processes.add(proc);
   return proc;
 };
@@ -311,9 +311,15 @@ const taken = async (): Promise<void> => {
 
 const crash = async (): Promise<void> => {
   await addNeighbours("crash");
+  // Docker creates a network or a volume in milliseconds. This one does the same, then stays long enough to be killed.
+  const slow = path.join(root, "slow-docker"), real = Bun.which("docker");
+  assert(real);
+  mkdirSync(slow);
+  writeFileSync(path.join(slow, "docker"), `#!/bin/sh\ncase "$1 $2" in\n  "network create"|"volume create") "${real}" "$@" || exit $?; sleep 3;;\n  *) exec "${real}" "$@";;\nesac\n`, { mode: 0o755 });
+  const env = { ...baseEnv, PATH: `${slow}:${process.env.PATH}` };
   for (const stage of ["k3d-network-create", "k3d-image-cache-create", "k3d-cluster-create", "tilt-up"]) for (const both of [false, true]) {
     const directory = existsSync(path.join(root, "crash")) ? path.join(root, "crash") : project("crash", "k3d");
-    const proc = start(directory, nameOf("crash"));
+    const proc = start(directory, nameOf("crash"), cli, env);
     let launch: z.infer<typeof LaunchSchema> | undefined;
     await until(`${stage} runs`, () => { assert.equal(proc.exitCode, null, "silo up ended early"); return (launch = runningLaunch(directory, stage)) !== undefined; }, 180_000, 2);
     if (stage === "tilt-up") await until("Compose runs", () => composeRuns("crash"));
