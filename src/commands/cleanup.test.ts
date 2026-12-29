@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
@@ -283,4 +283,90 @@ test("a changed Docker engine does not hold a project that never started", async
   const { allocation } = (await ok(root, "env", "dev")).project;
   writeFileSync(path.join(engine, "engine-id"), "after-a-reset");
   expect((await ok(root, "ci")).project.allocation).toMatchObject({ engine: { id: "after-a-reset" }, state: { ports: allocation.state.ports } });
+}, 60_000);
+
+test("a project of silo 1.4 that never started leaves somebody else's objects alone", async () => {
+  const { project, ok, names, engine, storePath } = await world("adopted-unstarted");
+  const root = project("dev");
+  await ok(root, "env", "dev");
+  storeAsRelease14(storePath);
+  const db = new Database(storePath);
+  // Its --clean met these objects, refused, and asked for cleanup.
+  try { db.query("UPDATE allocations SET phase = 'cleanup-required'").run(); } finally { db.close(); }
+  const theirs = { labels: { "com.docker.compose.project": "localnet-dev" } };
+  addObject(engine, "network", "localnet-dev_default", theirs);
+  addObject(engine, "container", "their-web", theirs);
+  await ok(root, "down", "--clean");
+  expect(names()).toEqual(["container/their-web", "network/localnet-dev_default"]);
+}, 60_000);
+
+test("an engine that changes during a cleanup keeps the record", async () => {
+  const { project, ok, silo, names, engine } = await world("switched");
+  const root = project("dev");
+  await ok(root, "ci", "dev");
+  const before = names();
+  writeFileSync(path.join(engine, "switch"), "");
+  expect((await silo(root, "down", "--clean")).result.code).toBe("ENGINE_CHANGED");
+  for (const file of ["switch", "engine-id"]) unlinkSync(path.join(engine, file));
+  expect(names()).toEqual(before);
+  expect((await ok(root, "status")).project.phase).toBe("cleanup-required");
+  await ok(root, "down", "--clean");
+  expect(names()).toEqual([]);
+}, 60_000);
+
+test("a start after a crash of a running project asks for down first", async () => {
+  const { project, ok, silo, busy, storePath } = await world("crashed-up");
+  const root = project("dev");
+  unlinkSync(path.join(root, "quick-ci"));
+  const proc = await busy(root, "up", "dev");
+  const deadline = Date.now() + 15_000;
+  while (ProjectOperation.inspect(root, storePath)!.operation) { assert(Date.now() < deadline); await Bun.sleep(20); }
+  const launch = ProjectOperation.inspect(root, storePath)!.launches.at(-1)!;
+  assert(launch.phase === "running");
+  for (const pid of [launch.supervisorPid, proc.pid, -launch.groupId]) process.kill(pid, "SIGKILL");
+  await proc.exited;
+  while (!processAbsent(-launch.groupId)) { assert(Date.now() < deadline); await Bun.sleep(20); }
+  expect((await silo(root, "up")).result.code).toBe("CLEANUP_REQUIRED");
+  expect((await ok(root, "status")).project.phase).toBe("cleanup-required");
+  await ok(root, "down", "--clean");
+}, 60_000);
+
+test("prune takes no --without-docker, goes past a folder it may not look at, and drops a record left by a crash", async () => {
+  const { home, project, ok, silo, storePath } = await world("prune-edges");
+  const hidden = path.join(home, "hidden");
+  mkdirSync(hidden);
+  const inside = project("hidden/inside"), gone = project("gone"), crashed = project("crashed");
+  await ok(inside, "env", "inside");
+  const { projectId } = (await ok(gone, "env", "gone")).project;
+  const { projectId: unreadable } = (await ok(inside, "status")).project;
+  const child = Bun.spawn(["/usr/bin/true"]);
+  await child.exited;
+  const db = new Database(storePath);
+  try {
+    db.query("INSERT INTO projects (id, root, digest, physical_root, operation_token, operation_pid) VALUES ('crashed-record', ?, 'crashed', 'path:crashed', 'token', ?)").run(crashed, child.pid);
+  } finally { db.close(); }
+  for (const root of [gone, crashed]) rmSync(root, { recursive: true });
+  expect((await silo(home, "prune", "--without-docker")).result.code).toBe("INVALID_ARGUMENT");
+  expect((await ok(home, "status", "--list")).projects).toHaveLength(2);
+  chmodSync(hidden, 0o000);
+  try {
+    const { exitCode, result } = await silo(home, "prune");
+    // Root may look everywhere, so there the folder simply exists.
+    const failed = process.getuid!() === 0 ? [] : [{ projectId: unreadable }];
+    expect({ exitCode, result }).toMatchObject({ exitCode: failed.length, result: { failed } });
+    expect(result.pruned.map((entry: { projectId: string }) => entry.projectId).sort()).toEqual([projectId, "crashed-record"].sort());
+  } finally { chmodSync(hidden, 0o755); }
+}, 60_000);
+
+test("a generated file that cannot be deleted is named in status, and the next run finishes", async () => {
+  if (process.getuid!() === 0) return;
+  const { project, ok, silo } = await world("read-only");
+  const root = project("dev");
+  await ok(root, "env", "dev");
+  chmodSync(root, 0o555);
+  try {
+    expect((await silo(root, "down", "--clean")).exitCode).toBe(1);
+    expect((await ok(root, "status")).project.problem).toContain("EACCES");
+  } finally { chmodSync(root, 0o755); }
+  expect((await ok(root, "down", "--clean")).project).toBeNull();
 }, 60_000);

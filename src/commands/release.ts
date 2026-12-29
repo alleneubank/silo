@@ -23,8 +23,9 @@ type Pruned = { pruned: Reference[]; failed: (Reference & { code: string; messag
 export const prune = async (): Promise<Pruned> => {
   const pruned: Reference[] = ProjectOperation.pruneIdle();
   const failed: Pruned["failed"] = [];
-  for (const { projectId, root } of ProjectOperation.listAllocated().filter(project => fileMissing(project.root))) {
+  for (const { projectId, root } of ProjectOperation.listAllocated()) {
     try {
+      if (!fileMissing(root)) continue;
       await release(projectId, { withoutDocker: false });
       pruned.push({ projectId, root });
     } catch (error) {

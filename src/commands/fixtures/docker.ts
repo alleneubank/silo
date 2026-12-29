@@ -36,7 +36,10 @@ const main = (): void => {
     console.log(JSON.stringify({ ID: existsSync(id) ? readFileSync(id, "utf8") : "fixture-engine", OSType: "linux" }));
     return;
   }
-  const all = objects(engine).filter(object => object.kind === kind);
+  // With the file `switch`, the first removal meets another, empty engine at the same address.
+  if (action === "rm" && existsSync(path.join(engine, "switch"))) writeFileSync(path.join(engine, "engine-id"), "switched-engine");
+  const switched = existsSync(path.join(engine, "engine-id")) && readFileSync(path.join(engine, "engine-id"), "utf8") === "switched-engine";
+  const all = switched ? [] : objects(engine).filter(object => object.kind === kind);
   switch (action) {
     case "ls": {
       const volume = rest.find(arg => arg.startsWith("volume="))?.slice("volume=".length);

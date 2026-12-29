@@ -33,6 +33,8 @@ export const removeOwned = async (owner: ProjectOperation, options: { k3d: boole
     if (exitCode !== 0) errors.push(stderr.trim());
   }
   const remaining = await list();
+  // A listing of another engine, after a switch meanwhile, would show nothing left.
+  await assertSameEngine(context);
   const missed = remaining.find(({ as }) => options.k3d || as === "project");
   if (missed) throw await left(missed.object, context, errors.join("\n"));
   return { keptCluster: remaining.length > 0 };

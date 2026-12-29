@@ -38,10 +38,10 @@ const advertiseSettings = (owner: ProjectOperation) => {
  * once `work` returned or failed; a crash or an interrupt leaves it open.
  */
 export const withStart = async <T>(owner: ProjectOperation, onPortCheck: ((check: PortCheck) => void) | undefined, work: (env: Record<string, string>) => Promise<T>): Promise<T> => {
-  owner.settleLaunches();
   const phase = owner.phase();
   if (phase === "running") throw new SiloError("ALREADY_RUNNING: this project already runs. Run silo down first.", "ALREADY_RUNNING");
   if (phase === "cleanup-required") throw new SiloError("CLEANUP_REQUIRED: an earlier start or cleanup did not finish. Run silo down, then start again.", "CLEANUP_REQUIRED");
+  owner.settleLaunches();
   await checkBeforeStart(owner, onPortCheck);
   owner.beginStart();
   try {

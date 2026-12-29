@@ -299,6 +299,15 @@ const readAllocation = (db: Database, project: ProjectRow): AllocationRecord | n
   return { allocation: allocationOfRelease14(snapshot, { phase: row.phase, launches, liveResources }), problem: row.problem };
 };
 
+/** A folder nobody may look at is not known to be gone. */
+const rootIsGone = (root: string): boolean => {
+  try { return fileMissing(root); }
+  catch (error) {
+    if (error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM")) return false;
+    throw error;
+  }
+};
+
 /** Converts a project stored by silo 1.4, which refuses it from then on. */
 const adoptProject = (db: Database, row: ProjectRow): ProjectRow => {
   if (!storedByRelease14(row)) return row;
@@ -488,8 +497,8 @@ export class ProjectOperation {
     const db = openDatabase(storePath, false, false);
     try {
       return withStoreBusy(storePath, () => db.transaction(() => {
-        const idle = db.query<{ id: string; root: string; retired: number }, []>("SELECT id, root, retired FROM projects WHERE (retired = 1 OR generation = 0) AND operation_token IS NULL ORDER BY root, id").all()
-          .filter(({ root, retired }) => retired === 1 || fileMissing(root));
+        const idle = db.query<ProjectRow & { retired: number }, []>("SELECT * FROM projects WHERE retired = 1 OR generation = 0 ORDER BY root, id").all()
+          .filter(row => operationAvailable(row, true) && (row.retired === 1 || rootIsGone(row.root)));
         for (const { id } of idle) discardProject(db, id);
         return idle.map(({ id, root }) => ({ projectId: id, root }));
       }).immediate());

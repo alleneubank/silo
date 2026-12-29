@@ -36,10 +36,12 @@ export const launchOfRelease14 = (stored: unknown): Launch => {
 const lifecycleOfRelease14 = (at: string, phase: string, launches: unknown[], liveResources: boolean): Lifecycle => {
   const pending = liveResources || launches.some(launch => !LaunchRowSchema.parse(launch).reconciled);
   const none = { start: null, cleanup: null };
+  // It could call for cleanup because of somebody else's objects. Without a command, this project made none.
+  if (launches.length === 0 && !liveResources) return none;
   switch (phase) {
     case "running": case "retained": return { start: { at, ended: true }, cleanup: null };
     // Until Tilt ran, a start left the word it had found.
-    case "reserved": return launches.length > 0 ? { start: { at, ended: false }, cleanup: null } : none;
+    case "reserved": return { start: { at, ended: false }, cleanup: null };
     case "stopped": return pending ? { start: { at, ended: false }, cleanup: null } : { start: null, cleanup: { at, ended: true, k3d: true } };
     default: return { start: { at, ended: false }, cleanup: null };
   }

@@ -233,6 +233,7 @@ name does not stop a start, also after `--clean`: the project finds its data
 again, as with `docker compose`. After a cleanup without `--clean`, no volume
 under the project's names stops the next start.
 A project that never started owns nothing: its cleanup asks Docker nothing.
+The same holds for a project of silo 1.4 that recorded no command and no object.
 
 REQ-CLEANUP-003: `down` stops the project's processes, removes its containers
 with their anonymous volumes, then its networks. The cluster, its image cache
@@ -243,7 +244,8 @@ Tiltfile, runs no hooks and calls no `k3d cluster delete` or `docker compose
 down`. Docker's own rules keep a volume that another container still uses.
 
 REQ-CLEANUP-004: every step can be repeated. Objects are listed, removed by ID
-and listed again; only the second listing tells what is gone. A failure or a
+and listed again; only the second listing tells what is gone, and only if the
+engine is still the recorded one. A failure or a
 crash leaves the state `cleanup-required` with the reason in `problem`, and the
 same command finishes the work. An image cache that a container of somebody else
 uses stays, with the record; the message names that container.

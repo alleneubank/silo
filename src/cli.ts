@@ -469,6 +469,10 @@ const main = async (): Promise<void> => {
     return;
   }
 
+  if (values["without-docker"] && command !== "down" && command !== "release") {
+    throw new SiloError("--without-docker works only with down --clean and release.", "INVALID_ARGUMENT");
+  }
+
   if (command === "ci") removeInterruptHandlers = handleCiInterrupts();
   if (command === "up" || command === "down" || command === "run") {
     operationInterrupts = new OperationInterrupts(command, command === "run" ? RUN_INTERRUPTS : LIFECYCLE_INTERRUPTS);

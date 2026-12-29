@@ -34,7 +34,9 @@ export const cleanUp = async (owner: ProjectOperation, { withoutDocker, ...optio
 /** Deletes the generated files, then the record with its ports and names. */
 export const dropProject = async (owner: ProjectOperation): Promise<void> => {
   await checkPortListeners(owner.current()!.allocation.state.ports, [], async () => []);
-  const foreign = owner.removeFiles();
+  let foreign: string[];
+  try { foreign = owner.removeFiles(); }
+  catch (error) { owner.noteProblem(error); throw error; }
   owner.retire();
   for (const file of foreign) logger.warn(`Left ${file}: silo did not generate it.`);
 };
