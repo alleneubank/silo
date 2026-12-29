@@ -37,7 +37,7 @@ export const captureEngine = async (context: BackendContext): Promise<Engine> =>
 export const assertSameEngine = async (context: EngineContext): Promise<void> => {
   const { ID } = InfoSchema.parse(JSON.parse(await query(dockerAt(context.engine, "info", "--format", "{{json .}}"), context)));
   if (ID !== context.engine.id) {
-    throw new SiloError(`ENGINE_CHANGED: another Docker engine now answers at ${context.engine.endpoint}. Nothing was removed.`, "ENGINE_CHANGED");
+    throw new SiloError(`ENGINE_CHANGED: another Docker engine now answers at ${context.engine.endpoint}. silo kept the project's record.`, "ENGINE_CHANGED");
   }
 };
 
