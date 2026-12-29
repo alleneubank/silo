@@ -1,5 +1,5 @@
 import { HOOK_TIMEOUT_MS } from "../core/constants";
-import { runProducerCommand } from "../backends/ownership";
+import { runOwnedCommand } from "../core/owned_command";
 import type { ProjectOperation } from "../core/lease_store";
 
 export const runHooks = async (owner: ProjectOperation, params: {
@@ -13,11 +13,10 @@ export const runHooks = async (owner: ProjectOperation, params: {
   }
 
   for (const hook of hooks) {
-    await runProducerCommand(owner, ["/bin/sh", "-c", hook], {
+    await runOwnedCommand(owner, ["/bin/sh", "-c", hook], {
       env,
       timeoutMs: HOOK_TIMEOUT_MS,
       kind: `hook-${phase}`,
-      effect: "hook",
     });
   }
 };

@@ -3,12 +3,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import os from "node:os";
 import path from "node:path";
 import { ProjectOperation, processAbsent } from "../core/lease_store";
+import assert from "node:assert/strict";
 import { withTimeout } from "../utils/timeout";
 import { Database } from "bun:sqlite";
-import { startOwnedCommand } from "../core/owned_command";
 import { storeAsRelease14 } from "../core/fixtures/release_1_4";
 import { privateAccount } from "../core/fixtures/private_account";
-import { resourceReceiptKey } from "../core/lease_types";
+import { installStandIns } from "./fixtures/stand_ins";
+
 
 let base: string;
 let account: string;
@@ -20,27 +21,7 @@ beforeAll(async () => {
   bin = path.join(base, "bin");
   mkdirSync(account);
   mkdirSync(bin);
-  writeFileSync(path.join(bin, "tilt"), "#!/bin/sh\nprintf ready > ready\nif test -f reconcile-probe; then touch cancel-probe; exit 0; fi\nif test -d planned-container; then mv planned-container container; fi\nif test -f quick-ci; then exit 0; fi\nif test -f failing-ci; then exit 1; fi\nexec sleep 60\n", { mode: 0o755 });
-  writeFileSync(path.join(bin, "docker"), `#!/bin/sh
-if test -f cancel-probe; then echo $$ > probe.pid; printf ready > probe-ready; exec sleep 60; fi
-if test -f k3d-fixture; then exec bun ${JSON.stringify(path.resolve(import.meta.dir, "fixtures/docker.ts"))} "$@"; fi
-if test -f setup-block; then echo $$ > setup.pid; printf ready > setup-ready; sleep 3; fi
-if test -d container; then case "$*" in 'container ls '*) exec cat container/row.json ;; 'container inspect '*) exec cat container/inspect.json ;; esac; fi
-case "$*" in
-  'context inspect --format {{.Endpoints.docker.Host}}') echo unix:///private-fixture.sock ;;
-  'info --format {{json .}}') echo '{"ID":"fixture-engine","OSType":"linux"}' ;;
-  'network ls --no-trunc --format {{json .}}') echo '{"ID":"bridge-id","Name":"bridge"}' ;;
-  'network inspect bridge-id') echo '[{"Id":"bridge-id","Name":"bridge"}]' ;;
-  'container ls -a --no-trunc --format {{json .}}'|'volume ls --format {{json .}}') ;;
-  'container ls -a --no-trunc --filter '*|'network ls --no-trunc --filter '*|'volume ls --filter '*) ;;
-  *) echo "Unexpected Docker fixture request: $*" >&2; exit 1 ;;
-esac
-`, { mode: 0o755 });
-  writeFileSync(path.join(bin, "k3d"), `#!/bin/sh
-if test "$2" = list; then echo "[]"; exit; fi
-if test -f tools-fixture; then exec bun ${JSON.stringify(path.resolve(import.meta.dir, "fixtures/k3d.ts"))} "$@"; fi
-echo $$ > tool.pid; printf ready > ready; exec sleep 60
-`, { mode: 0o755 });
+  installStandIns(bin);
   // Account lookup uses a private store; status import can pause at an explicit
   // fixture marker to expose the final-result signal window. Other behavior is
   // production code, with shell stand-ins at the Docker and Tilt boundaries.
@@ -89,7 +70,6 @@ test("releases an allocated project's claims and history after its root is delet
   const down = invoke("down", "--clean", "--config", config);
   expect(down.exitCode).toBe(1);
   expect(JSON.parse(down.stdout.toString()).message).toContain("ENOENT");
-  expect(JSON.parse(invoke("prune").stdout.toString())).toMatchObject({ changed: false, pruned: [] });
 
   const db = new Database(path.join(account, ".silo/leases.sqlite"), { readonly: true });
   try {
@@ -162,11 +142,11 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
       await waitFor(() => existsSync(path.join(root, "ready")) || proc.exitCode !== null);
       if (proc.exitCode !== null) throw new Error(`CLI exited before Tilt: ${await output}\n${await errors}`);
       const launch = ProjectOperation.inspect(root, storePath)!.launches[0]!;
-      expect(launch.phase).toBe("granted");
+      assert(launch.phase === "running");
       proc.kill(signal);
       const [exitCode, stdout] = await withTimeout({ result: Promise.all([proc.exited, output]), cancel: () => { if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM"); } }, 15_000, "interrupted CLI output");
       expect(exitCode).toBe({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 }[signal]);
-      await waitFor(() => processAbsent(launch.supervisorPid!) && processAbsent(-launch.groupId!));
+      await waitFor(() => processAbsent(launch.supervisorPid) && processAbsent(-launch.groupId));
       const before = ProjectOperation.inspect(root, storePath)!;
       const bytes = readFileSync(storePath);
       const status = Bun.spawn([...command, "status", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 15_000 });
@@ -191,12 +171,6 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
           expect(missingResult.launchStatus).toMatchObject([{ state: "terminated", groupsAbsent: true, completion: null }]);
           expect(missingResult.cleanupRequired).toBe(true);
           expect(missingResult.project.launches).toEqual(before.launches);
-          db.query("INSERT INTO completions (project_id, generation, launch_id, receipt) VALUES (?, ?, ?, ?)").run(...key, JSON.stringify({ ...completion, projectId: "another-project" }));
-          const foreign = Bun.spawn([...command, "status", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 15_000 });
-          const foreignResult = JSON.parse(await new Response(foreign.stdout).text());
-          expect(await foreign.exited).toBe(1);
-          expect(foreignResult).toMatchObject({ schemaVersion: 1, code: "COMPLETION_PROVENANCE_MISMATCH" });
-          expect(foreignResult.message).toContain("Completion provenance differs from the grant");
         } finally {
           db.query("INSERT OR REPLACE INTO completions (project_id, generation, launch_id, receipt) VALUES (?, ?, ?, ?)").run(...key, JSON.stringify(completion));
           db.close();
@@ -216,7 +190,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
       await proc.exited;
       await errors;
       const launches = ProjectOperation.inspect(root, storePath)?.launches ?? [];
-      await waitFor(() => launches.every(l => l.supervisorPid === null || (processAbsent(l.supervisorPid) && processAbsent(-l.groupId!))));
+      await waitFor(() => launches.every(l => l.phase !== "running" || (processAbsent(l.supervisorPid) && processAbsent(-l.groupId))));
     }
   }, 45_000);
 }
@@ -276,15 +250,14 @@ for (const stage of ["setup", "final-status"] as const) {
   }, 45_000);
 }
 
-for (const phase of ["hook", "k3d-create", "tilt", "tilt-reconcile"] as const) {
+for (const phase of ["hook", "k3d-create", "tilt"] as const) {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     test(`up ${phase} stops its owned group on first ${signal}, reports interruption and recovers through down`, async () => {
       const root = path.join(base, `up-${phase}-${signal}`);
       mkdirSync(root);
       const extra = phase === "hook" ? '[hooks]\npre-up = ["echo $$ > tool.pid; printf ready > ready; exec sleep 60"]\n' :
         phase === "k3d-create" ? '[k3d]\nenabled = true\n' : '';
-      if (phase === "k3d-create") writeFileSync(path.join(root, "k3d-fixture"), "");
-      if (phase === "tilt-reconcile") writeFileSync(path.join(root, "reconcile-probe"), "");
+      if (phase === "k3d-create") writeFileSync(path.join(root, "block-k3d"), "");
       writeFileSync(path.join(root, "silo.toml"), `version = 1\n${extra}[ports]\nTILT_PORT = "random"\n`);
       const storePath = path.join(account, ".silo/leases.sqlite");
       const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: account, DOCKER_HOST: "unix:///private-fixture.sock" };
@@ -294,11 +267,11 @@ for (const phase of ["hook", "k3d-create", "tilt", "tilt-reconcile"] as const) {
       const output = new Response(proc.stdout).text();
       const errors = new Response(proc.stderr).text();
       try {
-        await waitFor(() => existsSync(path.join(root, phase === "tilt-reconcile" ? "probe-ready" : "ready")) || proc.exitCode !== null);
+        await waitFor(() => existsSync(path.join(root, "ready")) || proc.exitCode !== null);
         if (proc.exitCode !== null) throw new Error(`Exited before ${phase}: ${await output}\n${await errors}`);
         const before = ProjectOperation.inspect(root, storePath)!;
         const launch = before.launches.find(l => l.kind === (phase === "hook" ? "hook-pre-up" : phase === "k3d-create" ? "k3d-cluster-create" : "tilt-up"))!;
-        expect(launch.phase).toBe(phase === "tilt-reconcile" ? "exited" : "granted");
+        assert(launch.phase === "running");
         const start = Date.now();
         process.kill(-proc.pid, signal);
         const [exitCode, stdout] = await withTimeout({ result: Promise.all([proc.exited, output]), cancel: () => { if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL"); } }, 12_000, "up interrupt deadline");
@@ -306,15 +279,14 @@ for (const phase of ["hook", "k3d-create", "tilt", "tilt-reconcile"] as const) {
         expect(exitCode).toBe({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 }[signal]);
         expect(JSON.parse(stdout)).toMatchObject({ schemaVersion: 1, code: "INTERRUPTED", signal });
         expect(JSON.parse(stdout).message).toContain("silo down");
-        await waitFor(() => processAbsent(launch.supervisorPid!) && processAbsent(-launch.groupId!));
+        await waitFor(() => processAbsent(launch.supervisorPid) && processAbsent(-launch.groupId));
         const after = ProjectOperation.inspect(root, storePath)!;
         expect(after.claims).toEqual(before.claims);
         const status = Bun.spawn([...command, "status", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 10_000 });
         const [statusCode, statusOutput] = await Promise.all([status.exited, new Response(status.stdout).text()]);
         expect(statusCode).toBe(0);
         const { phase: recordedPhase, problem } = JSON.parse(statusOutput).project;
-        expect({ phase: recordedPhase, problem }).toEqual({ phase: "cleanup-required", problem: JSON.parse(stdout).message });
-        if (phase === "tilt-reconcile") unlinkSync(path.join(root, "cancel-probe"));
+        expect({ phase: recordedPhase, problem }).toEqual({ phase: phase === "tilt" ? "retained" : "cleanup-required", problem: JSON.parse(stdout).message });
         const recover = Bun.spawn([...command, "down", "--delete-cluster", "--clean", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 25_000 });
         const [recovered, recoveredOutput, recoveredErrors] = await Promise.all([recover.exited, new Response(recover.stdout).text(), new Response(recover.stderr).text()]);
         expect(recovered, `${recoveredOutput}\n${recoveredErrors}`).toBe(0);
@@ -323,133 +295,11 @@ for (const phase of ["hook", "k3d-create", "tilt", "tilt-reconcile"] as const) {
         if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
         await proc.exited;
         await errors;
-        await waitFor(() => (ProjectOperation.inspect(root, storePath)?.launches ?? []).every(l => l.supervisorPid === null || (processAbsent(l.supervisorPid) && processAbsent(-l.groupId!))));
+        await waitFor(() => (ProjectOperation.inspect(root, storePath)?.launches ?? []).every(l => l.phase !== "running" || (processAbsent(l.supervisorPid) && processAbsent(-l.groupId))));
       }
     }, 45_000);
   }
 }
-
-/**
- * Leaves an owned image cache and a k3d tools container behind: `up` is
- * interrupted while its cluster create runs, after the cache was created.
- */
-const interruptedClusterUp = async (label: string, toolsMode: string) => {
-  const root = path.join(base, label);
-  mkdirSync(root);
-  writeFileSync(path.join(root, "tools-fixture"), toolsMode);
-  writeFileSync(path.join(root, "k3d-fixture"), "");
-  writeFileSync(path.join(root, "silo.toml"), 'version = 1\n[k3d]\nenabled = true\n[ports]\nTILT_PORT = "random"\n');
-  const storePath = path.join(account, ".silo/leases.sqlite");
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: account, DOCKER_HOST: "unix:///private-fixture.sock" };
-  const command = [process.execPath, path.join(base, "cli.js")];
-  const proc = Bun.spawn([...command, "up", label, "--json"], { cwd: root, env, detached: true, stdout: "pipe", stderr: "pipe", timeout: 25_000 });
-  writeFileSync(path.join(root, "cli.pid"), String(proc.pid));
-  const output = new Response(proc.stdout).text();
-  const errors = new Response(proc.stderr).text();
-  try {
-    await waitFor(() => existsSync(path.join(root, "ready")) || proc.exitCode !== null);
-    if (proc.exitCode !== null) throw new Error(`Exited before tools creation: ${await output}\n${await errors}`);
-    const before = ProjectOperation.inspect(root, storePath)!;
-    const launch = before.launches.find(l => l.kind === "k3d-cluster-create")!;
-    process.kill(-proc.pid, "SIGINT");
-    expect(await proc.exited).toBe(130);
-    expect(JSON.parse(await output).code).toBe("INTERRUPTED");
-    await waitFor(() => processAbsent(launch.supervisorPid!) && processAbsent(-launch.groupId!));
-    return { root, storePath, env, command, before };
-  } finally {
-    if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM");
-    await proc.exited;
-    await output;
-    await errors;
-  }
-};
-
-for (const mode of ["owned", "cluster", "role", "app", "owner", "generation", "mount", "cache-token", "audit-cache", "hook"] as const) {
-  test(`partial k3d tools cleanup requires the finished creator and the owned cache: ${mode}`, async () => {
-    const { root, storePath, env, command, before } = await interruptedClusterUp(`tools-${mode}`, mode);
-    const launch = before.launches.find(l => l.kind === "k3d-cluster-create")!;
-    {
-      const tools = readFileSync(path.join(root, "tools.json"));
-      if (mode === "cache-token") {
-        const cache = JSON.parse(readFileSync(path.join(root, "cache.json"), "utf8"));
-        cache.Labels["io.silo.creation"] = "replacement";
-        writeFileSync(path.join(root, "cache.json"), JSON.stringify(cache));
-      } else if (mode === "audit-cache") {
-        const receipt = before.resources.find(r => r.kind === "volume")!;
-        const observed = { kind: "volume" as const, source: "k3d" as const, authority: "observed" as const,
-          name: receipt.name, id: receipt.id, createdAt: receipt.createdAt, labels: receipt.labels };
-        const db = new Database(storePath);
-        try { db.query("UPDATE resources SET receipt = ?, receipt_key = ? WHERE project_id = ? AND kind = 'volume'").run(JSON.stringify(observed), resourceReceiptKey(observed), before.projectId); }
-        finally { db.close(); }
-      } else if (mode === "hook") {
-        // A completed hook with the same argv is not k3d creation provenance.
-        // Seed this durable input at the store seam; the production parser and
-        // reconciliation path decide whether it conveys authority.
-        const db = new Database(storePath);
-        try {
-          const row = db.query<{ receipt: string }, [string]>("SELECT receipt FROM launches WHERE id = ?").get(launch.id)!;
-          db.query("UPDATE launches SET receipt = ? WHERE id = ?").run(JSON.stringify({ ...JSON.parse(row.receipt), kind: "hook-pre-up", effect: "hook" }), launch.id);
-        } finally { db.close(); }
-      }
-      const recover = Bun.spawn([...command, "down", "--delete-cluster", "--clean", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 25_000 });
-      const [exitCode, stdout, stderr] = await Promise.all([recover.exited, new Response(recover.stdout).text(), new Response(recover.stderr).text()]);
-      if (mode === "owned") {
-        expect(exitCode, stdout + stderr).toBe(0);
-        expect(JSON.parse(stdout).project).toBeNull();
-        expect(existsSync(path.join(root, "tools.json"))).toBe(false);
-        expect(existsSync(path.join(root, "cache.json"))).toBe(false);
-      } else {
-        expect(exitCode, stdout + stderr).toBe(1);
-        expect(JSON.parse(stdout).code).toBe(mode === "cache-token" ? "CLEANUP_REQUIRED" : "NAME_CONFLICT");
-        expect(readFileSync(path.join(root, "tools.json"))).toEqual(tools);
-        expect(ProjectOperation.inspect(root, storePath)!.claims).toEqual(before.claims);
-        expect(ProjectOperation.inspect(root, storePath)!.resources.some(r => r.kind === "container")).toBe(false);
-      }
-    }
-  }, 45_000);
-}
-
-test("a container borrowing the owned image cache is named with the next step in down and status", async () => {
-  const { root, env, command } = await interruptedClusterUp("cache-borrower", "owned");
-  const cache = JSON.parse(readFileSync(path.join(root, "cache.json"), "utf8"));
-  const borrowerId = "b".repeat(64);
-  writeFileSync(path.join(root, "borrower.json"), JSON.stringify({
-    Id: borrowerId, Name: "/peer-borrower", Created: "2026-01-01T00:00:02Z", Config: { Labels: {} },
-    HostConfig: { Binds: [`${cache.Name}:/cache`] }, Mounts: [{ Type: "volume", Name: cache.Name, Destination: "/cache" }],
-    State: { Running: true }, NetworkSettings: { Ports: {} },
-  }));
-  const run = (args: string[]) => Bun.spawnSync([...command, ...args], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 20_000 });
-  const nextStep = "rerun down --delete-cluster --clean";
-
-  const refused = run(["down", "--delete-cluster", "--clean", "--json"]);
-  expect(refused.exitCode, refused.stderr.toString()).toBe(1);
-  const { code, message } = JSON.parse(refused.stdout.toString());
-  expect(code).toBe("CLEANUP_REQUIRED");
-  expect(message).toContain(borrowerId);
-  expect(message).toContain(nextStep);
-  expect(message).not.toContain("silo error");
-  expect(message.match(/CLEANUP_REQUIRED/g)).toHaveLength(1);
-  expect(message).toBe(message.trim());
-
-  const text = run(["down", "--delete-cluster", "--clean"]);
-  const diagnostic = text.stderr.toString();
-  expect(text.exitCode).toBe(1);
-  expect(diagnostic.match(/silo error:/g)).toHaveLength(1);
-  expect(diagnostic).toContain(borrowerId);
-
-  const status = run(["status"]);
-  const report = status.stdout.toString() + status.stderr.toString();
-  expect(status.exitCode, report).toBe(0);
-  expect(report).toContain(borrowerId);
-  expect(report).toContain(nextStep);
-  expect(report).not.toContain("Run down to reconcile");
-
-  unlinkSync(path.join(root, "borrower.json"));
-  const retired = run(["down", "--delete-cluster", "--clean", "--json"]);
-  expect(retired.exitCode, retired.stdout.toString() + retired.stderr.toString()).toBe(0);
-  expect(JSON.parse(retired.stdout.toString()).project).toBeNull();
-  expect(existsSync(path.join(root, "cache.json"))).toBe(false);
-}, 60_000);
 
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   test(`down cancelled probe reports ${signal} as INTERRUPTED and retains claims until retry`, async () => {
@@ -464,18 +314,8 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
       expect(exitCode, stdout + stderr).toBe(0);
       return JSON.parse(stdout);
     };
-    await invoke(["env", `probe-${signal.toLowerCase()}`]);
-    // A completed hook requires backend reconciliation during down, even
-    // though this fixture created no Docker objects.
-    const owner = await ProjectOperation.open(root, {
-      storePath: path.join(account, ".silo/leases.sqlite"),
-      legacyInputs: { accountHome: account, home: account, registryDir: undefined },
-      executorEntrypoint: path.join(base, "cli.js"),
-    });
-    try {
-      const running = await startOwnedCommand(owner, [process.execPath, "-e", ""], { kind: "hook-pre-up", effect: "hook", timeoutMs: 5000 });
-      owner.recordCommandResult((await running.exited).launch);
-    } finally { owner.finish(); }
+    writeFileSync(path.join(root, "quick-ci"), "");
+    await invoke(["ci", `probe-${signal.toLowerCase()}`]);
     const before = await invoke(["status"]);
     writeFileSync(path.join(root, "cancel-probe"), "");
     const proc = Bun.spawn([...command, "down", "--delete-cluster", "--clean", "--json"], { cwd: root, env, detached: true, stdout: "pipe", stderr: "pipe", timeout: 20_000 });
@@ -555,8 +395,8 @@ for (const startup of ["interrupted", "running"] as const) {
       const down = Bun.spawn([...command, "down"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 25_000 });
       const [downExit, downOutput, downErrors] = await Promise.all([down.exited, new Response(down.stdout).text(), new Response(down.stderr).text()]);
       expect(downExit, downErrors).toBe(0);
-      const stopped = startup === "interrupted" ? "No owned processes were running" : "Stopped";
-      expect(progress(downOutput)).toEqual([...exported, `silo info: ${stopped}; allocation remains reserved until down --clean.`]);
+      const stopped = startup === "interrupted" ? "Nothing was running" : "Stopped";
+      expect(progress(downOutput)).toEqual([...exported, `silo info: ${stopped}; ports and names stay reserved until down --clean.`]);
       expect(await up.exited).toBe(startup === "interrupted" ? 130 : 0);
       expect(progress(await output).filter(line => exported.includes(line))).toEqual(exported);
       const clean = Bun.spawn([...command, "down", "--clean", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 25_000 });
@@ -674,21 +514,14 @@ test("ci reports a program on a project port, and on the next start that it did 
     return { exitCode, result: JSON.parse(stdout), stderr };
   };
   const reserved = await silo("env", "listener");
-  const { projectId, generation, allocation } = reserved.result.project;
+  const { allocation } = reserved.result.project;
   const port: number = allocation.state.ports.APP_PORT;
   expect(reserved.result).not.toHaveProperty("portCheck");
 
   const program = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
   try {
     // This start leaves a running container that publishes the port, although the program still holds it.
-    const name = `${allocation.state.identity.composeName}-web-1`, id = "a".repeat(64);
-    mkdirSync(path.join(root, "planned-container"));
-    writeFileSync(path.join(root, "planned-container/row.json"), JSON.stringify({ ID: id, Names: name }));
-    writeFileSync(path.join(root, "planned-container/inspect.json"), JSON.stringify([{
-      Id: id, Name: `/${name}`, Created: "2026-01-01T00:00:00Z", State: { Running: true }, HostConfig: { NetworkMode: "bridge" }, Mounts: [],
-      Config: { Labels: { "io.silo.project": projectId, "io.silo.generation": String(generation) } },
-      NetworkSettings: { Ports: { "80/tcp": [{ HostPort: String(port) }] } },
-    }]));
+    writeFileSync(path.join(root, "planned-container"), JSON.stringify({ name: `${allocation.state.identity.composeName}-web-1`, port: String(port), compose: allocation.state.identity.composeName }));
     const started = await silo("ci");
     expect(started.exitCode, JSON.stringify(started.result)).toBe(0);
     expect(started.result.portCheck).toEqual({ complete: true, listeners: [{ name: "APP_PORT", port }], unchecked: [] });

@@ -4,8 +4,6 @@ import { isIP } from "node:net";
 import { SOCKET_TABLE_TIMEOUT_MS } from "./constants";
 import { runCommand, type CommandResult } from "../utils/exec";
 import { SiloError } from "../utils/errors";
-import { withTimeout } from "../utils/timeout";
-import { operationSignal } from "../utils/interrupt";
 
 const OBSERVATION_BYTES_MAX = 1024 * 1024;
 // A kernel socket row is under 200 bytes. Tables are streamed, so only one
@@ -141,17 +139,10 @@ const darwinPorts = async (source: Extract<Observation, { platform: "darwin" }>,
 };
 
 /** Every port with a TCP listener or a peerless UDP socket, from one complete listing. */
-const observePorts = async (source: Observation, signal: AbortSignal): Promise<Set<number>> => {
+export const observePorts = async (source: Observation, signal: AbortSignal): Promise<Set<number>> => {
   if (source.platform === "linux") return await linuxPorts(source, signal);
   if (source.platform === "darwin") return await darwinPorts(source, signal);
   return refuse("listener observation is supported only on Linux and macOS");
-};
-
-/** A failed observation rejects; callers retain ownership on rejection. */
-export const createListenerProbe = (source: Observation, timeoutMs = SOCKET_TABLE_TIMEOUT_MS) => (port: number): Promise<boolean> => {
-  const cancellation = new AbortController();
-  const observe = async () => !(await observePorts(source, cancellation.signal)).has(port);
-  return withTimeout({ result: observe(), cancel: () => cancellation.abort() }, timeoutMs, `socket observation for port ${port}`, operationSignal());
 };
 
 const nativeObservation = (): Observation => {
@@ -175,5 +166,4 @@ const nativeObservation = (): Observation => {
   }
 };
 
-export const checkListenerAbsent = createListenerProbe(nativeObservation());
 export const readListeningPorts = (signal: AbortSignal): Promise<Set<number>> => observePorts(nativeObservation(), signal);

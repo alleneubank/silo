@@ -45,16 +45,15 @@ if (Bun.argv[2] !== "--exercise-owned-command" && !blockedOutput) {
     storePath: path.join(root, "store", "leases.sqlite"),
     executorEntrypoint: import.meta.path,
     legacyInputs: { accountHome: path.join(root, "account"), home: path.join(root, "home"), registryDir: undefined },
-    listenerProbe: async () => true,
   });
   try {
-    await owner.allocate({
+    owner.allocate({
       state: {
         name: "owned", ports: {}, createdAt: "2026-01-01T00:00:00Z", k3dClusterCreated: false,
         identity: { name: "owned", prefix: "localnet", composeName: "localnet-owned", dockerNetwork: "localnet-owned", volumePrefix: "localnet-owned", containerPrefix: "localnet-owned-", hosts: {} },
       },
       configPath, configSource, fingerprint: "fixture", urls: {}, k3dArgs: [],
-      hostOrder: [], portOrder: [], urlOrder: [], engine: null,
+      hostOrder: [], portOrder: [], urlOrder: [], engine: null, lifecycle: { start: null, cleanup: null },
     }, [{ domain: "instance-name", resource: "owned" }], [
       { role: "config", target: prepareFileTarget(root, "silo.toml", "config") },
     ]);
@@ -62,7 +61,7 @@ if (Bun.argv[2] !== "--exercise-owned-command" && !blockedOutput) {
       ? [process.execPath, "-e", 'await Bun.write(Bun.stderr, "x".repeat(128 * 1024)); await Bun.write("launched.txt", "granted");']
       : ["/bin/sh", "-c", "printf tool-output; printf granted > launched.txt; exec sleep 60"];
     const running = await startOwnedCommand(owner, command, {
-      kind: blockedOutput ? "tilt-up" : "entrypoint-proof", effect: "none", timeoutMs: blockedOutput ? null : timeoutMs, capture: !blockedOutput,
+      kind: blockedOutput ? "tilt-up" : "entrypoint-proof", timeoutMs: blockedOutput ? null : timeoutMs, capture: !blockedOutput,
     });
     writeFileSync(path.join(root, "launch.json"), JSON.stringify(running.launch));
     if (!blockedOutput) try {
@@ -73,7 +72,7 @@ if (Bun.argv[2] !== "--exercise-owned-command" && !blockedOutput) {
       }
     } finally { running.stop(); await running.exited; }
     const result = await running.exited;
-    owner.recordCommandResult(result.launch);
+    await owner.recordEnd(running.launch.id, result.exitCode);
     console.log(JSON.stringify({ exitCode: result.exitCode, stdout: result.stdout }));
   } finally {
     writeFileSync(path.join(root, "inspection.json"), JSON.stringify(ProjectOperation.inspect(root, owner.storePath)));

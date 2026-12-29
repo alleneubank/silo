@@ -66,9 +66,8 @@ When determining which profile to use:
 
 ## Switching Profiles
 
-Switching profiles requires a stopped, reconciled generation and `--force`.
-Live, retained or uncertain state cannot be disowned. Stop/reconcile first;
-delete an owned retained cluster explicitly if deletion is intended:
+Switching profiles needs `--force` and a project that is `reserved` or
+`stopped`. Run `down` first, with `--delete-cluster` if there is a cluster:
 
 ```bash
 silo up --profile testnet

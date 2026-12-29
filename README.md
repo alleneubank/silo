@@ -68,11 +68,11 @@ silo doc config
 silo init            # Create silo.toml starter config
 silo up [name]       # Start environment (creates k3d if needed, starts Tilt)
 silo down            # Stop environment (stops Tilt, keeps k3d by default)
-silo down --clean    # Retire the project after terminal cleanup
-silo prune           # Remove unallocated project records for missing roots
+silo down --clean    # Also delete the generated files, free ports and names
+silo prune           # Clean up every project whose folder is gone
 silo status          # Show current instance state
 silo status --list   # List allocated project IDs and roots
-silo release <id>    # Release an unused project lease whose root is missing
+silo release <id>    # Clean up one project whose folder is gone
 silo env [name]      # Generate env file only, don't start anything
 silo ci [name]       # Run Tilt in CI mode (tilt ci) after env + k3d setup
 silo run --slot <name> -- <cmd>  # Run a command while holding host slots
@@ -88,9 +88,9 @@ that, silo 1.0.0 on the same account refuses the store with
 the host before the first `silo run`.
 
 For a deleted checkout, find its project ID with `silo status --list` and run
-`silo release <id>` from an existing directory. Release requires the recorded
-root to be absent and the lease to have no live or unresolved effects. For a
-checkout that still exists, use `silo down --clean` from that project.
+`silo release <id>` from any folder, or `silo prune` for all of them. Both remove
+the project's containers, networks and cluster, never a named volume. For a
+checkout that still exists, use `silo down --clean` in it.
 
 ## Configuration
 
@@ -116,9 +116,9 @@ All mutating tools use durable gated groups under
 [Janitor](https://github.com/alleneubank/janitor) 0.3.4, a process-group
 supervisor that ships inside silo (no separate install), with `--pgroup-only`;
 `silo run` also ends descendants that left its group.
-Owner loss drains the recorded group; uncertain effects retain ownership.
-A missing supervisor refuses startup. `--force` reconfigures only a stopped,
-reconciled generation; parallel stacks need separate roots and names.
+When silo dies, the supervisor stops the group.
+A missing supervisor refuses startup. Parallel stacks need separate folders and
+names.
 `silo run --timeout` uses the same supervisor to stop a command's whole process
 group at a deadline while silo stays in its caller's group, so Ctrl-C still
 reaches the command.
@@ -127,8 +127,8 @@ See `silo doc tilt` for the details.
 
 ## Working with a running stack
 
-`silo status --json` reports canonical account ownership (generation, claims,
-receipts and retained resources). It does not report Tilt resource health.
+`silo status --json` reports canonical account ownership (generation, claims
+and state). It does not report Tilt resource health.
 After `silo up`, source `.localnet.env` and talk to the Tilt API:
 
 ```bash

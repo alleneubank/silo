@@ -58,7 +58,7 @@ may publish a taken port without an error, `up` and `ci` check the generation's
 ports once before hooks, cluster or Tilt. One socket listing covers all ports.
 A listener is explained by a running container of the project that publishes its
 port or uses host networking; containers are inspected again before anything is
-reported, one at a time up to the first failure. Each unexplained listener gives one warning on stderr. The start
+reported. Each unexplained listener gives one warning on stderr. The start
 continues and its exit status does not change. Every port that such a container
 may hold, at either inspection, is in `unchecked`, whether or not anything
 listens on it, and gives no warning: another program there would go unnoticed.
@@ -99,10 +99,20 @@ not leave running. Janitor targets only processes whose parent chain it proves
 leads to the executor when the stop begins, each re-verified by start identity
 before it is signalled, so no unrelated or reused process is reached; a process
 already reparented away from that chain before the stop (double fork plus
-`setsid`) escapes. Identity checks use the recorded supervisor PID,
-start identity and launch token before signalling that group. Dead PIDs alone
-do not prove an external request cancelled. Unknown groups/requests retain
-claims and cleanup state.
+`setsid`) escapes.
+
+REQ-LAUNCH-004: a later command recognizes a launch's processes before it
+signals them. The supervisor and the executor carry the launch ID, a random
+UUID, in their command line. A recorded number whose process does not carry it
+belongs to another program: that launch has ended, and nothing is signalled. A
+group that outlived its leader is the launch's own only when the computer has
+not restarted since (the boot ID is recorded with the launch); the kernel gives
+no new process the number of a group that still has members. A launch of silo
+1.4 has no boot ID, so such a group is unknown: silo sends no signal, names the
+group and keeps the record. Silo asks a living supervisor to stop its group.
+When the supervisor is gone, silo sends SIGTERM to the group, then SIGKILL.
+Checks: `src/core/launch_processes.test.ts` and `src/commands/cleanup.test.ts`,
+`kill -9` cases.
 
 REQ-LAUNCH-002: launch handshake and supervisor identity observations share
 `LAUNCH_START_TIMEOUT_MS` (30 s), capped at the finite command's run budget.
@@ -135,8 +145,7 @@ allocate, delete resources or change lifecycle state. The operation owner
 folds that fact into its journal. Injected-store tests use a parent completion
 path that grants no access to the real account store. This lets owner-crash
 recovery distinguish a completed tool from an unresolved remote request.
-A lost completion remains uncertain. Terminal facts are monotonic and cannot
-be invalidated by later OS PID reuse. Janitor already signals the whole group;
+A lost completion leaves the exit code unknown. Janitor already signals the whole group;
 the executor does not forward a second signal to Tilt.
 
 The owner treats a command as finished once its supervisor exits or the
@@ -160,9 +169,25 @@ afterward.
 
 `env` reserves and exports without starting tools. `up` supervises foreground
 Tilt; a matching live `up` is idempotent. `ci` uses the same allocation and
-launch paths with `CI=true` and supervised Tilt CI. All errors keep the owned
-state needed for reconciliation. `--force` reconfigures only a stopped,
-reconciled generation; it refuses live, retained and cleanup-required state.
+launch paths with `CI=true` and supervised Tilt CI. `--force` changes a project
+that is `reserved` or `stopped`; it refuses every other state.
+
+REQ-STATE-001: the project's state is not stored. It follows from recorded facts
+(the last start and cleanup, and whether each ended), the recorded launches and
+the processes that live now. Docker is not asked, so `status` works without it.
+The first row that applies decides:
+
+| Fact | `phase` |
+| --- | --- |
+| A launch's process lives | `running` |
+| A launch ended without a recorded result, or nobody can tell; or the process of the last operation is gone | `cleanup-required` |
+| The last start or cleanup did not end | `cleanup-required` |
+| Something was started, and no cleanup removed all of it | `retained` |
+| The last cleanup removed everything | `stopped` |
+| Nothing was ever started | `reserved` |
+
+`up` and `ci` start from `reserved`, `stopped` and `retained`. `down` works from
+every state. Check: `src/core/lifecycle.test.ts`.
 
 REQ-CLI-001: SIGINT/SIGTERM/SIGHUP during public `up`, `ci` or `down`, including setup and final
 status collection, exits 130/143/129 respectively and names status/down recovery. SIGHUP is
@@ -182,17 +207,58 @@ The CI interrupt handler synchronously emits its fixed small first value before
 exit. Up/down unwind their cancelled work before emitting the error.
 Check: large-result pipe case in `src/commands/ci.test.ts`.
 
-`down` stops only journaled owned groups after verifying their owner and command,
-reconciles completion facts, records finished owned Compose producers, and deletes receipted Compose containers and
-networks by immutable Docker ID. It never evaluates a Tiltfile, runs lifecycle
-hooks, or delegates teardown to Tilt, Compose, k3d or a name/label selector.
-Cluster resources and Kubernetes workloads remain by default. Explicit
-`--delete-cluster` deletes exact receipted backend objects.
-`--clean` first proves all command groups terminal, requests resolved, backend
-resources absent and no TCP listener or peerless UDP socket on a declared host
-port; another process's outgoing connection is not a listener. It seals new
-effects during that proof and its consumption, then removes matching owned
-snapshots and releases only that generation's claims. Any uncertainty keeps ownership.
+REQ-CLEANUP-001: cleanup removes what is the project's own and nothing else. An
+object in Docker is the project's own when it has
+
+- the label `io.silo.project` with the project's ID;
+- the label `com.docker.compose.project` with the Compose name that silo gave
+  the project; or
+- the label `k3d.cluster` with the cluster name that silo gave the project.
+
+An object with a `k3d.cluster` label belongs to that cluster alone. A name
+without a label is never enough. A volume is never the project's own, whatever
+its labels, because volumes hold people's data. The one exception is k3d's image
+cache, which needs both silo's label and the cluster's cache name. Decision
+(Allen, 2026-12-29): both silo's label and Compose's count; this replaces the
+recorded Docker IDs of 2026-11-05. Accepted risk: a plain `docker compose` that
+somebody later starts elsewhere under the same hand-picked name counts as the
+project's. Check: `src/backends/ownership.test.ts`.
+
+REQ-CLEANUP-002: before a project's first start, nothing with its names or
+labels may exist; otherwise `NAME_CONFLICT` names the object. So whatever
+carries them later came from the project. Named volumes are the exception,
+because every cleanup keeps them. A volume that Compose made under the project's
+name does not stop a start, also after `--clean`: the project finds its data
+again, as with `docker compose`. After a cleanup without `--clean`, no volume
+under the project's names stops the next start.
+A project that never started owns nothing: its cleanup asks Docker nothing.
+
+REQ-CLEANUP-003: `down` stops the project's processes, removes its containers
+with their anonymous volumes, then its networks. The cluster, its image cache
+and Kubernetes workloads stay unless `--delete-cluster` is given. `--clean` also
+deletes the generated files and the record with its ports and names; it refuses
+while the cluster stays and names `--delete-cluster`. Silo evaluates no
+Tiltfile, runs no hooks and calls no `k3d cluster delete` or `docker compose
+down`. Docker's own rules keep a volume that another container still uses.
+
+REQ-CLEANUP-004: every step can be repeated. Objects are listed, removed by ID
+and listed again; only the second listing tells what is gone. A failure or a
+crash leaves the state `cleanup-required` with the reason in `problem`, and the
+same command finishes the work. An image cache that a container of somebody else
+uses stays, with the record; the message names that container.
+
+REQ-CLEANUP-005: a program that listens on one of the project's ports does not
+hold back `--clean`; it gives the warning of REQ-PORT-001. Leftover anonymous
+volumes, `volumes_from` and an interrupted CI export do not hold it back either
+(Allen, 2026-12-29).
+
+REQ-CLEANUP-006: `--clean --without-docker` and `release --without-docker` are
+for a Docker engine that no longer exists. They stop processes, delete the files
+and drop the record without asking Docker, and say so. Nothing in Docker is
+removed.
+
+Checks for these: `src/commands/cleanup.test.ts`, and with real Docker, Tilt and
+k3d `scripts/allocation-rehearsal.ts`.
 
 REQ-ROOT-002: successful `down --clean` removes the project record and released
 history in the claim-release transaction. The next allocation gets a fresh
@@ -200,45 +266,27 @@ project ID. Generation-zero records left by older cleanups also get a fresh
 ID when reused. Checks: `src/core/lease_store.test.ts`, retired root case,
 and `src/commands/ci.test.ts`, recovery cases.
 
-REQ-ROOT-003: `silo prune` removes only unallocated, unlocked records whose
-paths are missing. It leaves active ownership to project cleanup, makes no
-backend or file changes, and opens no new store. Check:
-`src/core/lease_store.test.ts`, prune case.
+REQ-ROOT-003: `silo release <id>` cleans up one project whose folder is gone:
+its processes, containers, networks, cluster, generated files such as a
+kubeconfig in `~/.kube`, and record. It refuses when the folder exists.
+`silo prune` does this for every such project, goes on after a failure, prints
+each project, and exits 1 when one failed. Both run only when called: a folder
+on a disk that is not connected looks the same as a deleted one. Prune also
+deletes records that hold nothing. It never changes a project whose folder
+exists. `silo status --list` lists allocated project IDs, roots and generations
+read-only, including missing roots. Checks: `src/commands/cleanup.test.ts`,
+prune and engine cases, and `src/commands/ci.test.ts`, missing-root case.
 
-REQ-ROOT-004: `silo release <id>` retires an allocated project by its exact
-project ID when the recorded root is absent. It uses the project operation
-fence and the terminal-resource proof for launches, backend resources and
-listeners. A live or uncertain owner or an unresolved request retains the
-lease. Release deletes the project's generated files that are still there, such
-as a kubeconfig in `~/.kube`. The deletion transaction rechecks that the root
-is absent. Release does not stop processes or delete backend objects. `silo status --list` lists allocated project IDs, roots and
-generations read-only, including missing roots. Check: `src/commands/ci.test.ts`,
-missing-root release case, and the native release-by-ID rehearsal.
-
-REQ-CLEANUP-009: the listener proof supports Linux and macOS. Linux validates every nonempty
-row of all four `/proc/net/{tcp,udp,tcp6,udp6}` tables in silo's network
-namespace: TCP state `0A` (LISTEN) and UDP state `07` (no peer) block on any
-address, while connected and TIME-WAIT sockets do not. Missing IPv4 tables
+REQ-PORT-002: the listing of ports in use supports Linux and macOS. Linux validates
+every nonempty row of all four `/proc/net/{tcp,udp,tcp6,udp6}` tables in silo's
+network namespace: TCP state `0A` (LISTEN) and UDP state `07` (no peer) count on
+any address, while connected and TIME-WAIT sockets do not. Missing IPv4 tables
 refuse. Missing IPv6 tables are accepted only when both are absent and the
-kernel IPv6 sysctl directory `/proc/sys/net/ipv6` is independently absent;
-interface disable flags alone do not establish protocol unavailability.
-Check: `src/core/socket_listeners.test.ts`, “Linux listener observation”.
-
-REQ-CLEANUP-010: macOS uses `/usr/sbin/lsof`'s numeric, NUL-delimited TCP/UDP fields, refusing
-TCP LISTEN and peerless UDP sockets visible to the invoking account, including
-IPv6 and non-loopback listeners. Separate accounts remain outside the allocation
-domain. Checks: `src/core/ports.test.ts`, “checkPortListenerAbsent (integration)”,
-and `src/core/lease_store.test.ts`, declared-listener and connected-UDP cases.
-
-REQ-CLEANUP-011: Linux requires a complete, valid read of the applicable
-socket tables within the existing 30-second observation timeout. A listener on
-a declared port, an observation error, a malformed or incomplete record, an
-unknown state, or a timeout refuses before claims or snapshots are released.
-macOS also refuses a failed or warning-bearing command, an empty listing, or
-a listing over 1 MiB. Unsupported platforms refuse. The observation does not
-reserve sockets, so the later-bind race remains. Allocation keeps its native
-bind availability check. Checks: `src/core/socket_listeners.test.ts` and
-`src/core/lease_store.test.ts`, “retains claims and snapshots” cases.
+kernel IPv6 sysctl directory `/proc/sys/net/ipv6` is independently absent.
+macOS uses `/usr/sbin/lsof`'s numeric, NUL-delimited TCP/UDP fields and sees the
+sockets visible to the invoking account. A malformed or incomplete listing is an
+error, never an empty one. Checks: `src/core/socket_listeners.test.ts` and
+`src/core/ports.test.ts`, “readListeningPorts (integration)”.
 
 ## Slots
 
@@ -392,221 +440,63 @@ Checks: `src/core/lease_store.test.ts`, generated files, CI export and
 `.silo.lock` version 2 carries project ID and generation. It and the env file
 are for consumers and grant no ownership. Missing files do not
 release claims. `status --json` is read-only and does not initialize a store.
-It exposes ownership, resources, launches, completion facts and problems.
+It exposes ownership, launches, completion facts and problems. `resources` and
+`sinks` are always empty; Docker holds that knowledge.
 REQ-STATUS-002: `project` remains the stored inspection. Separate `launchStatus`
 entries carry `launchId`, `state`, `groupsAbsent`, and `completion`. States are
-`unconfirmed` (no recorded groups), `completed` (stored exit or matching durable
-completion), `resolved` (stored resolution), `terminated` (stored terminal or
-both recorded groups absent without a completion), and `live-or-unknown`.
+`unconfirmed` (no recorded groups), `completed` (a recorded exit code or a
+matching durable completion), `terminated` (ended without a known result), and
+`live-or-unknown`.
 Completion provenance matches project, generation, launch, leader and group.
-Status refuses a mismatched fact with `COMPLETION_PROVENANCE_MISMATCH` and retains ownership.
-`groupsAbsent` is a fresh ESRCH-only observation, never a persisted terminal
-fact. Stored terminal facts take precedence over later PID reuse.
-`operationOwnerAbsent` requires ESRCH for the recorded operation PID.
-`cleanupRequired` reflects stored cleanup-required, an absent operation owner,
-or observed completed/terminated launches whose stored receipts remain
-unreconciled. It is conservative during a live operation; callers inspect
-`project.operation` before starting recovery. No observation changes rows,
-claims, files or resource authority. Checks: `src/commands/ci.test.ts`.
-Each resource has `deleted`: true records a tombstone, while false denotes an
-active receipt rather than a fresh physical-presence check. At the 1024-launch
-generation limit, terminal reconciled launches and their completion facts can
-be compacted. Unresolved facts and resource/mount history remain; successful
-restart history cannot consume the capacity needed for exact cleanup.
+Status refuses a mismatched fact with `COMPLETION_PROVENANCE_MISMATCH`.
+`groupsAbsent` is a fresh observation. `operationOwnerAbsent` requires ESRCH for
+the recorded operation PID. `cleanupRequired` is true for the phase
+`cleanup-required` and for an absent operation owner. No observation changes
+rows, claims or files. Checks: `src/commands/status.test.ts` and
+`src/commands/ci.test.ts`. At the 1024-launch limit, launches that ended are
+compacted with their completion facts.
 Process liveness is not application readiness; operators use the Tilt API for
 resource health with the allocated `TILT_PORT`.
 
-## Backend authority
+## Docker and k3d
 
-Silo records a local Unix Docker endpoint and engine ID and revalidates both
-before backend effects. Remote or changed engines refuse. Structured complete
-Docker enumeration and a known-present bridge control distinguish empty
-namespaces from query failures. k3d lists use exact structured names, never
-substring text matches. Bounded/invalid responses refuse.
+Silo records a local Unix Docker endpoint and engine ID and checks both before
+it starts or removes anything. A remote engine refuses with
+`ENGINE_UNAVAILABLE`, another engine at the address with `ENGINE_CHANGED`. A
+project that never started accepts the new engine. Listings ask for the labels
+of every container, network and volume; a failed or malformed listing is an
+error, never an empty one.
 
-Every selected existing cluster, registry, network, volume or container needs
-an exact matching receipt (kind, name, ID, creation identity). Leftovers are
-`NAME_CONFLICT`, never reuse/adoption/deletion. A receipted image-cache
-replacement instead reports `CLEANUP_REQUIRED`.
+REQ-K3D-001: silo creates the cluster's network and image cache with its label,
+then the cluster. `k3dClusterCreated` records that this finished. The next start
+uses the same cluster only if that is recorded and its server container exists;
+otherwise it refuses and names `down --delete-cluster`. k3d's tools and registry
+containers have no silo label, but do have `k3d.cluster`.
 
-New k3d networks and image caches are precreated with project/generation
-labels. Only a k3d image cache Silo directly created and durably receipted at
-creation is eligible for explicit cluster cleanup. The store issues a deletion
-grant only from that generation's active owned-image-cache creation receipt;
-the executor independently re-reads and exactly matches it, including its
-creation token, project, generation, cluster and engine. A target or matching
-labels without that persisted receipt never grant authority. Immediately
-before removal, its name, CreatedAt and recorded ownership labels must match its receipt and
-no running or stopped container may reference it. A mismatch or uncertain
-query refuses with CLEANUP_REQUIRED and keeps receipts and claims. Silo uses
-Docker's name-addressed removal only for this verified cache; it never falls
-back to a volume name without that authority. Docker has no conditional local
-volume deletion, so external replacement after final inspection is a declared
-residual race under the cooperating-tool model. Ordinary down retains the
-cache; anonymous, user, external and other observed named volumes do not gain
-this authority. k3d nodes receive the ownership labels. Registry provenance requires the completed owned creation request
-(the finished cluster create that passed `--registry-create` for that exact
-registry) and matching cluster/name; a nonzero exit of that request uses the
-same provenance as success. Other producers, such as hooks, cannot vouch for a
-registry, and unknown completion cannot grant capture. k3d 5.9 uses the requested registry hostname without a
-`k3d-` prefix; claims and capture use that actual name. Its tools container also
-omits Silo labels. Only a finished direct cluster create can vouch for it:
-the exact tools name, k3d app/cluster/noRole labels and a mount at `/k3d/images`
-must match this generation's active, identity-verified owned image cache.
-Conflicting Silo labels, an observed cache or another producer confer no
-authority. Capture persists the exact container ID before deletion; ordinary
-foreign cache borrowers still block cache removal. Compose container
-provenance includes project label, physical working root and owned launch;
-other objects require ownership labels. Backend publications must be claimed.
+REQ-PORT-003: a container of the project that publishes a host port that
+`silo.toml` does not declare fails the start with `PORT_BIND_CONFLICT`. It never
+holds back cleanup.
 
-Container creation-result receipts include anonymous mount names, creation
-times and destinations for audit only. They never grant volume deletion
-authority. `down` removes exact receipted Compose container IDs with
-`docker container rm --force --volumes`, then its receipted network IDs. Explicit cluster
-deletion removes exact receipted k3d container IDs the same way, then removes
-its network by immutable ID, then its verified owned image cache. Docker removes attached anonymous volumes;
-explicitly named mounts and volumes still referenced by another container
-survive. Inherited `volumes-from` provenance refuses before container removal:
-Docker could otherwise remove inherited anonymous data after its donor is gone.
-
-Immutable parent/mount receipts survive physical container deletion. If the
-parent is already gone, Silo does not attempt volume cleanup. Every remaining
-recorded anonymous name is reported as a leak; Silo cannot distinguish leaked
-original data from a same-name replacement and never deletes either. Ordinary
-down retains claims and reports the names in status's problem; clean and forced
-replacement refuse until those names are absent. Explicit user/named volumes
-are never deleted; a receipted named volume still present also prevents clean
-and replacement. The data's owner must resolve these leftovers independently;
-repeated Silo cleanup is not a deletion remedy. A crash can therefore leak data
-but cannot grant name-based cleanup authority. `status --json` exposes
-`anonymousVolumes`, including deleted parents until the generation retires.
-Tools that delete/recreate containers before capture can destroy attribution;
-arbitrary external tool lifecycles are outside the cooperating-tool contract.
-
-Resource history keys container/network identities by immutable ID. One live
-receipt per kind/name is permitted; an earlier receipt is tombstoned only after
-exact absence is verified. A fresh same-name ID from an owned creation result
-can then be recorded in the same generation. Tombstones retain anonymous-mount
-audit data, and status includes historical receipts rather than asserting their
-physical liveness. Volume audit identity includes name and creation time; it
-never grants deletion authority.
-
-Before deletion, every finished started producer with a known exit is recorded
-using its success path's claimed namespace, labels and physical-root provenance.
-Direct k3d network, volume and cluster creates use k3d provenance; hooks and Tilt
-workloads can also produce Compose outputs. Finite producers capture before
-reporting failure, and down applies the same boundary after importing completions.
-Recording is durably reconciled before any deletion starts; a
-cleanup retry cannot renew that producer's capture or adopt a replacement Q.
-Pre-up hook results are recorded before k3d's namespace preflight, so the next
-stage recognizes the generation's own newly created objects.
-Matching labels/names without such a pending owned producer do not grant recording
-authority. Unknown producers, missing non-delete completion facts and unsupported
-creation provenance retain claims for independent owner resolution. Container/network
-receipts parse only Docker's full 64-character immutable IDs, with no name
-fallback. Anonymous volumes are removed only as an effect of exact-parent
-deletion; named volumes remain audit-only because Docker gives them no immutable
-object ID. Pre-down/post-down hooks are rejected in base and profile config.
-
-Exact Docker deletion intents carry typed kind/immutable-ID targets. When their
-groups are terminal and the exact target is proven absent on the recorded engine,
-request reconciliation and its resource tombstone commit together. A missing
-completion uses phase `resolved`, resolution `target-absent`, terminal/reconciled
-true and exitCode null; it does not claim execution or invent a successful exit.
-This proof cannot resolve an unknown create or an untargeted generic command.
-
-Decision (provisional 2026-11-06, coordinator via addendum 7): record the
-generation's finished producers before deletion, including failed CI and
-down-stopped live up. Deletion uses recorded immutable IDs and the explicit owned-image-cache receipt exception. The human may reverse
-this interior recording choice; no migration or project-wide teardown is added.
-
-Decision (ratified 2026-11-05, human via silo-redesign addendum 6): stop only
-recorded owned processes and delete recorded Docker IDs, with the explicit
-owned-image-cache receipt exception ratified on 2026-11-09; no delegated
-project teardown. REQ-CLEANUP-004: if real Compose recreates a service after its
-recorded parent is removed, resumed cleanup preserves the new container, its
-anonymous volume and data, and all ownership claims until owner resolution.
-
-Decision (ratified 2026-11-05, human via silo-redesign addendum 1): anonymous
-volumes are removed with their recorded container, never by name.
-Decision (provisional 2026-11-05): refuse retirement/reconfiguration with retained
-claims while recorded anonymous names remain; a name cannot establish whether
-the remaining object is original or replacement data. The no-name-deletion
-rule continues for anonymous and observed named data. Decision (ratified
-2026-11-09, human via silo-hosted-example addendum 1): explicit cluster deletion
-may remove only its directly created, durably receipted image cache under the
-receipt/token protocol above. The token is persisted before creation; a crash
-before its creation receipt never permits automatic promotion or deletion.
-The creation receipt and token remain after launch compaction. Resource history
-and absence use the full cache identity, so equal names/CreatedAt with different
-tokens remain distinct generations of that cache within one allocation.
-`scripts/allocation-rehearsal.ts --suite volumes` drives ordinary cleanup,
-sharing, same-name replacement and leak refusal; lease-store recovery tests
-cover durable successful retry reconciliation. Named-volume behavior follows
-[Docker's container removal contract](https://docs.docker.com/reference/cli/docker/container/rm/).
-
-- REQ-CLEANUP-001: built-in Docker deletion accepts immutable container/network
-  targets and the separate receipt-bound image-cache target; anonymous volume deletion uses an exact parent container ID with
-  `--volumes`. Check: `--suite parent-volumes`, `same-second`, `paused-delete`.
-- REQ-CLEANUP-002: a surviving recorded anonymous name or unremoved cache prevents
-  retirement/replacement with claims preserved. Only explicit cluster deletion
-  may remove a verified owned image cache. Check: `--suite volumes` and
-  `backend`.
-- REQ-CLEANUP-003: recovery folds durable successful exact deletion retries
-  through the common reconciliation rule, never an earlier success over a
-  later failure. Cache requests reconcile only after successful complete proof
-  of the full receipted identity's absence. Check: `--suite retry-crash`,
-  `cache` and lease-store deletion tests.
-- REQ-CLEANUP-005: Compose ci/down/ci and k3d ci/delete-cluster/ci keep the
-  generation and record fresh same-name IDs without discarding prior mount
-  history. Check: `--suite lifecycle` and lease-store receipt-cycle tests.
-- REQ-CLEANUP-006: finished owned producers are captured once before deletion;
-  failed CI and stopped live up clean their exact IDs, while partial-cleanup
-  retries preserve Q/W and claims. Check: `--suite lifecycle`,
-  `live-compose-replacement` and `compose-replacement`.
-- REQ-CLEANUP-007: terminal immutable-ID and full cache-identity delete requests reconcile on proven target
-  absence, preserving an unknown exit when completion is lost; unknown creates
-  stay unresolved. Check: `--suite absent-delete`, `lost-delete` and lease-store
-  exact-target absence tests.
-- REQ-STORE-001: unsupported proposal stores refuse before application mutation;
-  supported stores remain recoverable after interrupted SQLite transactions.
-  Check: clean unsupported-format byte-preservation test and native hot-journal
-  recovery probe. No automatic schema migration or reset is performed beyond
-  the additive format-3 to format-4 slot tables at the first slot run
-  (`src/core/slot_store.test.ts`).
-- REQ-LAUNCH-001: terminal reconciled launch history cannot exhaust cleanup
-  capacity; unresolved facts and resource audit history survive compaction.
-  Check: lease-store capacity test and native `--suite producers` at 1023 records.
-- REQ-CLEANUP-008: finished creating tools reconcile only after attributable outputs
-  are recorded or their claimed namespace is proven empty. Check: native
-  `--suite producers` port-squatter k3d and overlapping-IPAM network failures,
-  and `partial k3d tools cleanup` CLI tests for interrupted auxiliary containers.
-- REQ-CLEANUP-012: explicit cluster deletion removes only an unused directly
-  created image cache whose active persisted creation receipt is independently
-  validated at planning, grant and executor boundaries. All-container reference
-  queries, exact final identity/token/label/engine checks and post-removal absence
-  are required. Missing/audit-only/tombstoned/stale authority refuses. Same-name,
-  same-CreatedAt token cycles preserve both histories; stale absence cannot
-  consume a successor. Check: `--suite cache`, `backend`, `lifecycle`,
-  `producers`, copied full example and receipt/executor boundary tests.
-- REQ-STATUS-001: JSON resource receipts distinguish tombstones with `deleted`.
-  Check: receipt-cycle unit tests and the native same-generation lifecycle loop.
+REQ-STORE-001: unsupported stores refuse before any change; supported stores
+remain recoverable after interrupted SQLite transactions. No automatic schema
+migration or reset is performed beyond the additive format-3 to format-4 slot
+tables at the first slot run (`src/core/slot_store.test.ts`). The first writing
+command converts a project of silo 1.4 (REQ-ROOT-001): its snapshot, launches
+and files keep their meaning, and its recorded Docker objects are dropped.
+Check: `src/core/lease_store.test.ts` and `src/commands/cleanup.test.ts`, silo
+1.4 cases.
 
 Trusted hooks/Tiltfiles must consume generated identities and ports. In
 particular Tilt requires explicit `docker_compose(project_name=...)`; its
 directory-name default ignores the environment's Compose project name.
-The example passes the generated value and labels all Compose resources.
-Silo refuses owner-labelled objects outside claimed names and keeps claims;
-it cannot sandbox arbitrary tool effects or confer cleanup authority for
-those objects. This cooperation requirement is part of the contract, not a
-claim that arbitrary shell code is isolated.
+The example passes the generated value. Silo cannot sandbox what a hook or a
+Tiltfile does. What it starts without one of the project's labels, silo does not
+know and does not remove.
 
 Silo owns k3d network, API port, registry creation, runtime labels and kubeconfig
 control flags. User mappings must publish declared allocated ports. An
 automatic `K3D_API_PORT` claim is added when omitted. No backend inspection can
-renumber snapshots. Deletion verifies exact recorded identities; Silo does
-not invoke k3d's broad name/label deletion. Retained or failed creation keeps
-claims; it cannot be released by assuming empty output means no request.
+renumber snapshots.
 
 ## Breaking host cutover
 
@@ -686,7 +576,7 @@ path alias/escape/replacement, interrupted exports, legacy detection and launch
 gating. The portable rehearsal drives the built CLI against native Tilt,
 Docker/k3d, squatters, owner crashes and pinned old clients in a disposable
 account. Both OS records must include the head/artifact digest, versions,
-filesystem behavior, exact owned resource identities, scenarios and gaps.
+filesystem behavior, scenarios and gaps.
 macOS requires native case-sensitive and case-insensitive filesystem runs,
 including normalization aliases. Component tests, a Linux pass and guest
 feedback do not substitute for those gates.

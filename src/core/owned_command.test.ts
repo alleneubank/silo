@@ -3,7 +3,7 @@ import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, rea
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import type { Launch } from "./lease_types";
+import type { RunningLaunch } from "./lease_types";
 import { privateAccount } from "./fixtures/private_account";
 import { withTimeout } from "../utils/timeout";
 
@@ -66,7 +66,7 @@ for (const distribution of ["source", "bundled.js", "standalone"] as const) {
     expect(existsSync(path.join(root, "launched.txt"))).toBe(true);
     expect(readFileSync(path.join(root, "launched.txt"), "utf8")).toBe("granted");
     const inspection = JSON.parse(readFileSync(path.join(root, "inspection.json"), "utf8"));
-    expect(inspection.launches).toMatchObject([{ phase: "exited", started: true, exitCode: 143, reconciled: true }]);
+    expect(inspection.launches).toMatchObject([{ phase: "ended", exitCode: 143 }]);
     // An explicitly injected store journals the result through its parent.
     expect(inspection.completions).toEqual([]);
     expect(existsSync(path.join(account(distribution), ".silo", "janitor"))).toBe(true);
@@ -103,7 +103,7 @@ test("startup expiry refuses before a durable grant or command effect", async ()
   expect(stderr).toContain("Timed out");
   expect(existsSync(path.join(root, "launched.txt"))).toBe(false);
   const inspection = JSON.parse(readFileSync(path.join(root, "inspection.json"), "utf8"));
-  expect(inspection.launches).toMatchObject([{ phase: "planned", leaderPid: null, groupId: null }]);
+  expect(inspection.launches).toMatchObject([{ phase: "planned" }]);
 }, 30_000);
 
 test("a non-leader executor refuses before publishing its handshake", async () => {
@@ -133,11 +133,10 @@ for (const distribution of ["source", "standalone"] as const) {
         const handshake = await withTimeout({ result: reader.read(), cancel: () => reader.cancel() }, 5000, "test executor handshake");
         expect(new TextDecoder().decode(handshake.value)).toBe(`SILO_GATE ${id} ${proc.pid} ${proc.pid}\n`);
         expect(existsSync(path.join(root, "must-not-exist"))).toBe(false);
-        const grant: Extract<Launch, { phase: "granted" }> = {
-          id, phase: "granted", kind: "refusal-proof", effect: "none",
+        const grant: RunningLaunch = {
+          id, phase: "running", kind: "refusal-proof", bootId: null,
           command: ["/bin/sh", "-c", "printf executed > must-not-exist"],
-          supervisorPid: process.pid, supervisorIdentity: "test-parent", leaderPid: proc.pid, groupId: proc.pid,
-          exitCode: null, reconciled: false, terminal: false,
+          supervisorPid: process.pid, leaderPid: proc.pid, groupId: proc.pid,
         };
         let payload: string;
         switch (refusal) {
@@ -220,11 +219,10 @@ for (let attempt = 0; attempt < 16; attempt++) {
       const handshake = await withTimeout({ result: reader.read(), cancel: () => reader.cancel() }, 5000, "test executor handshake");
       expect(new TextDecoder().decode(handshake.value)).toBe(`SILO_GATE ${id} ${proc.pid} ${proc.pid}\n`);
       proc.kill(signal);
-      const grant: Extract<Launch, { phase: "granted" }> = {
-        id, phase: "granted", kind: "stop-first", effect: "none",
+      const grant: RunningLaunch = {
+        id, phase: "running", kind: "stop-first", bootId: null,
         command: ["/bin/sh", "-c", "printf executed > must-not-exist"],
-        supervisorPid: process.pid, supervisorIdentity: "test-parent", leaderPid: proc.pid, groupId: proc.pid,
-        exitCode: null, reconciled: false, terminal: false,
+        supervisorPid: process.pid, leaderPid: proc.pid, groupId: proc.pid,
       };
       writeFileSync(grantWriter, JSON.stringify(grant));
       closeSync(grantWriter);
@@ -267,7 +265,7 @@ test("a finished non-capture command releases a blocked output pipe within its s
     expect(readSync(reader, Buffer.alloc(65536), 0, 65536, null)).toBeGreaterThan(0);
     expect(readFileSync(path.join(root, "launched.txt"), "utf8")).toBe("granted");
     const inspection = JSON.parse(readFileSync(path.join(root, "inspection.json"), "utf8"));
-    expect(inspection.launches).toMatchObject([{ phase: "exited", started: true, exitCode: 0, reconciled: true }]);
+    expect(inspection.launches).toMatchObject([{ phase: "ended", exitCode: 0 }]);
   } finally {
     if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
     await proc.exited;

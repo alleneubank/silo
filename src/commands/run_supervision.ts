@@ -2,12 +2,11 @@ import { drainWindowMs, startRunGate, type RunGate } from "../core/owned_command
 import { probeProcess, readIdentity } from "../core/process_identity";
 import { OperationInterrupts } from "../utils/interrupt";
 import { logger } from "../utils/logger";
+import { KILL_SETTLE_MS, stopGroup, waitUntil } from "../core/process_group";
 import { observe, raceOperations, type Cancellable } from "../utils/timeout";
 
 const POLL_MS_MIN = 50;
 const POLL_MS_MAX = 1000;
-/** Time for a SIGKILLed process or group to leave the process table. */
-const KILL_SETTLE_MS = 5000;
 /** The report's own output window plus margin; see startRunGate. */
 const REPORT_BUDGET_MS = 10_000;
 /** Bound on one `ps` read of the executor's identity. */
@@ -48,19 +47,6 @@ type Bounded<T> = { kind: "settled"; value: T } | { kind: "supervisor-lost" };
 
 /** The executor as last read: still the recorded process, gone (exited or unreaped), or unknown. */
 type Executor = "recorded" | "gone" | "unknown";
-
-/** Polls `condition` with bounded backoff until it holds or `windowMs` passes; returns its final value. */
-export const waitUntil = async (condition: () => boolean, windowMs: number): Promise<boolean> => {
-  const deadline = Date.now() + windowMs;
-  let delay = POLL_MS_MIN;
-  while (!condition()) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return false;
-    await Bun.sleep(Math.min(delay, remaining));
-    delay = Math.min(delay * 2, POLL_MS_MAX);
-  }
-  return true;
-};
 
 const after = <T>(delayMs: number, value: T): Cancellable<T> => {
   let handle: ReturnType<typeof setTimeout> | undefined;
@@ -154,19 +140,16 @@ const watch = async (running: RunGate, gate: RunGateLaunch, deadline: Deadline |
   const stopWithoutSupervisor = async (): Promise<UnprovedReason> => {
     running.kill();
     await within(running.supervisorEnd, KILL_SETTLE_MS);
-    for (const [signal, settleMs] of [["SIGTERM", gate.graceMs], ["SIGKILL", KILL_SETTLE_MS]] as const) {
-      if (groupAbsent()) return "supervisor-lost";
-      // A group's ID cannot be reused while any member lives; signals go
-      // only while that member is the recorded executor itself.
+    const outcome = await stopGroup({ groupId, graceMs: gate.graceMs, owned: async () => {
       const state = await executor();
-      if (state === "gone") return afterExecutorExit();
-      if (state === "unknown") return "liveness-unknown";
-      logger.warn(`sending ${signal} to process group ${groupId} directly: its supervisor is gone`);
-      try { process.kill(-groupId, signal); }
-      catch (error) { if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error; }
-      await waitUntil(groupAbsent, settleMs);
+      return state === "recorded" ? "ours" : state;
+    } });
+    switch (outcome) {
+      case "group-gone": return "supervisor-lost";
+      case "not-ours": return afterExecutorExit();
+      case "unknown": return "liveness-unknown";
+      case "survived-kill": return "group-survived-kill";
     }
-    return groupAbsent() ? "supervisor-lost" : "group-survived-kill";
   };
 
   /**

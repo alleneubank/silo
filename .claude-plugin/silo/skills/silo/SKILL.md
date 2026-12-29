@@ -20,41 +20,25 @@ changing its configuration or repairing an environment. Discover topics with
   here; 75 `SLOT_WAIT_TIMEOUT` means the wait ran out. `silo status` names
   holders and waiters. See `silo doc commands`.
 - `silo status --json` reports authoritative project/generation ownership,
-  claims, resources and cleanup problems. A live supervisor is not resource
+  claims, state (`phase`) and cleanup problems. A live supervisor is not resource
   health: source the generated env and query
   `tilt get uiresources --port "$TILT_PORT"`. Keep lifecycle changes in silo.
-- Stop with `silo down`. k3d resources and all reservations remain owned.
-  Receipted Compose containers are removed with their anonymous volumes.
-  Cleanup stops only verified recorded process groups and removes recorded
-  container/network IDs. It never evaluates Tiltfile or runs teardown hooks.
-  Kubernetes workloads remain in a retained cluster. Finished owned Tilt/hook
-  producers are recorded before deletion, including failed CI and stopped live
-  up; recording is sealed before any deletion and cannot renew on retry. Missing
-  non-delete facts or unsupported provenance require independent owner resolution.
-  Matching names/labels without a pending owned producer never grant authority.
-  `silo down --delete-cluster --clean` explicitly deletes the owned cluster,
-  removing each exact receipted container ID with its anonymous volumes, then
-  snapshots and claims once absence is proved. Only a directly created, durably
-  receipted image cache may use name-addressed deletion, after independent
-  executor receipt/token/identity/engine validation and an all-container reference
-  check. `status --json` lists audit-only `anonymousVolumes`, even after a parent
-  is gone. Named/explicit mounts and volumes still used elsewhere survive.
-  Leaked or replaced names keep claims and block clean/force until their owner
-  resolves them independently; Silo cannot clean a volume whose parent is gone.
-  Inherited `volumes-from` provenance refuses before container removal.
-  Ordinary down retains k3d's image cache; explicit cluster deletion removes its
-  verified unused cache. Missing creation receipts and mismatches retain claims.
-  Same-config ci/down/ci reuses its generation with new ID receipts and keeps
-  old mount history. A terminal exact-ID delete can resolve through verified
-  target absence; `resolved`/`target-absent` with null exit does not claim success.
-  Unreleased store formats 1 and 2 require matching-old-proposal drain and owner-led
-  recreation before format 3; format-2 clients also refuse format 3. No migration/reset is automatic.
-  Failed or uncertain teardown retains ownership. Inspect `status` and
-  `silo doc troubleshooting`; never delete the store, lock or peer reservation
-  to make allocation succeed. Never adopt or delete a conflicting object.
-- `--force` can reconfigure a stopped, reconciled generation. It refuses live,
-  retained or uncertain state. Stop/reconcile before changing name, profile,
-  ports or output paths. Parallel stacks require separate roots and names.
+- Stop with `silo down`: it stops the project's processes and removes its
+  containers and networks. The k3d cluster, ports and names stay.
+  `silo down --delete-cluster --clean` removes the cluster, the generated files
+  and the record too. After a failure or a crash, run the same command again.
+  Silo removes only what carries the project's labels, and never a named volume.
+  It evaluates no Tiltfile and runs no teardown hooks.
+- `silo release <id>` cleans up one project whose folder is gone, and
+  `silo prune` all of them, containers and clusters included. A folder on a disk
+  that is not connected looks deleted too, so ask before you run `prune`.
+- When the Docker engine of a project no longer exists, `--clean
+  --without-docker` drops its files and record and removes nothing in Docker.
+- Never delete the store, a lock or another project's reservation to make an
+  allocation succeed. Never delete a conflicting object of somebody else. See
+  `silo doc troubleshooting`.
+- `--force` applies a changed config to a project whose `phase` is `reserved` or
+  `stopped`. Run `down` before changing name, profile, ports or output paths. Parallel stacks require separate roots and names.
   Clean before changing a recorded path (including capitalization) or removing
   a generated-file role, such as disabling k3d with a published kubeconfig.
   Profile selection is `--profile` > `SILO_PROFILE` > stored profile > base.

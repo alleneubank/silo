@@ -16,7 +16,7 @@ silo starts, stops, and isolates Tilt. It does not wrap the Tilt API.
 | Ports, env, k3d, hooks, start/stop | `silo up` / `down` / `env` / `ci` / `status` |
 | Resource health, logs, wait, trigger | `tilt get` / `logs` / `wait` / `trigger` |
 
-`silo status` reads the canonical ownership store (generation, claims, receipts,
+`silo status` reads the canonical ownership store (generation, claims, state,
 pid, ports, URLs). Process liveness is not
 resource health. The API may not be on 10350; pass `--port` from `TILT_PORT`
 in the env file (default `.localnet.env`):
@@ -42,13 +42,9 @@ the directory name; its API does not default to `COMPOSE_PROJECT_NAME`:
 docker_compose('docker-compose.yaml', project_name=os.getenv('COMPOSE_PROJECT_NAME'))
 ```
 
-Label generated Compose services, networks and volumes with
-`io.silo.project: "${SILO_PROJECT_ID:?run through silo}"` and
-`io.silo.generation: "${SILO_GENERATION:?run through silo}"` in the Compose
-file. The example demonstrates service and default-network labels. Use only
-the claimed project namespace; an owned label on an object outside it causes
-`NAME_CONFLICT` and blocks cleanup. Silo never grants deletion authority for
-that object. See the [Tilt API reference](https://docs.tilt.dev/api.html#api.docker_compose).
+Silo recognizes the project's containers and networks by that name, so no label
+is needed. See the
+[Tilt API reference](https://docs.tilt.dev/api.html#api.docker_compose).
 
 ## Startup
 
@@ -66,8 +62,8 @@ silo (`<janitor>` below is its copy under `~/.silo/janitor/`):
 A supervisor that cannot start fails the run rather than
 starting an unsupervised Tilt. The executor opens its tool gate only after a
 durable grant records the actual process group. The snapshot's `tiltPid` is
-the supervisor PID. Janitor drains its owned group on owner loss; uncertain
-outcomes retain claims until `down` can prove reconciliation.
+the supervisor PID. When silo dies, Janitor stops the group; `down` then removes
+what it left.
 
 silo passes all generated env vars to Tilt, plus these markers so the Tiltfile
 can detect a silo-managed run:
@@ -79,8 +75,7 @@ can detect a silo-managed run:
 The process runs in the same terminal, and `Ctrl+C` stops Tilt.
 
 `silo ci` uses the same gated supervisor for `tilt ci`. CI exit does not
-release resource/port ownership; run `down` to reconcile and `--clean` to
-retire only when resources are absent.
+remove containers or free ports; run `down`, with `--clean` to free the ports.
 
 For an explicit loopback UI with embedded production assets:
 

@@ -100,7 +100,7 @@ post-up = ["./scripts/seed-db.sh", "./scripts/generate-certs.sh"]
 Ports are allocated in declaration order. For each port key:
 
 1. An existing generation retains its committed ports; a lockfile is only a
-   copy. Reconfiguration requires stopped/reconciled state and `--force`.
+   copy. A changed config needs `silo down` and `--force`.
 2. For a new generation, if the configured value is `random`/`0`, a free
    fallback port is allocated.
 3. Otherwise, the configured default is tried. If it is occupied, claimed or

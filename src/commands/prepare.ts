@@ -2,15 +2,15 @@ import path from "node:path";
 import { loadConfig } from "../core/config";
 import { allocateProject, storedConfig } from "../core/allocation";
 import { buildEnvVars, buildSiloProcessEnv, refreshEnvAndLockfile, writeEnvAndLockfile } from "../core/env";
-import { ProjectOperation } from "../core/lease_store";
+import { problemText, ProjectOperation } from "../core/lease_store";
 import { ensureToolsAvailable } from "../utils/validate";
 import { janitorBinary } from "../core/janitor";
 import { runHooks } from "../hooks/runner";
 import { ensureCluster, writeKubeconfig } from "../backends/k3d";
 import { advertiseLocalRegistry } from "../backends/registry";
-import { inspectObject } from "../backends/docker";
+import { inspectContainers } from "../backends/docker";
 import { checkPortListeners, type PortCheck } from "../backends/port_listeners";
-import { assertEngine, assertNamesAvailable } from "../backends/ownership";
+import { assertNothingThere, assertPublishedPorts, engineContext, ownedContainers, projectMarks } from "../backends/ownership";
 import { resolveRegistryAdvertiseSettings } from "../core/registry";
 import { SiloError } from "../utils/errors";
 import type { Allocation } from "../core/lease_types";
@@ -27,24 +27,56 @@ const processEnvironment = (owner: ProjectOperation): Record<string, string> => 
   };
 };
 
-export const prepareTiltEnvironment = async (owner: ProjectOperation, onPortCheck?: (check: PortCheck) => void): Promise<Record<string, string>> => {
-  const current = owner.current();
-  if (!current) throw new Error("Cannot launch an unallocated project");
-  if (current.phase === "cleanup-required" || owner.launches().some(l => l.phase === "granted" || (l.phase === "exited" && !l.reconciled))) {
-    throw new SiloError("CLEANUP_REQUIRED: reconcile this generation with down before starting again", "CLEANUP_REQUIRED");
+const advertiseSettings = (owner: ProjectOperation) => {
+  const { allocation } = owner.current()!;
+  return resolveRegistryAdvertiseSettings({ config: storedConfig(allocation), state: allocation.state, urls: allocation.urls });
+};
+
+/**
+ * Starts the project and runs `work` with its environment. The record says
+ * that a start began before anything can exist in Docker, and that it ended
+ * once `work` returned or failed; a crash or an interrupt leaves it open.
+ */
+export const withStart = async <T>(owner: ProjectOperation, onPortCheck: ((check: PortCheck) => void) | undefined, work: (env: Record<string, string>) => Promise<T>): Promise<T> => {
+  owner.settleLaunches();
+  const phase = owner.phase();
+  if (phase === "running") throw new SiloError("ALREADY_RUNNING: this project already runs. Run silo down first.", "ALREADY_RUNNING");
+  if (phase === "cleanup-required") throw new SiloError("CLEANUP_REQUIRED: an earlier start or cleanup did not finish. Run silo down, then start again.", "CLEANUP_REQUIRED");
+  await checkBeforeStart(owner, onPortCheck);
+  owner.beginStart();
+  try {
+    const result = await work(await prepareEnvironment(owner));
+    owner.endStart();
+    return result;
+  } catch (error) {
+    if (!owner.signal?.aborted) owner.endStart(problemText(error));
+    throw error;
   }
-  const config = storedConfig(current.allocation);
+};
+
+const checkBeforeStart = async (owner: ProjectOperation, onPortCheck: ((check: PortCheck) => void) | undefined): Promise<void> => {
+  const { allocation } = owner.current()!;
+  const config = storedConfig(allocation);
   const tools = ["tilt", "docker", ...(config.k3d?.enabled ? ["k3d"] : [])];
-  const advertise = resolveRegistryAdvertiseSettings({ config, state: current.allocation.state, urls: current.allocation.urls });
-  if (advertise) tools.push("kubectl");
+  if (advertiseSettings(owner)) tools.push("kubectl");
   await ensureToolsAvailable(tools);
   // Install the supervisor before any hook, cluster or registry effect.
   janitorBinary(process.env);
-  await assertEngine(owner);
-  const owned = await assertNamesAvailable(owner.resourceClaims(), owner, owner.resources());
+  const { start, cleanup } = allocation.lifecycle;
+  if (start === null) await assertNothingThere(projectMarks(owner.projectId, allocation), owner.resourceClaims(), engineContext(owner), cleanup !== null);
   // On macOS the engine runs in a virtual machine and may not report a port that is already taken.
-  if (process.platform === "darwin") onPortCheck?.(await checkPortListeners(current.allocation.state.ports, owned.filter(object => object.receipt.kind === "container"),
-    ({ receipt }, signal) => inspectObject(receipt, receipt.source, { root: owner.root, signal })));
+  if (process.platform === "darwin") {
+    const inspect = async (signal = owner.signal) => {
+      const context = { ...engineContext(owner), signal };
+      return inspectContainers((await ownedContainers(owner, context)).map(({ id }) => id), context);
+    };
+    onPortCheck?.(await checkPortListeners(allocation.state.ports, await inspect(), inspect));
+  }
+};
+
+const prepareEnvironment = async (owner: ProjectOperation): Promise<Record<string, string>> => {
+  const config = storedConfig(owner.current()!.allocation);
+  const advertise = advertiseSettings(owner);
   writeEnvAndLockfile(owner);
   const env = processEnvironment(owner);
   await runHooks(owner, { hooks: config.hooks["pre-up"], env, phase: "pre-up" });
@@ -63,6 +95,7 @@ export const prepareTiltEnvironment = async (owner: ProjectOperation, onPortChec
     });
   }
   await runHooks(owner, { hooks: config.hooks["post-up"], env, phase: "post-up" });
+  await assertPublishedPorts(owner);
   refreshEnvAndLockfile(owner);
   return env;
 };
@@ -73,15 +106,8 @@ export const withAllocation = async <T>(name: string | undefined, options: {
 }, run: (owner: ProjectOperation, allocation: Allocation) => Promise<T>, validateConfig?: (config: ResolvedConfig) => void): Promise<T> => {
   await loadConfig(options.config);
   const owner = await ProjectOperation.open(commandRoot(options.config), options.executorEntrypoint === undefined ? {} : { executorEntrypoint: options.executorEntrypoint });
-  const initialLaunches = new Set(owner.launches().map(l => l.id));
   try {
     const allocation = await allocateProject(owner, name, options, validateConfig);
     return await run(owner, allocation);
-  } catch (error) {
-    const current = owner.current();
-    if (current && owner.launches().some(l => !initialLaunches.has(l.id) && (l.phase === "granted" || (l.phase === "exited" && !l.reconciled)))) {
-      owner.noteFailure(error);
-    }
-    throw error;
   } finally { owner.finish(); }
 };

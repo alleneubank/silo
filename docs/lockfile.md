@@ -10,8 +10,8 @@ The lock carries `version: 2`, `projectId`, `generation`, `generatedAt` and
 `instance` (name, optional profile, ports, identity, creation time, cluster
 state and optional supervisor PID). Generated env also exports
 `SILO_PROJECT_ID` and `SILO_GENERATION`. `silo status --json` reads the store
-without initializing or repairing it and shows claims, receipts, launch facts,
-retained resources and any cleanup problem.
+without initializing or repairing it and shows claims, launches, the state and
+any cleanup problem.
 
 A project is the real path of its folder. Symbolic links to the folder share
 the operation mutex. A moved or copied folder is a new project with its own
@@ -41,7 +41,7 @@ kubeconfig) or changing a path, including capitalization.
 A CI env export is appended to the runner's file once. Silo never rewrites or
 deletes that file.
 
-Use `silo down --delete-cluster --clean` to retire a reconciled generation.
+Use `silo down --delete-cluster --clean` to remove a project completely.
 Missing/corrupt/unknown-version stores refuse; silo never replaces them with
 an empty domain. See `silo doc troubleshooting` before intervening. There is
 no automatic migration from version-1 locks or old JSON registries; follow the

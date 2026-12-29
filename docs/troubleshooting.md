@@ -1,27 +1,8 @@
 # Troubleshooting
 
-After a failed `ci` or while a Compose `up` is live, use `down --clean` to stop
-the recorded group and capture its finished owned producers before exact-ID
-cleanup. The producer's recording is sealed before deletion, so a retry cannot
-adopt a same-name replacement. Missing non-delete completion facts, inherited
-mount ambiguity and unsupported provenance still retain claims.
-
-A k3d create with a known failed exit records its labelled partial outputs before
-reporting the error. Use `down --delete-cluster` for exact cleanup, including
-its directly created image cache when its durable creation receipt still matches
-and no container references it. A cache left before receipt requires its owner. A failed network
-or volume create with no output can reconcile through complete namespace
-verification. Missing create completion facts remain unresolved.
-
-Resolved launch history is compacted at the 1024-record limit. `STORE_FULL` then
-means unresolved processes or effects occupy capacity; inspect their exact
-recorded targets and restore the original engine before retrying. Do not delete
-ownership state to clear the limit. Resource/mount audit history is retained.
-
-A failed exact-ID delete can recover after the target disappears independently.
-Retry down on its recorded engine. A lost completion may show a `resolved` /
-`target-absent` launch with null exit code; this is an absence proof, not a
-successful tool exit. Unknown creates remain unresolved.
+After a failed or interrupted start, run `silo down`. Add `--delete-cluster` to
+delete the k3d cluster too, and `--clean` to free the ports and names. If it
+fails or is interrupted, run it again.
 
 A store at format 4 was upgraded by a newer silo's first `silo run`. silo 1.0.0
 refuses it with `LEASE_STORE_UNAVAILABLE: cannot open …; allocation refused`,
@@ -78,10 +59,9 @@ Host cutover checklist:
 `BUSY` means another operation owns this root. Wait for that operation; there
 is no timeout-based lock stealing. A repeated matching live `up` reports the
 existing instance and exits successfully. A changed name/profile/config or
-`--force` cannot disown it. Run `down` to reconcile first. For a retained
-cluster use explicit `down --delete-cluster` if deletion is intended.
-Then reconfigure the stopped generation with `--force`, or use `--clean` to
-retire it. Parallel stacks need separate roots and names.
+`--force` cannot take it over. Run `down` first, with `--delete-cluster` if there
+is a cluster. Then use `--force` with the changed config, or `--clean` to start
+afresh. Parallel stacks need separate folders and names.
 Clean before dropping a generated file, such as disabling k3d after it wrote a
 kubeconfig, or changing its path or spelling.
 
@@ -97,10 +77,10 @@ keeps its ports and names: find it with `silo status --list` and run
 
 ## NAME_CONFLICT / PATH_CONFLICT
 
-Silo does not adopt same-name clusters, registries, networks, volumes,
-containers, or files it did not generate. Read-only inspection commands and
-identities accompany backend conflicts. Ask the object's owner to resolve it
-or choose a different project name. Never delete a peer object to proceed.
+`NAME_CONFLICT` means that Docker already has a container, network, volume or
+cluster with this project's name, and this project did not create it. Silo does
+not use it and does not delete it. The message names it and the command that
+shows it. Ask its owner to remove it, or choose another name.
 
 Output and custom kubeconfig paths must be literal ASCII project-relative
 files. Each generated file needs a path of its own, compared without letter
@@ -132,9 +112,10 @@ name. `silo down` and `silo down --clean` work without them.
 
 A native process occupied a claimed port after probing, or a backend published
 an unclaimed port. Claims and snapshots keep their assignment. The listener
-is not killed and its HTTP response is not treated as readiness. Identify
-and resolve it through its owner, then run `down` to reconcile. A remaining
-TCP/UDP listener blocks clean and reallocation.
+is not killed and its HTTP response is not treated as readiness. Find
+it and stop it with its owner, then run `down` and start again. If a container
+publishes a port that `silo.toml` does not declare, declare it under `[ports]`
+and use its variable in the Compose file.
 
 ## "Another program may already be using ..."
 
@@ -168,9 +149,8 @@ success.** With `--json`, read `portCheck` as described in `silo doc commands`.
    range that contains it, and `/tcp` or `/udp` must match the `lsof` command
    that showed the listener. `NAMES` shows whose container it is. If `lsof` shows OrbStack, the port
    belongs to a container or Linux machine; do not stop OrbStack itself.
-3. If it is another program, free the port through its owner. Until then, silo
-   refuses to move the project to another port (`--force` after a change of
-   `silo.toml`) or to clean it (`down --clean`), with `CLEANUP_REQUIRED`.
+3. If it is another program, free the port through its owner, or give the project
+   another port: run `silo down`, change `silo.toml`, start with `--force`.
 4. Then bring the project back on that port:
    - **The list in step 2 shows a container of the project:** run
      `docker restart <ID>`. In our tests, OrbStack did not publish the port again
@@ -200,51 +180,35 @@ two seconds. The start continues.
 
 ## CLEANUP_REQUIRED
 
-After Ctrl+C, inspect `status`. A reconciled `retained` instance can restart
-with `up` and reuse its cluster. `cleanup-required` or an absent operation owner
-requires `down` before restarting: a stopped process alone does not establish
-reconciliation. Interrupts during preparation can leave partial resources;
-run `down --delete-cluster --clean` to remove owned cluster resources and release
-claims, or plain `down` to reconcile while retaining resources.
+The message says what is left. The common cases:
 
-Retained resources, uncertain requests, missing executor completion facts or
-live/unknown groups prevent claim release. `status --json` lists the recorded
-launches, exact objects and problem. `down --clean` keeps snapshots and claims
-when proof is incomplete. `down --delete-cluster --clean` deletes only exact
-owned Docker IDs. Cleanup never evaluates the Tiltfile, runs teardown hooks or
-delegates a project-wide deletion. An uncertain request cannot
-be cancelled by process death or an empty listing. Escalate with those facts
-rather than deleting the ownership store.
+- **An earlier start or cleanup did not finish.** Run `silo down`, then start
+  again.
+- **The k3d cluster is still there.** `--clean` frees the ports, so the cluster
+  must go first: `silo down --delete-cluster --clean`.
+- **A container of somebody else uses the k3d image cache.** Silo keeps the cache
+  and the record. Once that container is gone, run the cleanup again.
+- **Docker did not remove an object.** Its answer is in the message. Remove the
+  cause, then run the cleanup again.
+- **A process group of silo 1.4 whose supervisor is gone.** Silo cannot tell
+  whether it is still yours, so it stops nothing. The message names the group.
 
-Container receipts include `anonymousVolumes` with each mount's name, creation
-time and destination for audit, never deletion authority. `down` removes exact
-receipted Compose container IDs with their anonymous volumes, then exact network
-IDs. Explicit cluster deletion does the same for k3d containers. Named
-mounts and anonymous volumes another container still references remain intact.
-Ordinary down retains k3d's image cache. Explicit cluster deletion removes only
-a cache directly created and durably receipted by this allocation, after the
-executor revalidates its active store receipt, exact identity, creation token,
-recorded labels and engine, and proves no container references it. Mismatches
-return CLEANUP_REQUIRED with claims retained. A container that references the
-cache is named in the error and in `status`'s problem; resolve it with its
-owner, then rerun `down --delete-cluster --clean`. Plain `down` keeps the cache. Other named/observed volumes
-still require their owner. Docker has no conditional volume delete; external
-replacement after the final inspection remains a disclosed API race.
-
-If another tool removed a parent without its volumes, or a shared mount remains,
-Silo reports each surviving name as leaked and never deletes it by name. The
-reported object may be replacement data. Plain down keeps the allocation and
-records the problem; clean and forced replacement refuse while that name is
-present. Resolve the data with its owner independently, then retry. Removing a
-borrower alone does not grant Silo cleanup authority for a missing parent.
-Inherited `volumes-from` provenance refuses before removal because Docker can
-delete an inherited anonymous volume when its last user is removed. Never
-prune or delete an unrecorded volume to clear a Silo error.
+Silo never deletes a named volume. A project that starts again under the same
+name finds its data there, also after `--clean`. To delete the data too, use
+`docker volume rm`.
 
 ## ENGINE_UNAVAILABLE / ENGINE_CHANGED / STORE_ERROR
 
-A failed query is not proof of absence. Restore the original local Docker
-endpoint and engine before reconciliation. Remote engines are unsupported.
+Cleanup needs the Docker engine that the project started on.
+`ENGINE_UNAVAILABLE` means that it does not answer: start Docker, then try
+again. Remote engines are not supported. `ENGINE_CHANGED` means that another
+engine answers, for example after a switch between Docker Desktop and OrbStack:
+switch back, then clean up.
+
+If the old engine no longer exists, for example after a reset, drop the record
+with `silo down --clean --without-docker`, or `silo release <id>
+--without-docker` for a deleted folder. This removes nothing in Docker.
+
 SQLite busy, corrupt or unknown-version state refuses without resetting
 another project's claims. Preserve the original state and collect the error;
 never create a replacement empty store as a repair.

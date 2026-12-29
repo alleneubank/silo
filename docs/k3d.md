@@ -41,13 +41,13 @@ silo derives names from `{prefix}-{name}`:
 
 ## Lifecycle Behavior
 
-- `silo up` creates its cluster, or reuses only its own exact recorded objects.
-  Existing unreceipted clusters, registries, networks or volumes refuse with
-  `NAME_CONFLICT`; they are never adopted or deleted.
-- `silo down` keeps the cluster by default.
-- `silo down --delete-cluster` deletes only exact receipt-bound objects.
-- Retention, failed teardown and uncertain creation keep names/ports reserved.
-  `--clean` refuses while resources remain. No name-wide k3d delete is used.
+- `silo up` creates the cluster, or uses the one that it created before. A
+  cluster, registry, network or volume of somebody else with the same name
+  refuses with `NAME_CONFLICT`; silo never uses or deletes it.
+- `silo down` keeps the cluster.
+- `silo down --delete-cluster` deletes the cluster, its registry, network and
+  image cache. If a creation was interrupted, it removes what is there.
+- `--clean` refuses while the cluster is there, because it frees its ports.
 
 ## Kubeconfig
 
