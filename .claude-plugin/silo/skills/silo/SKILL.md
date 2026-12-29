@@ -15,8 +15,8 @@ changing its configuration or repairing an environment. Discover topics with
   `silo ci [name] --timeout 300s` runs the supervised CI flow.
 - `silo run --slot <name> [--wait 30m] -- <cmd>` runs one command while
   holding a unit of each host slot (simulator, emulator, GUI session, port
-  block). Projects declare `[slots.<name>]` in `silo.toml`; caps live only in
-  `<account home>/.silo/host.toml`. Exit 2 `SLOT_UNAVAILABLE` means no cap
+  block). Projects declare `[slots.<name>]` with a default `cap` in `silo.toml`;
+  `<account home>/.silo/host.toml` may override it. Exit 2 `SLOT_UNAVAILABLE` means no cap
   here; 75 `SLOT_WAIT_TIMEOUT` means the wait ran out. `silo status` names
   holders and waiters. See `silo doc commands`.
 - `silo status --json` reports authoritative project/generation ownership,

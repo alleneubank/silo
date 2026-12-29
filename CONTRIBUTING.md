@@ -13,8 +13,11 @@ bun install
 bun test
 bun run typecheck
 bun run lint
-./silo version
+bun run build:trial
 ```
+
+`./silo` uses the real store in `~/.silo`. Try a change with the trial build
+instead; see [AGENTS.md](AGENTS.md).
 
 Nix users can enter the development tools with `nix develop` (or direnv, via
 the tracked `.envrc`). Verify Bun 1.4.5 before qualification.
@@ -29,8 +32,8 @@ The example stack is the live e2e:
 
 ```bash
 cd example
-../silo ci ci-run --timeout 300s
-../silo down --delete-cluster --clean
+bun ../.trial/cli.js ci trial --timeout 300s
+bun ../.trial/cli.js down --delete-cluster --clean
 ```
 
 Do not commit `.localnet.env`, `.silo.lock`, or `.envrc.private`.
