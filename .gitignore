@@ -8,6 +8,9 @@ node_modules/
 # Build
 dist/
 
+# Trial build and its records (scripts/build-trial.ts)
+.trial/
+
 # Janitor release binaries (scripts/fetch-janitor.ts)
 vendor/
 
