@@ -1,16 +1,24 @@
 #!/usr/bin/env bun
-import { parseArgs } from "util";
-import path from "node:path";
-import { writeFileSync } from "node:fs";
-import { withTimeout } from "./utils/timeout";
-import { SiloError } from "./utils/errors";
-import type { PortCheck } from "./backends/port_listeners";
-import { logger, setVerbose, setStructuredOutput } from "./utils/logger";
-import { assertNoLegacyState } from "./core/legacy_check";
-import { DOC_TOPICS } from "./commands/doc-topics";
-import { VERSION } from "./version";
-import { colors, isInteractive } from "./utils/colors";
-import { INTERRUPT_EXIT_CODES, LIFECYCLE_INTERRUPTS, OperationInterrupts, RUN_INTERRUPTS, interruption, isInterruptSignal, type InterruptSignal } from "./utils/interrupt";
+import { parseArgs } from 'util'
+import path from 'node:path'
+import { writeFileSync } from 'node:fs'
+import { withTimeout } from './utils/timeout'
+import { SiloError } from './utils/errors'
+import type { PortCheck } from './backends/port_listeners'
+import { logger, setVerbose, setStructuredOutput } from './utils/logger'
+import { assertNoLegacyState } from './core/legacy_check'
+import { DOC_TOPICS } from './commands/doc-topics'
+import { VERSION } from './version'
+import { colors, isInteractive } from './utils/colors'
+import {
+  INTERRUPT_EXIT_CODES,
+  LIFECYCLE_INTERRUPTS,
+  OperationInterrupts,
+  RUN_INTERRUPTS,
+  interruption,
+  isInterruptSignal,
+  type InterruptSignal,
+} from './utils/interrupt'
 
 const VERSION_SILO = `      __               ____  _ _
      /  \\             / ___|| (_) ___
@@ -18,8 +26,8 @@ const VERSION_SILO = `      __               ____  _ _
     | [] |             ___) | | | (_) |
     |    |            |____/|_|_|\\___/
     |    |
-    |____|`;
-const VERSION_GROUND = `~~~~|____|~~~~~`;
+    |____|`
+const VERSION_GROUND = `~~~~|____|~~~~~`
 
 const GLOBAL_HELP = `silo <command> [options]
 
@@ -84,11 +92,11 @@ Command Options:
 Before first allocation: announce host cutover, upgrade/retire all old clients,
 and wait for every old operation to finish. Legacy state refuses read-only;
 each owner stops/recreates its ephemeral projects. See silo doc troubleshooting.
-`;
+`
 
 const DOC_TOPIC_LINES = Object.entries(DOC_TOPICS)
   .map(([topic, entry]) => `  ${topic}  ${entry.description}`)
-  .join("\n");
+  .join('\n')
 
 const COMMAND_HELP: Record<string, string> = {
   help: GLOBAL_HELP,
@@ -284,52 +292,52 @@ Options:
 
 Print the current silo version.
 `,
-};
+}
 
 const parsePackageVersion = (value: unknown): string => {
-  if (!value || typeof value !== "object") {
-    throw new SiloError("Invalid package.json contents", "VERSION_NOT_FOUND");
+  if (!value || typeof value !== 'object') {
+    throw new SiloError('Invalid package.json contents', 'VERSION_NOT_FOUND')
   }
-  const record = value as Record<string, unknown>;
-  const version = record.version;
-  if (typeof version !== "string" || version.length === 0) {
-    throw new SiloError("package.json version not found", "VERSION_NOT_FOUND");
+  const record = value as Record<string, unknown>
+  const version = record.version
+  if (typeof version !== 'string' || version.length === 0) {
+    throw new SiloError('package.json version not found', 'VERSION_NOT_FOUND')
   }
-  return version;
-};
+  return version
+}
 
 const getVersion = async (): Promise<string> => {
   if (VERSION && VERSION.length > 0) {
-    return VERSION;
+    return VERSION
   }
-  const packageJsonUrl = new URL("../package.json", import.meta.url);
-  const file = Bun.file(packageJsonUrl);
+  const packageJsonUrl = new URL('../package.json', import.meta.url)
+  const file = Bun.file(packageJsonUrl)
   if (!(await file.exists())) {
-    throw new SiloError("package.json not found", "VERSION_NOT_FOUND");
+    throw new SiloError('package.json not found', 'VERSION_NOT_FOUND')
   }
   try {
-    const data = await file.json();
-    return parsePackageVersion(data);
+    const data = await file.json()
+    return parsePackageVersion(data)
   } catch (error) {
     if (error instanceof SiloError) {
-      throw error;
+      throw error
     }
-    throw new SiloError("Failed to read package.json", "VERSION_NOT_FOUND");
+    throw new SiloError('Failed to read package.json', 'VERSION_NOT_FOUND')
   }
-};
+}
 
 const printHelpFor = (command?: string): void => {
   if (!command) {
-    console.log(GLOBAL_HELP);
-    return;
+    console.log(GLOBAL_HELP)
+    return
   }
-  const helpText = COMMAND_HELP[command];
+  const helpText = COMMAND_HELP[command]
   if (helpText) {
-    console.log(helpText);
-    return;
+    console.log(helpText)
+    return
   }
-  console.log(GLOBAL_HELP);
-};
+  console.log(GLOBAL_HELP)
+}
 
 const printHelp = (): void => {
   console.log(`${GLOBAL_HELP}
@@ -346,333 +354,423 @@ Examples:
   silo profiles                 # List available profiles
   silo run --slot ios-simulator -- ./e2e.sh   # Run while holding a slot
   silo version                  # Print silo version
-`);
-};
+`)
+}
 
-let jsonOutput = Bun.argv.includes("--json");
-let jsonResultStarted = false;
-let settleInterrupts = () => {};
-let portCheck: PortCheck | undefined;
-let operationInterrupts: OperationInterrupts | undefined;
-const JSON_OUTPUT_TIMEOUT_MS = 30_000;
-type JsonEmission = { kind: "result"; value: unknown } | { kind: "interrupt"; signal: InterruptSignal };
+let jsonOutput = Bun.argv.includes('--json')
+let jsonResultStarted = false
+let settleInterrupts = () => {}
+let portCheck: PortCheck | undefined
+let operationInterrupts: OperationInterrupts | undefined
+const JSON_OUTPUT_TIMEOUT_MS = 30_000
+type JsonEmission =
+  { kind: 'result'; value: unknown } | { kind: 'interrupt'; signal: InterruptSignal }
 
 const errorResult = (error: unknown) => ({
   schemaVersion: 1,
-  code: error instanceof SiloError ? error.code : "SILO_ERROR",
-  message: error instanceof Error ? error.message : "Unknown error",
+  code: error instanceof SiloError ? error.code : 'SILO_ERROR',
+  message: error instanceof Error ? error.message : 'Unknown error',
   ...(error instanceof SiloError ? error.details : {}),
-});
+})
 
-const exitWithDiagnostic = (message: string, exitCode: 1 | (typeof INTERRUPT_EXIT_CODES)[InterruptSignal]): never => {
+const exitWithDiagnostic = (
+  message: string,
+  exitCode: 1 | (typeof INTERRUPT_EXIT_CODES)[InterruptSignal],
+): never => {
   // A stopped diagnostic reader must not hold the exiting CLI open.
-  try { process.stderr.write(`silo error: ${message}\n`); }
-  finally { process.exit(exitCode); }
-};
+  try {
+    process.stderr.write(`silo error: ${message}\n`)
+  } finally {
+    process.exit(exitCode)
+  }
+}
 
 const writeJsonResult = (emission: JsonEmission): Promise<void> | void => {
-  if (jsonResultStarted) return;
-  const value = emission.kind === "interrupt" ? errorResult(interruption("ci", emission.signal)) : emission.value;
-  const payload = JSON.stringify(value) + "\n";
-  jsonResultStarted = true;
-  if (emission.kind === "interrupt") {
+  if (jsonResultStarted) return
+  const value =
+    emission.kind === 'interrupt'
+      ? errorResult(interruption('ci', emission.signal))
+      : emission.value
+  const payload = JSON.stringify(value) + '\n'
+  jsonResultStarted = true
+  if (emission.kind === 'interrupt') {
     // This fixed-size first JSON value fits in an empty pipe. Cancellation
     // must not let setup continue while waiting for an asynchronous flush.
-    writeFileSync(1, payload);
-    return;
+    writeFileSync(1, payload)
+    return
   }
-  operationInterrupts?.answer();
+  operationInterrupts?.answer()
   const written = new Promise<void>((resolve, reject) => {
-    process.stdout.write(payload, error => error ? reject(error) : resolve());
-  });
-  return withTimeout({ result: written, cancel: () => { process.stdout.destroy(); } }, JSON_OUTPUT_TIMEOUT_MS, "JSON output").catch(error => {
+    process.stdout.write(payload, (error) => (error ? reject(error) : resolve()))
+  })
+  return withTimeout(
+    {
+      result: written,
+      cancel: () => {
+        process.stdout.destroy()
+      },
+    },
+    JSON_OUTPUT_TIMEOUT_MS,
+    'JSON output',
+  ).catch((error) => {
     // Bun can keep a native pipe write alive after the Writable is destroyed.
     // The CLI cannot recover a partly delivered result, so close with failure.
-    exitWithDiagnostic(error instanceof Error ? error.message : "JSON output failed", 1);
-  });
-};
+    exitWithDiagnostic(error instanceof Error ? error.message : 'JSON output failed', 1)
+  })
+}
 
 /** Once silo has answered, a late signal ends it at once and leaves the answer's exit status alone. */
-const endWithAnswer = (signals: readonly InterruptSignal[], removeHandlers: () => void) => (): void => {
-  for (const signal of signals) process.on(signal, () => process.exit());
-  removeHandlers();
-};
+const endWithAnswer =
+  (signals: readonly InterruptSignal[], removeHandlers: () => void) => (): void => {
+    for (const signal of signals) process.on(signal, () => process.exit())
+    removeHandlers()
+  }
 
 const handleCiInterrupts = (): (() => void) => {
   const interrupt = (signal: InterruptSignal) => {
-    if (jsonResultStarted) return;
-    const exitCode = INTERRUPT_EXIT_CODES[signal];
+    if (jsonResultStarted) return
+    const exitCode = INTERRUPT_EXIT_CODES[signal]
     // Exiting leaves cleanup with Janitor's existing parent watcher. The
     // handler grants no new process signal or resource deletion authority.
     if (jsonOutput) {
-      try { void writeJsonResult({ kind: "interrupt", signal }); }
-      finally { process.exit(exitCode); }
-    } else exitWithDiagnostic(interruption("ci", signal).message, exitCode);
-  };
-  const handlers = new Map(LIFECYCLE_INTERRUPTS.map(signal => [signal, () => interrupt(signal)]));
-  for (const [signal, handler] of handlers) process.on(signal, handler);
-  return () => { for (const [signal, handler] of handlers) process.off(signal, handler); };
-};
+      try {
+        void writeJsonResult({ kind: 'interrupt', signal })
+      } finally {
+        process.exit(exitCode)
+      }
+    } else exitWithDiagnostic(interruption('ci', signal).message, exitCode)
+  }
+  const handlers = new Map(LIFECYCLE_INTERRUPTS.map((signal) => [signal, () => interrupt(signal)]))
+  for (const [signal, handler] of handlers) process.on(signal, handler)
+  return () => {
+    for (const [signal, handler] of handlers) process.off(signal, handler)
+  }
+}
 
-const printJsonResult = async (config: string, enabled: boolean, changed: boolean): Promise<void> => {
-  if (!enabled) return;
-  const { readStatus } = await import("./commands/status");
-  operationInterrupts?.signal.throwIfAborted();
-  await writeJsonResult({ kind: "result", value: { ...readStatus(config, changed), ...(portCheck && { portCheck }) } });
-};
+const printJsonResult = async (
+  config: string,
+  enabled: boolean,
+  changed: boolean,
+): Promise<void> => {
+  if (!enabled) return
+  const { readStatus } = await import('./commands/status')
+  operationInterrupts?.signal.throwIfAborted()
+  await writeJsonResult({
+    kind: 'result',
+    value: { ...readStatus(config, changed), ...(portCheck && { portCheck }) },
+  })
+}
 
 const main = async (): Promise<void> => {
-  const rawArgs = Bun.argv.slice(2);
-  if (rawArgs[0] === "__silo_execute") {
-    const { executorMain } = await import("./core/executor");
-    await executorMain(rawArgs.slice(1));
-    return;
+  const rawArgs = Bun.argv.slice(2)
+  if (rawArgs[0] === '__silo_execute') {
+    const { executorMain } = await import('./core/executor')
+    await executorMain(rawArgs.slice(1))
+    return
   }
-  const passthroughIndex = rawArgs.indexOf("--");
-  const passthroughArgs =
-    passthroughIndex === -1 ? [] : rawArgs.slice(passthroughIndex + 1);
-  const parsedArgs =
-    passthroughIndex === -1 ? rawArgs : rawArgs.slice(0, passthroughIndex);
+  const passthroughIndex = rawArgs.indexOf('--')
+  const passthroughArgs = passthroughIndex === -1 ? [] : rawArgs.slice(passthroughIndex + 1)
+  const parsedArgs = passthroughIndex === -1 ? rawArgs : rawArgs.slice(0, passthroughIndex)
 
   const { values, positionals } = parseArgs({
     args: parsedArgs,
     options: {
-      config: { type: "string", short: "c", default: "silo.toml" },
-      force: { type: "boolean", short: "f", default: false },
-      help: { type: "boolean", short: "h", default: false },
-      verbose: { type: "boolean", short: "v", default: false },
-      profile: { type: "string", short: "p" },
-      list: { type: "boolean", default: false },
-      json: { type: "boolean", default: false },
-      "delete-cluster": { type: "boolean", default: false },
-      clean: { type: "boolean", default: false },
-      "without-docker": { type: "boolean", default: false },
-      timeout: { type: "string" },
-      "export-ci": { type: "boolean", default: false },
-      slot: { type: "string", multiple: true },
-      wait: { type: "string" },
-      "kill-after": { type: "string" },
+      config: { type: 'string', short: 'c', default: 'silo.toml' },
+      force: { type: 'boolean', short: 'f', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+      verbose: { type: 'boolean', short: 'v', default: false },
+      profile: { type: 'string', short: 'p' },
+      list: { type: 'boolean', default: false },
+      json: { type: 'boolean', default: false },
+      'delete-cluster': { type: 'boolean', default: false },
+      clean: { type: 'boolean', default: false },
+      'without-docker': { type: 'boolean', default: false },
+      timeout: { type: 'string' },
+      'export-ci': { type: 'boolean', default: false },
+      slot: { type: 'string', multiple: true },
+      wait: { type: 'string' },
+      'kill-after': { type: 'string' },
     },
     allowPositionals: true,
     strict: true,
-  });
+  })
 
-  const [command, ...args] = positionals;
+  const [command, ...args] = positionals
 
-  setVerbose(values.verbose);
-  jsonOutput = values.json;
-  setStructuredOutput(values.json);
+  setVerbose(values.verbose)
+  jsonOutput = values.json
+  setStructuredOutput(values.json)
 
   if (values.help) {
-    printHelpFor(command);
-    return;
+    printHelpFor(command)
+    return
   }
 
   if (!command) {
-    printHelp();
-    return;
+    printHelp()
+    return
   }
 
-  if (command === "help") {
-    printHelpFor(args[0]);
-    return;
+  if (command === 'help') {
+    printHelpFor(args[0])
+    return
   }
 
-  if (command === "ci") settleInterrupts = endWithAnswer(LIFECYCLE_INTERRUPTS, handleCiInterrupts());
-  if (command === "up" || command === "down" || command === "run") {
-    const signals = command === "run" ? RUN_INTERRUPTS : LIFECYCLE_INTERRUPTS;
-    const interrupts = operationInterrupts = new OperationInterrupts(command, signals);
-    settleInterrupts = endWithAnswer(signals, () => interrupts.close());
+  if (command === 'ci') settleInterrupts = endWithAnswer(LIFECYCLE_INTERRUPTS, handleCiInterrupts())
+  if (command === 'up' || command === 'down' || command === 'run') {
+    const signals = command === 'run' ? RUN_INTERRUPTS : LIFECYCLE_INTERRUPTS
+    const interrupts = (operationInterrupts = new OperationInterrupts(command, signals))
+    settleInterrupts = endWithAnswer(signals, () => interrupts.close())
   }
 
-  if (values["without-docker"] && command !== "down" && command !== "release") {
-    throw new SiloError("--without-docker works only with down --clean and release.", "INVALID_ARGUMENT");
+  if (values['without-docker'] && command !== 'down' && command !== 'release') {
+    throw new SiloError(
+      '--without-docker works only with down --clean and release.',
+      'INVALID_ARGUMENT',
+    )
   }
 
   const execute = async () => {
-    if (["env", "up", "ci", "down"].includes(command)) {
-      const { dropShellSettings } = await import("./core/shell_settings");
-      dropShellSettings(path.dirname(path.resolve(values.config)));
+    if (['env', 'up', 'ci', 'down'].includes(command)) {
+      const { dropShellSettings } = await import('./core/shell_settings')
+      dropShellSettings(path.dirname(path.resolve(values.config)))
     }
     // run checks legacy state itself, and only when it would claim ports.
-    if (["env", "up", "ci", "down", "status"].includes(command)) {
-      await assertNoLegacyState(path.dirname(path.resolve(values.config)));
+    if (['env', 'up', 'ci', 'down', 'status'].includes(command)) {
+      await assertNoLegacyState(path.dirname(path.resolve(values.config)))
     }
 
     switch (command) {
-      case "init": {
-        const mod = await import("./commands/init");
-        await mod.init({ config: values.config });
-        return;
+      case 'init': {
+        const mod = await import('./commands/init')
+        await mod.init({ config: values.config })
+        return
       }
-      case "doc": {
-        const mod = await import("./commands/doc");
+      case 'doc': {
+        const mod = await import('./commands/doc')
         await mod.doc({
           ...(args[0] !== undefined && { topic: args[0] }),
           ...(values.list && { list: values.list }),
           ...(values.json && { json: values.json }),
-        });
-        return;
+        })
+        return
       }
-      case "up": {
-        const mod = await import("./commands/up");
+      case 'up': {
+        const mod = await import('./commands/up')
         const changed = await mod.up(args[0], {
           executorEntrypoint: import.meta.path,
-          onPortCheck: check => { portCheck = check; },
+          onPortCheck: (check) => {
+            portCheck = check
+          },
           config: values.config,
           force: values.force,
           profile: values.profile,
-        });
-        operationInterrupts?.throwIfAborted();
-        await printJsonResult(values.config, values.json, changed);
-        return;
+        })
+        operationInterrupts?.throwIfAborted()
+        await printJsonResult(values.config, values.json, changed)
+        return
       }
-      case "down": {
-        const mod = await import("./commands/down");
+      case 'down': {
+        const mod = await import('./commands/down')
         const changed = await mod.down({
           executorEntrypoint: import.meta.path,
           config: values.config,
-          "delete-cluster": values["delete-cluster"],
+          'delete-cluster': values['delete-cluster'],
           clean: values.clean,
-          "without-docker": values["without-docker"],
-        });
-        operationInterrupts?.throwIfAborted();
-        await printJsonResult(values.config, values.json, changed);
-        return;
+          'without-docker': values['without-docker'],
+        })
+        operationInterrupts?.throwIfAborted()
+        await printJsonResult(values.config, values.json, changed)
+        return
       }
-      case "prune": {
-        if (args.length > 0 || passthroughIndex !== -1) throw new SiloError("Usage: silo prune [--json]", "INVALID_ARGUMENT");
-        const { prune } = await import("./commands/release");
-        const { pruned, failed } = await prune();
-        if (failed.length > 0) process.exitCode = 1;
-        if (values.json) { await writeJsonResult({ kind: "result", value: { schemaVersion: 1, changed: pruned.length > 0, pruned, failed } }); return; }
-        if (pruned.length === 0 && failed.length === 0) logger.info("Every recorded project still has its folder.");
-        for (const project of pruned) logger.info(`Removed ${project.projectId} ${project.root}`);
-        for (const project of failed) logger.warn(`Kept ${project.projectId} ${project.root}: ${project.message}`);
-        return;
-      }
-      case "release": {
-        const [id] = args;
-        if (!id || args.length !== 1 || passthroughIndex !== -1) throw new SiloError("Usage: silo release <id> [--without-docker] [--json]", "INVALID_ARGUMENT");
-        const { release } = await import("./commands/release");
-        const released = await release(id, { withoutDocker: values["without-docker"] });
-        if (values.json) await writeJsonResult({ kind: "result", value: { schemaVersion: 1, changed: true, released } });
-        else logger.info(`Released project ${released.projectId} of ${released.root}, with its ports and names.`);
-        return;
-      }
-      case "status": {
-        if (values.list) {
-          const { ProjectOperation } = await import("./core/lease_store");
-          const projects = ProjectOperation.listAllocated();
-          if (values.json) await writeJsonResult({ kind: "result", value: { schemaVersion: 1, projects } });
-          else if (projects.length === 0) logger.info("No allocated projects.");
-          else for (const project of projects) logger.info(`${project.projectId} (generation ${project.generation}) ${project.root}`);
-          return;
+      case 'prune': {
+        if (args.length > 0 || passthroughIndex !== -1)
+          throw new SiloError('Usage: silo prune [--json]', 'INVALID_ARGUMENT')
+        const { prune } = await import('./commands/release')
+        const { pruned, failed } = await prune()
+        if (failed.length > 0) process.exitCode = 1
+        if (values.json) {
+          await writeJsonResult({
+            kind: 'result',
+            value: { schemaVersion: 1, changed: pruned.length > 0, pruned, failed },
+          })
+          return
         }
-        const mod = await import("./commands/status");
-        if (values.json) await writeJsonResult({ kind: "result", value: mod.readStatus(values.config) });
-        else await mod.status({ config: values.config });
-        return;
+        if (pruned.length === 0 && failed.length === 0)
+          logger.info('Every recorded project still has its folder.')
+        for (const project of pruned) logger.info(`Removed ${project.projectId} ${project.root}`)
+        for (const project of failed)
+          logger.warn(`Kept ${project.projectId} ${project.root}: ${project.message}`)
+        return
       }
-      case "env": {
-        const mod = await import("./commands/env");
+      case 'release': {
+        const [id] = args
+        if (!id || args.length !== 1 || passthroughIndex !== -1)
+          throw new SiloError(
+            'Usage: silo release <id> [--without-docker] [--json]',
+            'INVALID_ARGUMENT',
+          )
+        const { release } = await import('./commands/release')
+        const released = await release(id, { withoutDocker: values['without-docker'] })
+        if (values.json)
+          await writeJsonResult({
+            kind: 'result',
+            value: { schemaVersion: 1, changed: true, released },
+          })
+        else
+          logger.info(
+            `Released project ${released.projectId} of ${released.root}, with its ports and names.`,
+          )
+        return
+      }
+      case 'status': {
+        if (values.list) {
+          const { ProjectOperation } = await import('./core/lease_store')
+          const projects = ProjectOperation.listAllocated()
+          if (values.json)
+            await writeJsonResult({ kind: 'result', value: { schemaVersion: 1, projects } })
+          else if (projects.length === 0) logger.info('No allocated projects.')
+          else
+            for (const project of projects)
+              logger.info(`${project.projectId} (generation ${project.generation}) ${project.root}`)
+          return
+        }
+        const mod = await import('./commands/status')
+        if (values.json)
+          await writeJsonResult({ kind: 'result', value: mod.readStatus(values.config) })
+        else await mod.status({ config: values.config })
+        return
+      }
+      case 'env': {
+        const mod = await import('./commands/env')
         const changed = await mod.env(args[0], {
           executorEntrypoint: import.meta.path,
           config: values.config,
           force: values.force,
           profile: values.profile,
-          exportCi: values["export-ci"],
-        });
-        await printJsonResult(values.config, values.json, changed);
-        return;
+          exportCi: values['export-ci'],
+        })
+        await printJsonResult(values.config, values.json, changed)
+        return
       }
-      case "ci": {
-        const mod = await import("./commands/ci");
+      case 'ci': {
+        const mod = await import('./commands/ci')
         const changed = await mod.ci(args[0], {
           executorEntrypoint: import.meta.path,
-          onPortCheck: check => { portCheck = check; },
+          onPortCheck: (check) => {
+            portCheck = check
+          },
           config: values.config,
           force: values.force,
           profile: values.profile,
           timeout: values.timeout,
-          exportCi: values["export-ci"],
+          exportCi: values['export-ci'],
           tiltArgs: passthroughArgs,
-        });
-        await printJsonResult(values.config, values.json, changed);
-        return;
+        })
+        await printJsonResult(values.config, values.json, changed)
+        return
       }
-      case "run": {
-        const mod = await import("./commands/run");
+      case 'run': {
+        const mod = await import('./commands/run')
         const result = await mod.run({
-          config: values.config, slots: values.slot ?? [], wait: values.wait, timeout: values.timeout, killAfter: values["kill-after"], command: passthroughArgs,
-          json: values.json, executorEntrypoint: import.meta.path, signal: operationInterrupts?.signal,
-        });
+          config: values.config,
+          slots: values.slot ?? [],
+          wait: values.wait,
+          timeout: values.timeout,
+          killAfter: values['kill-after'],
+          command: passthroughArgs,
+          json: values.json,
+          executorEntrypoint: import.meta.path,
+          signal: operationInterrupts?.signal,
+        })
         // run settles its own interrupts: whichever of exit, deadline or signal came first decides.
-        process.exitCode = result.run.exitCode;
-        if (values.json) await writeJsonResult({ kind: "result", value: result });
-        return;
+        process.exitCode = result.run.exitCode
+        if (values.json) await writeJsonResult({ kind: 'result', value: result })
+        return
       }
-      case "profiles": {
-        const mod = await import("./commands/profiles");
-        await mod.profiles({ config: values.config });
-        return;
+      case 'profiles': {
+        const mod = await import('./commands/profiles')
+        await mod.profiles({ config: values.config })
+        return
       }
-      case "version": {
-        const version = await getVersion();
+      case 'version': {
+        const version = await getVersion()
         if (isInteractive()) {
-          console.log(colors.yellow(VERSION_SILO));
-          console.log(colors.green(VERSION_GROUND));
-          console.log("");
-          console.log(`${colors.bold("silo")} ${colors.green(`v${version}`)}`);
-          console.log("Isolated local development environments for Tilt and k3d.");
-          console.log("");
+          console.log(colors.yellow(VERSION_SILO))
+          console.log(colors.green(VERSION_GROUND))
+          console.log('')
+          console.log(`${colors.bold('silo')} ${colors.green(`v${version}`)}`)
+          console.log('Isolated local development environments for Tilt and k3d.')
+          console.log('')
           console.log(
-            colors.dim(
-              '"War. War never changes. But your localhost can." - Silo Overseer'
-            )
-          );
+            colors.dim('"War. War never changes. But your localhost can." - Silo Overseer'),
+          )
         } else {
-          console.log(`silo v${version}`);
+          console.log(`silo v${version}`)
         }
-        return;
+        return
       }
       default:
-        printHelp();
+        printHelp()
     }
-  };
-  return operationInterrupts ? operationInterrupts.run(execute) : execute();
-};
+  }
+  return operationInterrupts ? operationInterrupts.run(execute) : execute()
+}
 
 /** Errors that carry their own documented exit status (slot runs); everything else exits 1. */
-const STATUS_CARRYING_ERRORS = new Set(["SLOT_UNAVAILABLE", "SLOT_WAIT_TIMEOUT", "SLOT_ACQUIRE_FAILED"]);
+const STATUS_CARRYING_ERRORS = new Set([
+  'SLOT_UNAVAILABLE',
+  'SLOT_WAIT_TIMEOUT',
+  'SLOT_ACQUIRE_FAILED',
+])
 
 const exitCodeFor = (error: unknown): number => {
-  if (!(error instanceof SiloError)) return 1;
-  if (error.code === "INTERRUPTED") {
-    const { signal } = error.details;
-    if (!isInterruptSignal(signal)) throw new Error(`INTERRUPTED error without a known signal: ${String(signal)}`);
-    return INTERRUPT_EXIT_CODES[signal];
+  if (!(error instanceof SiloError)) return 1
+  if (error.code === 'INTERRUPTED') {
+    const { signal } = error.details
+    if (!isInterruptSignal(signal))
+      throw new Error(`INTERRUPTED error without a known signal: ${String(signal)}`)
+    return INTERRUPT_EXIT_CODES[signal]
   }
-  const carried = error.details.exitCode;
-  if (STATUS_CARRYING_ERRORS.has(error.code) && typeof carried === "number" && Number.isInteger(carried) && carried > 0) return carried;
-  return 1;
-};
+  const carried = error.details.exitCode
+  if (
+    STATUS_CARRYING_ERRORS.has(error.code) &&
+    typeof carried === 'number' &&
+    Number.isInteger(carried) &&
+    carried > 0
+  )
+    return carried
+  return 1
+}
 
-main().catch(async (error: unknown) => {
-  process.exitCode = exitCodeFor(error);
-  if (jsonOutput) {
-    if (jsonResultStarted) console.error(`silo error: ${error instanceof Error ? error.message : "JSON output failed"}`);
-    else {
-      try { await writeJsonResult({ kind: "result", value: { ...errorResult(error), ...(portCheck && { portCheck }) } }); }
-      catch (writeError) { console.error(`silo error: ${writeError instanceof Error ? writeError.message : "JSON output failed"}`); }
+main()
+  .catch(async (error: unknown) => {
+    process.exitCode = exitCodeFor(error)
+    if (jsonOutput) {
+      if (jsonResultStarted)
+        console.error(
+          `silo error: ${error instanceof Error ? error.message : 'JSON output failed'}`,
+        )
+      else {
+        try {
+          await writeJsonResult({
+            kind: 'result',
+            value: { ...errorResult(error), ...(portCheck && { portCheck }) },
+          })
+        } catch (writeError) {
+          console.error(
+            `silo error: ${writeError instanceof Error ? writeError.message : 'JSON output failed'}`,
+          )
+        }
+      }
+      return
     }
-    return;
-  }
-  if (error instanceof SiloError) {
-    console.error(`silo error: ${error.message}`);
-  } else if (error instanceof Error) {
-    console.error(`silo error: ${error.message}`);
-  } else {
-    console.error("silo error: unknown error");
-  }
-}).finally(() => settleInterrupts());
+    if (error instanceof SiloError) {
+      console.error(`silo error: ${error.message}`)
+    } else if (error instanceof Error) {
+      console.error(`silo error: ${error.message}`)
+    } else {
+      console.error('silo error: unknown error')
+    }
+  })
+  .finally(() => settleInterrupts())

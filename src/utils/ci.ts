@@ -1,24 +1,23 @@
-import { SiloError } from "./errors";
+import { SiloError } from './errors'
 
 const isTruthy = (value: string | undefined): boolean => {
   if (!value) {
-    return false;
+    return false
   }
-  const normalized = value.trim().toLowerCase();
+  const normalized = value.trim().toLowerCase()
   if (normalized.length === 0) {
-    return false;
+    return false
   }
-  if (normalized === "0" || normalized === "false") {
-    return false;
+  if (normalized === '0' || normalized === 'false') {
+    return false
   }
-  return true;
-};
+  return true
+}
 
-const isCiEnv = (): boolean =>
-  isTruthy(process.env.GITHUB_ACTIONS) || isTruthy(process.env.CI);
+const isCiEnv = (): boolean => isTruthy(process.env.GITHUB_ACTIONS) || isTruthy(process.env.CI)
 
 export const shouldExportCiEnv = (exportCi: boolean | undefined): boolean =>
-  Boolean(exportCi) || isCiEnv();
+  Boolean(exportCi) || isCiEnv()
 
 /**
  * The environment `silo ci` hands Tilt.
@@ -31,8 +30,8 @@ export const shouldExportCiEnv = (exportCi: boolean | undefined): boolean =>
  */
 export const withCiEnv = (env: Record<string, string>): Record<string, string> => ({
   ...env,
-  CI: "true",
-});
+  CI: 'true',
+})
 
 /**
  * Where to append CI env vars, or null when there is nowhere to put them.
@@ -43,15 +42,15 @@ export const withCiEnv = (env: Record<string, string>): Record<string, string> =
  * having nowhere to write it is an error rather than a silent skip.
  */
 export const resolveGithubEnvPath = (explicit: boolean): string | null => {
-  const githubEnvPath = process.env.GITHUB_ENV;
+  const githubEnvPath = process.env.GITHUB_ENV
   if (!githubEnvPath || githubEnvPath.trim().length === 0) {
     if (explicit) {
       throw new SiloError(
-        "GITHUB_ENV is not set; cannot export env vars for CI",
-        "GITHUB_ENV_MISSING"
-      );
+        'GITHUB_ENV is not set; cannot export env vars for CI',
+        'GITHUB_ENV_MISSING',
+      )
     }
-    return null;
+    return null
   }
-  return githubEnvPath;
-};
+  return githubEnvPath
+}

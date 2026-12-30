@@ -8,12 +8,12 @@ on:
 
 env:
   # silo is built with the first and runs on the second, the oldest that package.json allows.
-  BUILD_BUN_VERSION: "1.5.0"
-  BUN_VERSION: "1.4.5"
-  SILO_CI_TIMEOUT: "300s"
-  SILO_CI_NAME: "ci-run"
-  WEB_LOCAL_PORT: "18080"
-  API_LOCAL_PORT: "18081"
+  BUILD_BUN_VERSION: '1.5.0'
+  BUN_VERSION: '1.4.5'
+  SILO_CI_TIMEOUT: '300s'
+  SILO_CI_NAME: 'ci-run'
+  WEB_LOCAL_PORT: '18080'
+  API_LOCAL_PORT: '18081'
 
 jobs:
   example:

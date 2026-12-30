@@ -11,10 +11,10 @@ silo doc tilt
 
 silo starts, stops, and isolates Tilt. It does not wrap the Tilt API.
 
-| Job | Tool |
-| --- | --- |
-| Ports, env, k3d, hooks, start/stop | `silo up` / `down` / `env` / `ci` / `status` |
-| Resource health, logs, wait, trigger | `tilt get` / `logs` / `wait` / `trigger` |
+| Job                                  | Tool                                         |
+| ------------------------------------ | -------------------------------------------- |
+| Ports, env, k3d, hooks, start/stop   | `silo up` / `down` / `env` / `ci` / `status` |
+| Resource health, logs, wait, trigger | `tilt get` / `logs` / `wait` / `trigger`     |
 
 `silo status` reads the canonical ownership store (generation, claims, state,
 pid, ports, URLs). Process liveness is not

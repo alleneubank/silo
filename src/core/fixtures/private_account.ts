@@ -1,4 +1,4 @@
-import path from "node:path";
+import path from 'node:path'
 
 /**
  * Replaces the native account lookup (`allocation_domain.ts`) so the code it
@@ -8,11 +8,11 @@ import path from "node:path";
  * `Bun.plugin` in a `--preload` module for a source run.
  */
 export const privateAccount = (account: string): Bun.BunPlugin => ({
-  name: "private-account",
+  name: 'private-account',
   setup(build) {
     build.onLoad({ filter: /\/allocation_domain\.ts$/ }, () => ({
-      contents: `export const accountHome = () => ${JSON.stringify(account)}; export const accountStorePath = () => ${JSON.stringify(path.join(account, ".silo", "leases.sqlite"))};`,
-      loader: "ts",
-    }));
+      contents: `export const accountHome = () => ${JSON.stringify(account)}; export const accountStorePath = () => ${JSON.stringify(path.join(account, '.silo', 'leases.sqlite'))};`,
+      loader: 'ts',
+    }))
   },
-});
+})

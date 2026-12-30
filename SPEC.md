@@ -201,14 +201,14 @@ REQ-STATE-001: the project's state is not stored. It follows from recorded facts
 the processes that live now. Docker is not asked, so `status` works without it.
 The first row that applies decides:
 
-| Fact | `phase` |
-| --- | --- |
-| A launch's process lives | `running` |
+| Fact                                                         | `phase`            |
+| ------------------------------------------------------------ | ------------------ |
+| A launch's process lives                                     | `running`          |
 | A launch ended without a recorded result, or nobody can tell | `cleanup-required` |
-| The last start or cleanup did not end | `cleanup-required` |
-| Something was started, and no cleanup removed all of it | `retained` |
-| The last cleanup removed everything | `stopped` |
-| Nothing was ever started | `reserved` |
+| The last start or cleanup did not end                        | `cleanup-required` |
+| Something was started, and no cleanup removed all of it      | `retained`         |
+| The last cleanup removed everything                          | `stopped`          |
+| Nothing was ever started                                     | `reserved`         |
 
 `up` and `ci` start from `reserved`, `stopped` and `retained`. `down` works from
 every state. Check: `src/core/lifecycle.test.ts`.

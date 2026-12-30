@@ -33,7 +33,7 @@ changing its configuration or repairing an environment. Discover topics with
   `silo prune` all of them, containers and clusters included. A folder on a disk
   that is not connected looks deleted too, so ask before you run `prune`.
 - When the Docker engine of a project no longer exists, `--clean
-  --without-docker` drops its files and record and removes nothing in Docker.
+--without-docker` drops its files and record and removes nothing in Docker.
 - Never delete the store, a lock or another project's reservation to make an
   allocation succeed. Never delete a conflicting object of somebody else. See
   `silo doc troubleshooting`.

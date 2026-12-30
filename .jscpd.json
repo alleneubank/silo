@@ -1,15 +1,7 @@
 {
-  "path": [
-    "src"
-  ],
+  "path": ["src"],
   "minLines": 5,
   "minTokens": 100,
-  "reporters": [
-    "console"
-  ],
-  "ignore": [
-    "**/dist/**",
-    "**/example/**",
-    "**/*.test.ts"
-  ]
+  "reporters": ["console"],
+  "ignore": ["**/dist/**", "**/example/**", "**/*.test.ts"]
 }

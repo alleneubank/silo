@@ -37,20 +37,20 @@ all parts this way on Linux, with the published old versions and their digests.
 
 ## Parts
 
-| `--suite` | What it proves |
-| --- | --- |
-| `legacy` | A record of silo 0.x stops all five commands, and they change nothing |
-| `live` | Two stacks run side by side. One silo is killed and cleaned while the other stack answers. A foreign program on a port fails the start, not the cleanup |
-| `files` | Deleted and edited files are written again, somebody else's file stays. A symbolic link leads to the same project; so does another spelling where the disk ignores it |
-| `cluster` | A copied folder gets its own ports. `down` keeps the cluster and the next start uses it. An image cache in use elsewhere stays |
-| `taken` | A name that a foreign Compose project uses is refused, and that project stays |
-| `crash` | `kill -9` of silo, and of silo with its supervisor, while it creates the network, the image cache and the cluster, and while Tilt runs. One `down --delete-cluster --clean` removes everything |
-| `interrupted` | A cleanup killed midway finishes when it runs again |
-| `gone` | `release` and `prune` clean up a deleted folder's stack and leave a live project alone |
-| `engine` | Without its Docker engine a project shows its status, refuses cleanup and can be dropped |
-| `release14` | silo 1.4 works beside this version. A running project of 1.4 is stopped, started again and cleaned, also after a crash and with a changed disk number |
-| `together` | Eight projects of two versions start and clean up at once, beside `silo run` slots |
-| `isolation` | Another project's variables in the shell steer nothing. A generated name and its volume come back after a clean. An edit of text changes nothing; a changed setting applies once the containers and the cluster are gone. A project of 1.4 keeps its name and ports |
+| `--suite`     | What it proves                                                                                                                                                                                                                                                      |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `legacy`      | A record of silo 0.x stops all five commands, and they change nothing                                                                                                                                                                                               |
+| `live`        | Two stacks run side by side. One silo is killed and cleaned while the other stack answers. A foreign program on a port fails the start, not the cleanup                                                                                                             |
+| `files`       | Deleted and edited files are written again, somebody else's file stays. A symbolic link leads to the same project; so does another spelling where the disk ignores it                                                                                               |
+| `cluster`     | A copied folder gets its own ports. `down` keeps the cluster and the next start uses it. An image cache in use elsewhere stays                                                                                                                                      |
+| `taken`       | A name that a foreign Compose project uses is refused, and that project stays                                                                                                                                                                                       |
+| `crash`       | `kill -9` of silo, and of silo with its supervisor, while it creates the network, the image cache and the cluster, and while Tilt runs. One `down --delete-cluster --clean` removes everything                                                                      |
+| `interrupted` | A cleanup killed midway finishes when it runs again                                                                                                                                                                                                                 |
+| `gone`        | `release` and `prune` clean up a deleted folder's stack and leave a live project alone                                                                                                                                                                              |
+| `engine`      | Without its Docker engine a project shows its status, refuses cleanup and can be dropped                                                                                                                                                                            |
+| `release14`   | silo 1.4 works beside this version. A running project of 1.4 is stopped, started again and cleaned, also after a crash and with a changed disk number                                                                                                               |
+| `together`    | Eight projects of two versions start and clean up at once, beside `silo run` slots                                                                                                                                                                                  |
+| `isolation`   | Another project's variables in the shell steer nothing. A generated name and its volume come back after a clean. An edit of text changes nothing; a changed setting applies once the containers and the cluster are gone. A project of 1.4 keeps its name and ports |
 
 In `cluster`, `crash`, `interrupted`, `gone`, `release14` and `isolation`, somebody else's
 container, network and named volume with a similar name must not change.

@@ -1,34 +1,46 @@
-import { readListeningPorts } from "../core/socket_listeners";
-import { operationSignal } from "../utils/interrupt";
-import { logger } from "../utils/logger";
-import type { InspectedContainer } from "./docker";
+import { readListeningPorts } from '../core/socket_listeners'
+import { operationSignal } from '../utils/interrupt'
+import { logger } from '../utils/logger'
+import type { InspectedContainer } from './docker'
 
-type NamedPort = { name: string; port: number };
+type NamedPort = { name: string; port: number }
 /** `unchecked`: ports that a running container of the project may hold, where another program would go unnoticed. */
-export type PortCheck = { complete: boolean; listeners: NamedPort[]; unchecked: NamedPort[] };
-type PortHolder = Omit<InspectedContainer, "name">;
+export type PortCheck = { complete: boolean; listeners: NamedPort[]; unchecked: NamedPort[] }
+type PortHolder = Omit<InspectedContainer, 'name'>
 
 /** Docker lists no ports for a container on the host's network, so such a container may hold any of them. */
-const mayHold = (port: number) => ({ running, hostNetwork, publishedPorts }: PortHolder): boolean =>
-  running && (hostNetwork || publishedPorts.includes(port));
+const mayHold =
+  (port: number) =>
+  ({ running, hostNetwork, publishedPorts }: PortHolder): boolean =>
+    running && (hostNetwork || publishedPorts.includes(port))
 
 /** Warns about listeners that the project's containers do not explain. A check that fails or takes too long is reported, never thrown. */
-export const checkPortListeners = async (ports: Record<string, number>, owned: PortHolder[], inspectAgain: (signal: AbortSignal) => Promise<PortHolder[]>,
-  readPorts = readListeningPorts, timeoutMs = 2000): Promise<PortCheck> => {
+export const checkPortListeners = async (
+  ports: Record<string, number>,
+  owned: PortHolder[],
+  inspectAgain: (signal: AbortSignal) => Promise<PortHolder[]>,
+  readPorts = readListeningPorts,
+  timeoutMs = 2000,
+): Promise<PortCheck> => {
   try {
-    const signal = AbortSignal.timeout(timeoutMs);
-    const listening = await readPorts(signal);
-    const named = Object.entries(ports).map(([name, port]) => ({ name, port }));
-    const found = named.filter(({ port }) => listening.has(port) && !owned.some(mayHold(port)));
+    const signal = AbortSignal.timeout(timeoutMs)
+    const listening = await readPorts(signal)
+    const named = Object.entries(ports).map(([name, port]) => ({ name, port }))
+    const found = named.filter(({ port }) => listening.has(port) && !owned.some(mayHold(port)))
     // A container of the project may have restarted since its first inspection.
-    const current = found.length > 0 ? await inspectAgain(signal) : [];
-    const unchecked = named.filter(({ port }) => [...owned, ...current].some(mayHold(port)));
-    const listeners = found.filter(entry => !unchecked.includes(entry));
-    for (const { name, port } of listeners) logger.warn(`Another program may already be using ${name} (${port}). Requests can go to it instead of this project, which is fine if that is intended. See silo doc troubleshooting for what to do. To find it: lsof -nP -iTCP:${port} -sTCP:LISTEN; lsof -nP -iUDP:${port} | grep -v -e '->'`);
-    return { complete: true, listeners, unchecked };
+    const current = found.length > 0 ? await inspectAgain(signal) : []
+    const unchecked = named.filter(({ port }) => [...owned, ...current].some(mayHold(port)))
+    const listeners = found.filter((entry) => !unchecked.includes(entry))
+    for (const { name, port } of listeners)
+      logger.warn(
+        `Another program may already be using ${name} (${port}). Requests can go to it instead of this project, which is fine if that is intended. See silo doc troubleshooting for what to do. To find it: lsof -nP -iTCP:${port} -sTCP:LISTEN; lsof -nP -iUDP:${port} | grep -v -e '->'`,
+      )
+    return { complete: true, listeners, unchecked }
   } catch (error) {
-    operationSignal()?.throwIfAborted();
-    logger.warn(`Could not check this project's ports for other listeners: ${error instanceof Error ? error.message : String(error)}`);
-    return { complete: false, listeners: [], unchecked: [] };
+    operationSignal()?.throwIfAborted()
+    logger.warn(
+      `Could not check this project's ports for other listeners: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return { complete: false, listeners: [], unchecked: [] }
   }
-};
+}

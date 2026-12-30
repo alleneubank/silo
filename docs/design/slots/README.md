@@ -38,12 +38,12 @@ same two tools, so the slot vocabulary is shared across projects.
 
 ## Users and their tasks
 
-| User | Task | What they need from silo |
-| --- | --- | --- |
-| A Moon task (agent-driven gate or hook) | Run one check that needs a host resource | Block until a unit is free, get an isolated identity in env, run, exit with the command's status |
-| An agent watching a gate | Know why a gate is waiting | `silo status` names the slot, its holders (root, command, PID, since) and the queue |
-| A host operator | Bound how many simulators, emulators or GUI runs a host takes | One host file of caps; no per-project setting can raise them |
-| A project author | Say what isolation a resource needs | `[slots.<name>]` in `silo.toml`: env to inject and an `on-acquire` reset |
+| User                                    | Task                                                          | What they need from silo                                                                         |
+| --------------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| A Moon task (agent-driven gate or hook) | Run one check that needs a host resource                      | Block until a unit is free, get an isolated identity in env, run, exit with the command's status |
+| An agent watching a gate                | Know why a gate is waiting                                    | `silo status` names the slot, its holders (root, command, PID, since) and the queue              |
+| A host operator                         | Bound how many simulators, emulators or GUI runs a host takes | One host file of caps; no per-project setting can raise them                                     |
+| A project author                        | Say what isolation a resource needs                           | `[slots.<name>]` in `silo.toml`: env to inject and an `on-acquire` reset                         |
 
 ## Surface
 
@@ -163,18 +163,18 @@ blocks the next one) the owner wants gone.
 
 ## States
 
-| State | What the caller sees | Next action it implies |
-| --- | --- | --- |
-| Granted immediately | command output only | none |
-| Waiting | `waiting for ios-simulator (2/2 held; next: #0 r680 pid 74579)` | none; or `silo status` |
-| Wait bounded out | exit 75, `SLOT_WAIT_TIMEOUT` naming slot and holders | retry later |
-| Slot unknown or not capped here | exit 2, `SLOT_UNAVAILABLE` naming slot and host file | add a cap or run elsewhere |
-| `on-acquire` failed | its exit status, `SLOT_ACQUIRE_FAILED` with the step and its stderr tail | fix the reset; unit already released |
-| Command failed | the command's status | none from silo |
-| Interrupted | 130/143, group signalled, units released once the group is gone | none |
-| Holder SIGKILLed | next waiter proves absence, releases, proceeds | none |
-| Liveness uncertain (`EPERM`, identity unreadable) | waiter keeps waiting and says why | operator inspects that PID |
-| Store locked/corrupt | existing refusals | existing guidance |
+| State                                             | What the caller sees                                                     | Next action it implies               |
+| ------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------ |
+| Granted immediately                               | command output only                                                      | none                                 |
+| Waiting                                           | `waiting for ios-simulator (2/2 held; next: #0 r680 pid 74579)`          | none; or `silo status`               |
+| Wait bounded out                                  | exit 75, `SLOT_WAIT_TIMEOUT` naming slot and holders                     | retry later                          |
+| Slot unknown or not capped here                   | exit 2, `SLOT_UNAVAILABLE` naming slot and host file                     | add a cap or run elsewhere           |
+| `on-acquire` failed                               | its exit status, `SLOT_ACQUIRE_FAILED` with the step and its stderr tail | fix the reset; unit already released |
+| Command failed                                    | the command's status                                                     | none from silo                       |
+| Interrupted                                       | 130/143, group signalled, units released once the group is gone          | none                                 |
+| Holder SIGKILLed                                  | next waiter proves absence, releases, proceeds                           | none                                 |
+| Liveness uncertain (`EPERM`, identity unreadable) | waiter keeps waiting and says why                                        | operator inspects that PID           |
+| Store locked/corrupt                              | existing refusals                                                        | existing guidance                    |
 
 ## Allocation without Docker
 
@@ -187,15 +187,15 @@ feature" (owner, 2026-11-16, Decision log). The earlier proposal to skip
 
 ## Alternatives considered
 
-| Alternative | Why it lost |
-| --- | --- |
-| Keep op-forward's `ci_lock.py` leases and simulator pool | Project-written, about 3,100 lines plus 2,900 of tests and fakes; every repository would grow its own |
-| `flock` held by the command's process | Released correctly on death, but Bun holding a lock across a child process group is unverified, it cannot show holders or queue, and it does not compose multiple slots atomically |
-| Moon `mutex` | Does not hold across two Moon processes (observed 2026-11-15) |
-| Expiring leases | An expiry wrong in either direction either blocks for its length or hands a live unit to a second holder |
-| `on-release` teardown hook | Never runs after SIGKILL; silo already rejects teardown hooks |
-| `simctl erase` as the simulator reset | Re-runs first-boot migration, which stalled past 180 s under load; delete-by-name, clone a migrated template, boot measured 10.1 to 15.7 s at load above 90 |
-| A per-project cap | Lets one project exceed what the host can take; caps are the host's |
+| Alternative                                              | Why it lost                                                                                                                                                                        |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Keep op-forward's `ci_lock.py` leases and simulator pool | Project-written, about 3,100 lines plus 2,900 of tests and fakes; every repository would grow its own                                                                              |
+| `flock` held by the command's process                    | Released correctly on death, but Bun holding a lock across a child process group is unverified, it cannot show holders or queue, and it does not compose multiple slots atomically |
+| Moon `mutex`                                             | Does not hold across two Moon processes (observed 2026-11-15)                                                                                                                      |
+| Expiring leases                                          | An expiry wrong in either direction either blocks for its length or hands a live unit to a second holder                                                                           |
+| `on-release` teardown hook                               | Never runs after SIGKILL; silo already rejects teardown hooks                                                                                                                      |
+| `simctl erase` as the simulator reset                    | Re-runs first-boot migration, which stalled past 180 s under load; delete-by-name, clone a migrated template, boot measured 10.1 to 15.7 s at load above 90                        |
+| A per-project cap                                        | Lets one project exceed what the host can take; caps are the host's                                                                                                                |
 
 ## Verification (build PR)
 
