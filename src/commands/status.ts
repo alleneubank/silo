@@ -103,7 +103,8 @@ const currentProject = (config: string): CurrentProject | null => {
   // Unreadable, unparseable (SyntaxError) or invalid config all become the slot section's problem.
   try { slots = parseConfig(readFileSync(configPath, "utf8"), configPath).slots; }
   catch (error) {
-    const detail = error instanceof ZodError ? error.issues[0]?.message ?? "invalid" : error instanceof Error ? error.message : String(error);
+    if (error instanceof SiloError) throw error;
+    const detail = error instanceof Error ? error.message : String(error);
     throw new SiloError(`INVALID_CONFIG: ${configPath}: ${detail}`, "INVALID_CONFIG", { cause: error });
   }
   const os = hostOs();

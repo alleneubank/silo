@@ -10,7 +10,7 @@ const MAX_ENTRIES = 10_000;
 const MAX_ENTRY_BYTES = 1024 * 1024;
 const DisplaySchema = z.object({
   projectRoot: z.string().max(4096).optional(),
-  ports: z.union([z.array(z.number()), z.record(z.number())]).optional(),
+  ports: z.union([z.array(z.number()), z.record(z.string(), z.number())]).optional(),
   pid: z.number().int().positive().optional(),
   tiltPid: z.number().int().positive().optional(),
 }).passthrough();

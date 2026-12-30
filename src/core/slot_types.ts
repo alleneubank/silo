@@ -44,7 +44,7 @@ export const projectCapOn = (cap: ProjectCap | undefined, os: HostOs | null): nu
 
 const SlotConfigObjectSchema = z.object({
   cap: ProjectCapSchema.optional(),
-  env: z.record(z.string()).refine(env => Object.keys(env).length <= MAX_SLOT_ENV, `at most ${MAX_SLOT_ENV} env entries`).default({}),
+  env: z.record(z.string(), z.string()).refine(env => Object.keys(env).length <= MAX_SLOT_ENV, `at most ${MAX_SLOT_ENV} env entries`).default({}),
   "on-acquire": z.array(z.string().min(1)).max(MAX_ON_ACQUIRE_STEPS).default([]),
   ports: z.number().int().min(0).max(MAX_SLOT_PORTS).default(0),
 }).strict();
@@ -54,7 +54,7 @@ const SlotConfigSchema = SlotConfigObjectSchema.superRefine((slot, context) => {
     for (const [, name] of template.matchAll(PLACEHOLDER)) {
       const index = /^ports\.(\d+)$/.exec(name ?? "")?.[1];
       const valid = name === "slot" || (index !== undefined && Number(index) < slot.ports);
-      if (!valid) context.addIssue({ code: z.ZodIssueCode.custom, path: ["env", key], message: `unknown placeholder \${${name}}; use \${slot} or \${ports.0}..\${ports.${Math.max(slot.ports - 1, 0)}} (ports = ${slot.ports})` });
+      if (!valid) context.addIssue({ code: "custom", path: ["env", key], message: `unknown placeholder \${${name}}; use \${slot} or \${ports.0}..\${ports.${Math.max(slot.ports - 1, 0)}} (ports = ${slot.ports})` });
     }
   }
 });
@@ -62,7 +62,7 @@ export type SlotConfig = z.infer<typeof SlotConfigSchema>;
 
 export const SlotsConfigSchema = z.record(z.string(), SlotConfigSchema).superRefine((slots, context) => {
   for (const name of Object.keys(slots)) {
-    if (!SlotNameSchema.safeParse(name).success) context.addIssue({ code: z.ZodIssueCode.custom, path: [name], message: "slot names use lowercase letters, digits and '-'" });
+    if (!SlotNameSchema.safeParse(name).success) context.addIssue({ code: "custom", path: [name], message: "slot names use lowercase letters, digits and '-'" });
   }
 });
 

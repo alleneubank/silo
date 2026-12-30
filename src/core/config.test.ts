@@ -128,6 +128,13 @@ API_PORT = 0
   });
 });
 
+test("a mistake in silo.toml is named with its file and key", () => {
+  const messageOf = (source: string) => { try { parseConfig(source, "/p/silo.toml"); return ""; } catch (error) { return error instanceof Error ? error.message : ""; } };
+  const wrongPort = messageOf('version = 1\n[ports]\nWEB = "abc"\n');
+  for (const part of ["/p/silo.toml", "ports.WEB", 'use a port from 1 to 65535, or "random"']) expect(wrongPort).toContain(part);
+  expect(messageOf("version = 1\nprots = 1\n")).toContain("prots");
+});
+
 describe("slot default caps", () => {
   const slotsOf = (cap: string) => parseConfig(`version = 1\n[slots.sim]\ncap = ${cap}\n`, "/p/silo.toml").slots;
 

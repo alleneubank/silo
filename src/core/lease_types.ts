@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { FileTargetSchema } from "./file_target";
 
-const PortsSchema = z.record(z.number().int().min(1).max(65535));
+const PortsSchema = z.record(z.string(), z.number().int().min(1).max(65535));
 export const InstanceStateSchema = z.object({
   name: z.string().min(1).max(63),
   profile: z.string().optional(),
@@ -9,7 +9,7 @@ export const InstanceStateSchema = z.object({
   identity: z.object({
     name: z.string(), prefix: z.string(), composeName: z.string(),
     dockerNetwork: z.string(), volumePrefix: z.string(), containerPrefix: z.string(),
-    hosts: z.record(z.string()), k3dClusterName: z.string().optional(),
+    hosts: z.record(z.string(), z.string()), k3dClusterName: z.string().optional(),
     k3dRegistryName: z.string().optional(), kubeconfigPath: z.string().optional(),
   }),
   createdAt: z.string(),
@@ -33,7 +33,7 @@ export type Lifecycle = z.infer<typeof LifecycleSchema>;
 export const AllocationSchema = z.object({
   state: InstanceStateSchema,
   configPath: z.string(), configSource: z.string().max(1024 * 1024), fingerprint: z.string(),
-  urls: z.record(z.string()), k3dArgs: z.array(z.string()).max(1024),
+  urls: z.record(z.string(), z.string()), k3dArgs: z.array(z.string()).max(1024),
   hostOrder: z.array(z.string()), portOrder: z.array(z.string()), urlOrder: z.array(z.string()),
   engine: z.object({ endpoint: z.string(), id: z.string() }).nullable(),
   lifecycle: LifecycleSchema,
