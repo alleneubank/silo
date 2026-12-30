@@ -206,7 +206,7 @@ test("prune cleans up every project whose folder is gone, goes on after a failur
   const result = await silo(home, "prune");
   expect(result.exitCode).toBe(1);
   expect(result.result).toMatchObject({ schemaVersion: 1, changed: true, failed: [{ projectId: kept, code: "CLEANUP_REQUIRED" }] });
-  expect(result.result.pruned.map(({ projectId }: { projectId: string }) => projectId).sort()).toEqual([cleaned, "retired-record"].sort());
+  expect(result.result.pruned.map(({ projectId }: { projectId: string }) => projectId).sort((a: string, b: string) => a.localeCompare(b))).toEqual([cleaned, "retired-record"].sort((a, b) => a.localeCompare(b)));
   expect(names().filter(name => name.includes("second"))).toEqual([]);
 
   unlinkSync(path.join(engine, "keep.k3d-localnet-first-server-0"));
@@ -391,7 +391,7 @@ test("prune takes no --without-docker, goes past a folder it may not look at, an
     // Root may look everywhere, so there the folder simply exists.
     const failed = process.getuid!() === 0 ? [] : [{ projectId: unreadable }];
     expect({ exitCode, result }).toMatchObject({ exitCode: failed.length, result: { failed } });
-    expect(result.pruned.map((entry: { projectId: string }) => entry.projectId).sort()).toEqual([projectId, "crashed-record"].sort());
+    expect(result.pruned.map((entry: { projectId: string }) => entry.projectId).sort((a: string, b: string) => a.localeCompare(b))).toEqual([projectId, "crashed-record"].sort((a, b) => a.localeCompare(b)));
   } finally { chmodSync(hidden, 0o755); }
 }, 60_000);
 

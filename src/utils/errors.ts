@@ -8,7 +8,3 @@ export class SiloError extends Error {
     this.details = options?.details ?? {};
   }
 }
-
-export function assertUnreachable(value: never): never {
-  throw new SiloError(`Unhandled case: ${String(value)}`);
-}

@@ -45,7 +45,7 @@ for (const distribution of ["cli.js", "silo"] as const) {
 
 const captureStdout = async (fn: () => Promise<void>): Promise<string> => {
   let output = "";
-  const originalWrite = process.stdout.write;
+  const originalWrite = process.stdout.write.bind(process.stdout);
   const originalLog = console.log;
 
   (process.stdout.write as unknown as (chunk: string | Uint8Array) => boolean) = (

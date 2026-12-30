@@ -111,7 +111,7 @@ const withCompletionWriter = async (root: string, observe: () => void): Promise<
     expect(writer.exitCode).toBe(null);
     expect(writer.signalCode).toBe(null);
   } finally {
-    writer.stdin.end();
+    void writer.stdin.end();
     expect({ exitCode: await writer.exited, stderr: await errors }).toEqual({ exitCode: 0, stderr: "" });
   }
 };

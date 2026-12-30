@@ -1,0 +1,15 @@
+[settings]
+lockfile = true
+# The Tilt build has no release for Linux on arm64.
+lockfile_platforms = ["linux-x64", "macos-x64", "macos-arm64"]
+
+[tools]
+# Bun is the package manager, test runner, type checker and linter. The
+# published silo also runs on older versions: see `engines.bun` in package.json.
+# Keep this pin in step with `@types/bun` there.
+bun = "1.5.0"
+# Tilt 0.38.0 plus two log patches: less memory at startup, and a log pane that stays fast.
+"github:alleneubank/tilt" = "0.38.0-fork.20261215.gba328f0ba"
+"aqua:evilmartians/lefthook" = "2.3.3"
+"aqua:k3d-io/k3d" = "5.9.0"
+"aqua:kubernetes/kubernetes/kubectl" = "1.34.3"

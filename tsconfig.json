@@ -8,7 +8,7 @@
     "exactOptionalPropertyTypes": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
-    "types": ["bun-types", "node"],
+    "types": ["bun"],
     "resolveJsonModule": true,
     "isolatedModules": true
   },

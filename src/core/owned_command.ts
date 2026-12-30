@@ -92,7 +92,7 @@ const drain = (reader: ReadableStreamDefaultReader<Uint8Array>, capture: boolean
   const abandoned = new Promise<string>(resolve => { abandon = resolve; });
   const release = async () => {
     stopped = true;
-    copied.cancel();
+    void copied.cancel();
     await reader.cancel();
   };
   const result = raceOperations([
@@ -103,7 +103,7 @@ const drain = (reader: ReadableStreamDefaultReader<Uint8Array>, capture: boolean
       // Normal EOF awaits the flush above. On abandonment, end stops new
       // writes and unref releases the native flush from process lifetime.
       // The shared output descriptor stays with the caller.
-      observe(end()).cancel();
+      void observe(end()).cancel();
     } finally {
       sink?.unref();
       reader.releaseLock();
@@ -285,13 +285,13 @@ const openGate = async (gate: GateLaunch): Promise<OpenGate> => {
     startupRemaining();
     gate.signal?.throwIfAborted();
     const identity: GateIdentity = { supervisorPid: proc.pid, supervisorIdentity: supervisor, leaderPid, groupId };
-    proc.stdin.write(`${gate.grant(identity)}\n`);
-    proc.stdin.end();
+    void proc.stdin.write(`${gate.grant(identity)}\n`);
+    void proc.stdin.end();
     stdout = drain(stdoutReader, gate.capture, gate.output);
     const finished = Promise.all([proc.exited, stdout.result, stderr.result]);
     return { proc, identity, leader, stdout, stderr, finished, signalSupervisor, stopAndDrain, stopTimeoutMs };
   } catch (error) {
-    proc.stdin.end();
+    void proc.stdin.end();
     await stopAndDrain();
     const exitCode = proc.exitCode ?? 1;
     const diagnostic = await stderr.result;
@@ -357,7 +357,7 @@ export type RunGate = {
 
 export const startRunGate = async (gate: Omit<GateLaunch, "timeoutMs">): Promise<RunGate> => {
   const { proc, identity, leader, stdout, stderr, finished, signalSupervisor } = await openGate({ ...gate, timeoutMs: null });
-  const supervisorEnd = proc.exited.then((): SupervisorEnd => ({ code: proc.exitCode, signal: proc.signalCode }));
+  const supervisorEnd = proc.exited.then((): SupervisorEnd => ({ code: proc.exitCode, signal: proc.signalCode === null ? null : String(proc.signalCode) }));
   const report = proc.exited.then(async exitCode => {
     // A descendant that escaped the group may still hold the inherited pipes.
     if (!(await settlesWithin(finished, REPORT_WINDOW_MS))) await Promise.all([stdout.cancel(), stderr.cancel()]);

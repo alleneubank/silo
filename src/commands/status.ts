@@ -89,7 +89,7 @@ export const observedLaunch = (launch: Launch, completion: ExecutorCompletion | 
 export const readStatus = (config: string, changed = false) => {
   const project = ProjectOperation.inspect(commandRoot(config));
   const launchStatus = (project?.launches ?? []).map(launch => observedLaunch(launch, project!.completions.find(({ launchId }) => launchId === launch.id) ?? null));
-  const operationOwnerAbsent = project?.operation?.pid != null && processAbsent(project.operation.pid);
+  const operationOwnerAbsent = typeof project?.operation?.pid === "number" && processAbsent(project.operation.pid);
   const cleanupRequired = project?.phase === "cleanup-required";
   const slots = slotSection(config);
   return { schemaVersion: 1 as const, legacy: false as const, changed, project, launchStatus, operationOwnerAbsent, cleanupRequired, slots };
@@ -153,7 +153,7 @@ const logSlots = ({ list: slots, problem }: SlotSection): void => {
 };
 
 export const status = async (options: { config: string }): Promise<void> => {
-  const { project, launchStatus, cleanupRequired, operationOwnerAbsent, slots } = readStatus(options.config);
+  const { project, launchStatus, cleanupRequired, slots } = readStatus(options.config);
   logSlots(slots);
   if (!project?.allocation) { logger.info("No allocated instance. Run env or up to allocate."); return; }
   const allocation = project.allocation;
