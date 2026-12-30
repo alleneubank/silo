@@ -13,7 +13,7 @@ tracked `.envrc` puts them on the `PATH`.
 ```bash
 mise install
 bun install
-bun test
+bun run test
 bun run verify
 bun run build:trial
 ```

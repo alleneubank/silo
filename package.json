@@ -11,7 +11,7 @@
     "dev": "bun --watch src/cli.ts",
     "typecheck": "bun check",
     "verify": "bun check && bun lint --quiet src scripts example && bunx --bun knip && bunx --bun jscpd src/",
-    "test": "bun test",
+    "test": "bun test --parallel=4",
     "test:allocation": "bun scripts/allocation-rehearsal.ts",
     "test:drain": "sh scripts/drain-test.sh",
     "test:duplicate": "sh scripts/duplicate-test.sh",
