@@ -351,7 +351,7 @@ Examples:
 
 let jsonOutput = Bun.argv.includes("--json");
 let jsonResultStarted = false;
-let removeInterruptHandlers = () => {};
+let settleInterrupts = () => {};
 let portCheck: PortCheck | undefined;
 let operationInterrupts: OperationInterrupts | undefined;
 const JSON_OUTPUT_TIMEOUT_MS = 30_000;
@@ -389,6 +389,12 @@ const writeJsonResult = (emission: JsonEmission): Promise<void> | void => {
     // The CLI cannot recover a partly delivered result, so close with failure.
     exitWithDiagnostic(error instanceof Error ? error.message : "JSON output failed", 1);
   });
+};
+
+/** Once silo has answered, a late signal ends it at once and leaves the answer's exit status alone. */
+const endWithAnswer = (signals: readonly InterruptSignal[], removeHandlers: () => void) => (): void => {
+  for (const signal of signals) process.on(signal, () => process.exit());
+  removeHandlers();
 };
 
 const handleCiInterrupts = (): (() => void) => {
@@ -475,10 +481,11 @@ const main = async (): Promise<void> => {
     throw new SiloError("--without-docker works only with down --clean and release.", "INVALID_ARGUMENT");
   }
 
-  if (command === "ci") removeInterruptHandlers = handleCiInterrupts();
+  if (command === "ci") settleInterrupts = endWithAnswer(LIFECYCLE_INTERRUPTS, handleCiInterrupts());
   if (command === "up" || command === "down" || command === "run") {
-    operationInterrupts = new OperationInterrupts(command, command === "run" ? RUN_INTERRUPTS : LIFECYCLE_INTERRUPTS);
-    removeInterruptHandlers = () => operationInterrupts!.close();
+    const signals = command === "run" ? RUN_INTERRUPTS : LIFECYCLE_INTERRUPTS;
+    const interrupts = operationInterrupts = new OperationInterrupts(command, signals);
+    settleInterrupts = endWithAnswer(signals, () => interrupts.close());
   }
 
   const execute = async () => {
@@ -667,4 +674,4 @@ main().catch(async (error: unknown) => {
   } else {
     console.error("silo error: unknown error");
   }
-}).finally(() => removeInterruptHandlers());
+}).finally(() => settleInterrupts());
