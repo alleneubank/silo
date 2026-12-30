@@ -204,7 +204,7 @@ The first row that applies decides:
 | Fact | `phase` |
 | --- | --- |
 | A launch's process lives | `running` |
-| A launch ended without a recorded result, or nobody can tell; or the process of the last operation is gone | `cleanup-required` |
+| A launch ended without a recorded result, or nobody can tell | `cleanup-required` |
 | The last start or cleanup did not end | `cleanup-required` |
 | Something was started, and no cleanup removed all of it | `retained` |
 | The last cleanup removed everything | `stopped` |
