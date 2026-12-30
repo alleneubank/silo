@@ -30,8 +30,9 @@ format, and read-only status reads a format-3 store as holding no slot run. Form
 stores are refused before application mutation; no migration or reset occurs.
 Format-2 proposal clients also refuse format-3 stores before application
 mutation. SQLite may recover an interrupted transaction before schema
-validation. Writable lifecycle commands, including down, allow this native
-rollback recovery; read-only status can refuse while recovery is required.
+validation. Every command allows this native rollback recovery, also status,
+whose connection refuses writes of its own. A store file without content,
+which another process is creating or was killed creating, counts as no store.
 Owners must drain the matching old proposal and resolve its remaining
 resources before recreating its disposable store. Config version 1, snapshot
 version 2 and JSON response version 1 are separate.
@@ -163,7 +164,7 @@ for the fact back off to 1 s and stay keyed by project, generation and launch.
 The watch outlives the operation that started the launch: interactive `up`
 releases that operation while Tilt runs. A poll uses an existing store
 connection only when it is the process's sole open connection to that store.
-With none open, it opens, selects through and closes one read-only connection
+With none open, it opens, selects through and closes one connection that refuses writes
 synchronously. With two or more open, it opens nothing, changes no timeout and
 yields no fact. The poll does not wait on a lock. A failed or locked read yields
 no fact for that poll; the poll does not end or signal the command. The fact is

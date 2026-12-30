@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { SiloError } from "../utils/errors";
 import { queuedDefaults, resolveSlotCap, type SlotCap } from "./host_caps";
-import { hasSlotTables, openDatabase, withStoreBusy } from "./lease_store";
+import { hasSlotTables, openDatabase, openStoreIfCreated, withStoreBusy } from "./lease_store";
 import { probeProcess, recordedProcessLiveness, type Liveness } from "./process_identity";
 import {
   MAX_SLOT_RUNS, SlotCompletionSchema, SlotRunSchema,
@@ -206,8 +206,8 @@ export class SlotQueue {
 
   /** Read-only: a missing store or a format-3 store holds no slot run. */
   static inspect(storePath: string): QueuedRun[] {
-    if (!existsSync(storePath)) return [];
-    const db = openDatabase(storePath, true);
+    const db = openStoreIfCreated(storePath, true);
+    if (!db) return [];
     try { return withStoreBusy(storePath, () => hasSlotTables(db) ? db.transaction(() => selectRuns(db))() : []); }
     finally { db.close(); }
   }

@@ -46,6 +46,26 @@ test("a read rolls back what a crashed writer left half written, and writes noth
   expect(db.query("SELECT name FROM sqlite_master WHERE name = 'unfinished'").get()).toBeNull();
   expect(() => db.exec("DELETE FROM committed")).toThrow("readonly");
   db.close();
+  expect(existsSync(`${crashed}-journal`)).toBe(false);
+});
+
+test("a store without content yet counts as no store, and a foreign one is refused", async () => {
+  const root = project("dev");
+  const missing = "00000000-0000-4000-8000-000000000000";
+  mkdirSync(path.dirname(storePath));
+  writeFileSync(storePath, "");
+  expect(ProjectOperation.inspect(root, storePath)).toBeNull();
+  expect(ProjectOperation.listAllocated(storePath)).toEqual([]);
+  expect(ProjectOperation.pruneIdle(storePath)).toEqual([]);
+  expect(SlotQueue.inspect(storePath)).toEqual([]);
+  expect(await ProjectOperation.openExisting(root, { storePath, legacyInputs })).toBeNull();
+  expect(() => ProjectOperation.openMissing(missing, storePath)).toThrow("No allocated project lease");
+  expect(readFileSync(storePath, "utf8")).toBe("");
+
+  const foreign = new Database(storePath);
+  foreign.exec("CREATE TABLE theirs (value); DROP TABLE theirs");
+  foreign.close();
+  expect(() => ProjectOperation.inspect(root, storePath)).toThrow("LEASE_STORE_UNAVAILABLE");
 });
 
 const project = (name: string): string => {
