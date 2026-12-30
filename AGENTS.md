@@ -22,12 +22,12 @@ silo finds it through the account, so changing `HOME` does not move it.
 
 Cheapest first. Every step is disposable unless it says otherwise.
 
-| Step | Command | Proves |
-| --- | --- | --- |
-| Ready | `bun install --frozen-lockfile && bun run typecheck` | The checkout can be worked in. Needs the network the first time |
-| Checks | `bun run verify` | Types, lint, unused code, duplicates |
-| Tests | `bun run test`, or `bun test <file>` while working | Behavior with stand-ins for Tilt, Docker and k3d, in a throwaway account |
-| Trial | `bun run build:trial`, then `bun <checkout>/.trial/cli.js <command>` in a project folder | The real CLI with real Tilt, Docker and k3d. Its records live in `.trial/account` |
+| Step      | Command                                                                                           | Proves                                                                                                                                                  |
+| --------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ready     | `bun install --frozen-lockfile && bun run typecheck`                                              | The checkout can be worked in. Needs the network the first time                                                                                         |
+| Checks    | `bun run verify`                                                                                  | Types, lint, format, unused code, duplicates                                                                                                            |
+| Tests     | `bun run test`, or `bun test <file>` while working                                                | Behavior with stand-ins for Tilt, Docker and k3d, in a throwaway account                                                                                |
+| Trial     | `bun run build:trial`, then `bun <checkout>/.trial/cli.js <command>` in a project folder          | The real CLI with real Tilt, Docker and k3d. Its records live in `.trial/account`                                                                       |
 | Rehearsal | `bun run test:allocation`, see [scripts/allocation-rehearsal.md](scripts/allocation-rehearsal.md) | Crashes, cleanup and old versions with real Docker, Tilt and k3d. Against a trial build, or in a disposable account; `e2e-example.yml` runs it on Linux |
 
 `bun run test` runs four files at a time and takes about two minutes. Plain
@@ -57,13 +57,13 @@ k3d and kubectl; `mise install` has all but Docker.
 A change here needs an approved plan, a matching specialist review and a
 rehearsal.
 
-| Path | Holds |
-| --- | --- |
-| `src/core/lease_store.ts`, `slot_store.ts`, `lease_types.ts`, `slot_types.ts` | The store's format, shared by every silo version on a computer |
-| `src/backends/`, `src/commands/down.ts` | What silo deletes |
-| `src/core/owned_command.ts`, `process_identity.ts`, `src/commands/run_supervision.ts` | Which processes silo signals |
-| `src/cli.ts`, `src/core/config.ts`, `src/core/env.ts` | Public commands, exit codes, JSON, `silo.toml` and the env file |
-| `.github/workflows/release.yml`, `src/core/janitor_release.ts` | What gets published |
+| Path                                                                                  | Holds                                                           |
+| ------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `src/core/lease_store.ts`, `slot_store.ts`, `lease_types.ts`, `slot_types.ts`         | The store's format, shared by every silo version on a computer  |
+| `src/backends/`, `src/commands/down.ts`                                               | What silo deletes                                               |
+| `src/core/owned_command.ts`, `process_identity.ts`, `src/commands/run_supervision.ts` | Which processes silo signals                                    |
+| `src/cli.ts`, `src/core/config.ts`, `src/core/env.ts`                                 | Public commands, exit codes, JSON, `silo.toml` and the env file |
+| `.github/workflows/release.yml`, `src/core/janitor_release.ts`                        | What gets published                                             |
 
 Review against the rule for cleanup in VISION.md. The threat model at the top
 of SPEC.md trusts local users, config, hooks and tools: a finding that needs a

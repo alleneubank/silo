@@ -23,7 +23,7 @@ instead; see [AGENTS.md](AGENTS.md).
 
 silo is built with the Bun in `mise.toml` and runs on the Bun its users have.
 `engines.bun` in `package.json` names the oldest one; the tests run on both.
-Never name a script `lint`, `check` or `fmt`: `bun lint` then runs the script,
+The commit hook only checks; `bun fmt` formats everything. Never name a script `lint`, `check` or `fmt`: `bun lint` then runs the script,
 which starts itself again without end on an older Bun.
 
 The portable allocation rehearsal requires a disposable native account or

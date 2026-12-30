@@ -1,13 +1,15 @@
+# These hooks only check. A hook that rewrites files can lose the changes of a file that is staged in part.
 pre-commit:
   parallel: true
   commands:
     typecheck:
-      glob: "*.ts"
+      glob: '*.ts'
       run: bun run typecheck
     lint:
-      glob: "*.ts"
-      run: bun lint --quiet --staged --fix src scripts example
-      stage_fixed: true
+      glob: '*.ts'
+      run: bun lint --quiet --staged src scripts example
+    format:
+      run: bun fmt --check --staged
 
 pre-push:
   commands:
