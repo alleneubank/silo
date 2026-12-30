@@ -539,7 +539,7 @@ const isolation = async (): Promise<void> => {
     const given = await generated(upgraded, old), { ports } = await state(upgraded);
     if (before === "stopped") for (const args of [["ci", "--timeout=60s"], ["down"]]) await silo(upgraded, args, old);
     const proc = running ? start(upgraded, given, old.cli) : undefined;
-    if (running) await until("1.4 runs Tilt", () => runningLaunch(upgraded, "tilt-up") !== undefined);
+    if (running) await until("Tilt of 1.4 answers", async () => await body(ports.TILT_PORT!) !== null);
     appendFileSync(path.join(upgraded, "silo.toml"), "# only text\n");
     await silo(upgraded, ["env"]);
     const now = await state(upgraded);
