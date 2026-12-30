@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ProjectOperation, digest, processAbsent } from "./lease_store";
+import { ProjectOperation, digest, openDatabase, processAbsent } from "./lease_store";
 import { SlotQueue } from "./slot_store";
 import { prepareFileTarget } from "./file_target";
 import { ENV_FILE_MARK, markKubeconfig } from "./generated_file";
@@ -24,6 +24,49 @@ beforeEach(() => {
   legacyInputs = { accountHome: path.join(base, "account"), home: path.join(base, "home"), registryDir: undefined };
 });
 afterEach(() => rmSync(base, { recursive: true }));
+
+test("a read rolls back what a crashed writer left half written, and writes nothing itself", () => {
+  openDatabase(storePath, false).close();
+  const writer = new Database(storePath);
+  const fill = (table: string) => { for (let row = 0; row < 500; row++) writer.query(`INSERT INTO ${table} VALUES (?)`).run("x".repeat(2000)); };
+  writer.exec("CREATE TABLE committed (value); BEGIN");
+  fill("committed");
+  // A tiny cache makes SQLite write to the store before the commit.
+  writer.exec("COMMIT; PRAGMA cache_size = 1; PRAGMA cache_spill = 1; BEGIN; UPDATE committed SET value = value || 'y'; CREATE TABLE unfinished (value)");
+  fill("unfinished");
+  const crashed = path.join(base, "crashed.sqlite");
+  copyFileSync(storePath, crashed);
+  copyFileSync(`${storePath}-journal`, `${crashed}-journal`);
+  writer.exec("ROLLBACK");
+  writer.close();
+  expect(readFileSync(`${crashed}-journal`)[0], "SQLite sees a journal to roll back").not.toBe(0);
+
+  const db = openDatabase(crashed, true);
+  expect(db.query("SELECT count(*) AS rows, max(length(value)) AS longest FROM committed").get()).toEqual({ rows: 500, longest: 2000 });
+  expect(db.query("SELECT name FROM sqlite_master WHERE name = 'unfinished'").get()).toBeNull();
+  expect(() => db.exec("DELETE FROM committed")).toThrow("readonly");
+  db.close();
+  expect(existsSync(`${crashed}-journal`)).toBe(false);
+});
+
+test("a store without content yet counts as no store, and a foreign one is refused", async () => {
+  const root = project("dev");
+  const missing = "00000000-0000-4000-8000-000000000000";
+  mkdirSync(path.dirname(storePath));
+  writeFileSync(storePath, "");
+  expect(ProjectOperation.inspect(root, storePath)).toBeNull();
+  expect(ProjectOperation.listAllocated(storePath)).toEqual([]);
+  expect(ProjectOperation.pruneIdle(storePath)).toEqual([]);
+  expect(SlotQueue.inspect(storePath)).toEqual([]);
+  expect(await ProjectOperation.openExisting(root, { storePath, legacyInputs })).toBeNull();
+  expect(() => ProjectOperation.openMissing(missing, storePath)).toThrow("No allocated project lease");
+  expect(readFileSync(storePath, "utf8")).toBe("");
+
+  const foreign = new Database(storePath);
+  foreign.exec("CREATE TABLE theirs (value); DROP TABLE theirs");
+  foreign.close();
+  expect(() => ProjectOperation.inspect(root, storePath)).toThrow("LEASE_STORE_UNAVAILABLE");
+});
 
 const project = (name: string): string => {
   const root = path.join(base, name);

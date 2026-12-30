@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { storeAsRelease14 } from "../core/fixtures/release_1_4";
-import { ProjectOperation } from "../core/lease_store";
 import { addObject } from "./fixtures/docker";
 import { installStandIns } from "./fixtures/stand_ins";
 import { createWorld } from "./fixtures/world";
@@ -91,7 +90,7 @@ test("a crash in the store is repaired whatever the shell holds", async () => {
   db.exec("ROLLBACK");
   db.close();
   for (const suffix of ["", "-journal"]) cpSync(crashed + suffix, storePath + suffix);
-  expect(() => ProjectOperation.inspect(root, storePath)).toThrow();
+  expect(readFileSync(`${storePath}-journal`)[0], "SQLite sees a journal to roll back").not.toBe(0);
   env.TILT_PORT = LEFTOVERS.TILT_PORT;
   expect((await ok(root, "down", "--clean")).project).toBeNull();
 }, 60_000);

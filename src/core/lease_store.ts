@@ -175,11 +175,15 @@ const rootIdentity = (root: string): RootIdentity => {
 /** The column held disk and folder numbers up to silo 1.4, which refuses a project stored like this. */
 const pathIdentity = (rootDigest: string): string => `path:${rootDigest}`;
 
+/** The file has no content: its creator has not committed the schema, or was killed before it did. */
+class StoreNotCreatedError extends Error {}
+
 const databaseVersion = (db: Database, create: boolean): number => {
   const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
   const application = db.query<{ application_id: number }, []>("PRAGMA application_id").get()!.application_id;
   const known = version === FORMAT_WITH_SLOTS || version === FORMAT_WITHOUT_SLOTS;
   if (version !== 0 && (!known || application !== APPLICATION_ID)) throw new Error("Unrecognized lease-store schema or application");
+  if (!create && db.query<{ page_count: number }, []>("PRAGMA page_count").get()!.page_count === 0) throw new StoreNotCreatedError("The lease store has no content yet");
   if (version === 0 && (!create || application !== 0 || db.query<{ count: number }, []>("SELECT count(*) AS count FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").get()!.count !== 0)) throw new Error("Unrecognized database at lease-store path");
   return version;
 };
@@ -215,14 +219,16 @@ export const openDatabase = (storePath: string, readonly: boolean, create = !rea
       if (create) mkdirSync(path.dirname(storePath), { recursive: true });
       if (existsSync(storePath)) fileIdentity(storePath);
     }
-    const db = new Database(storePath, { readonly, create, strict: true });
+    // A reader may have to roll back a crashed writer's journal, which SQLite
+    // refuses on a read-only connection. query_only still refuses its writes.
+    const db = new Database(storePath, { readwrite: true, create, strict: true });
     connection = db;
-    db.exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs};`);
-    const initialVersion = databaseVersion(db, create);
+    db.exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA synchronous = FULL; PRAGMA query_only = ${readonly ? "ON" : "OFF"};`);
+    // One transaction, so that a store another process is creating reads as absent or complete.
+    const initialVersion = db.transaction(() => databaseVersion(db, create))();
     if (!readonly) {
       const mode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode;
       if (mode?.toLowerCase() !== "delete") db.exec("PRAGMA journal_mode = DELETE;");
-      db.exec("PRAGMA synchronous = FULL;");
       if (initialVersion === 0 || (withSlots && initialVersion !== FORMAT_WITH_SLOTS)) {
         db.transaction(() => {
           const version = databaseVersion(db, create);
@@ -240,6 +246,17 @@ export const openDatabase = (storePath: string, readonly: boolean, create = !rea
   } catch (cause) {
     connection?.close();
     throw new SiloError(`LEASE_STORE_UNAVAILABLE: cannot open ${storePath}; allocation refused`, "LEASE_STORE_UNAVAILABLE", { cause });
+  }
+};
+
+/** Null when there is no store yet, also while another process is creating it. */
+export const openStoreIfCreated = (storePath: string, readonly: boolean): Database | null => {
+  if (fileMissing(storePath)) return null;
+  try {
+    return openDatabase(storePath, readonly, false);
+  } catch (error) {
+    if (error instanceof SiloError && error.cause instanceof StoreNotCreatedError) return null;
+    throw error;
   }
 };
 
@@ -424,8 +441,8 @@ export class ProjectOperation {
     OperationInterrupts.current()?.throwIfAborted();
     const identity = rootIdentity(root);
     const storePath = options.storePath ?? accountStorePath();
-    if (existingOnly && !existsSync(storePath)) return null;
-    const db = openDatabase(storePath, false, !existingOnly);
+    const db = existingOnly ? openStoreIfCreated(storePath, false) : openDatabase(storePath, false);
+    if (!db) return null;
     const token = randomUUID();
     try {
       const project = db.transaction((): ProjectRow | null => {
@@ -460,8 +477,8 @@ export class ProjectOperation {
 
   /** Lists allocated records by stored identity, even when their roots cannot be opened. */
   static listAllocated(storePath = accountStorePath()): AllocatedProjectReference[] {
-    if (fileMissing(storePath)) return [];
-    const db = openDatabase(storePath, true);
+    const db = openStoreIfCreated(storePath, true);
+    if (!db) return [];
     try {
       return withStoreBusy(storePath, () => db.query<AllocatedProjectReference, []>(
         "SELECT id AS projectId, root, generation FROM projects WHERE retired = 0 AND generation > 0 ORDER BY root, id",
@@ -472,8 +489,8 @@ export class ProjectOperation {
   /** Opens a project whose folder is gone, to clean it up. */
   static openMissing(projectId: string, storePath = accountStorePath()): ProjectOperation {
     const notFound = () => new SiloError(`No allocated project lease for ID ${projectId}.`, "LEASE_NOT_FOUND");
-    if (fileMissing(storePath)) throw notFound();
-    const db = openDatabase(storePath, false, false);
+    const db = openStoreIfCreated(storePath, false);
+    if (!db) throw notFound();
     const token = randomUUID();
     try {
       const project = withStoreBusy(storePath, () => db.transaction(() => {
@@ -493,8 +510,8 @@ export class ProjectOperation {
 
   /** Deletes records that reserve nothing: those that silo 1.4 retired, and those never allocated whose folder is gone. */
   static pruneIdle(storePath = accountStorePath()): ProjectReference[] {
-    if (fileMissing(storePath)) return [];
-    const db = openDatabase(storePath, false, false);
+    const db = openStoreIfCreated(storePath, false);
+    if (!db) return [];
     try {
       return withStoreBusy(storePath, () => db.transaction(() => {
         const idle = db.query<ProjectRow & { retired: number }, []>("SELECT * FROM projects WHERE retired = 1 OR generation = 0 ORDER BY root, id").all()
@@ -506,8 +523,8 @@ export class ProjectOperation {
   }
 
   static inspect(root: string, storePath = accountStorePath()): ProjectInspection | null {
-    if (!existsSync(storePath)) return null;
-    const db = openDatabase(storePath, true);
+    const db = openStoreIfCreated(storePath, true);
+    if (!db) return null;
     try {
       return withStoreBusy(storePath, () => db.transaction((): ProjectInspection | null => {
         const project = lookupProject(db, rootIdentity(root));

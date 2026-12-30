@@ -167,6 +167,13 @@ const start = (directory: string, name: string, client = cli, env = baseEnv): Bu
   return proc;
 };
 /** Reads the store itself, because a silo command would take longer than the stage it waits for. */
+/** For changes no command makes. Waits, because a running silo may write at the same time. */
+const writableStore = (): Database => {
+  const db = new Database(store);
+  db.exec("PRAGMA busy_timeout = 5000");
+  return db;
+};
+
 const runningLaunch = (directory: string, kind: string): z.infer<typeof LaunchSchema> | undefined => {
   if (!existsSync(store)) return undefined;
   const db = new Database(store, { readonly: true });
@@ -368,7 +375,7 @@ const gone = async (): Promise<void> => {
     rmSync(directory, { recursive: true });
     if (way === "release") await silo(root, ["release", projectId]);
     else {
-      const db = new Database(store);
+      const db = writableStore();
       try { db.query("INSERT INTO projects (id, root, digest, physical_root, retired) SELECT ?, root, digest, physical_root, 1 FROM projects WHERE root = ?").run(`retired-${run}`, live); }
       finally { db.close(); }
       const pruned = (await silo(root, ["prune"])).pruned!.map(project => project.projectId);
@@ -384,7 +391,7 @@ const gone = async (): Promise<void> => {
 
 /** Points a project at another engine in the store, because the real one cannot be switched off here. */
 const recordEngine = (projectId: string, field: "endpoint" | "id", value: string): void => {
-  const db = new Database(store);
+  const db = writableStore();
   try { db.query("UPDATE allocations SET snapshot = json_set(snapshot, ?, ?) WHERE project_id = ?").run(`$.engine.${field}`, value, projectId); }
   finally { db.close(); }
 };
@@ -433,7 +440,7 @@ const release14 = async (): Promise<void> => {
     await until("1.4 runs Tilt and Compose", async () => runningLaunch(handed, "tilt-up") !== undefined && await composeRuns("handed"), 180_000);
     const launch = runningLaunch(handed, "tilt-up")!;
     if (both) { process.kill(launch.supervisorPid!, "SIGKILL"); proc.kill("SIGKILL"); }
-    const db = new Database(store);
+    const db = writableStore();
     try { db.query("UPDATE projects SET physical_root = '99:' || rowid WHERE root = ?").run(handed); } finally { db.close(); }
     const { ports, phase } = await state(handed);
     // Without silo and its supervisor, Tilt may have ended by itself.
@@ -539,7 +546,7 @@ const isolation = async (): Promise<void> => {
     const given = await generated(upgraded, old), { ports } = await state(upgraded);
     if (before === "stopped") for (const args of [["ci", "--timeout=60s"], ["down"]]) await silo(upgraded, args, old);
     const proc = running ? start(upgraded, given, old.cli) : undefined;
-    if (running) await until("1.4 runs Tilt", () => runningLaunch(upgraded, "tilt-up") !== undefined);
+    if (running) await until("Tilt of 1.4 answers", async () => await body(ports.TILT_PORT!) !== null);
     appendFileSync(path.join(upgraded, "silo.toml"), "# only text\n");
     await silo(upgraded, ["env"]);
     const now = await state(upgraded);
