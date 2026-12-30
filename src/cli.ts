@@ -55,8 +55,8 @@ Help:
 
 Command Options:
   up:
-    -f, --force      Apply a changed config to a stopped project
-    -p, --profile    Use named profile (overrides SILO_PROFILE env var)
+    -f, --force      Choose all ports again and drop the profile used last
+    -p, --profile    Use named profile (default: the one used last)
 
   down:
     --delete-cluster   Delete k3d cluster (default: keep for faster iteration)
@@ -64,12 +64,12 @@ Command Options:
     --without-docker   With --clean, when that Docker engine no longer exists
 
   env:
-    -f, --force      Apply a changed config to a stopped project
+    -f, --force      Choose all ports again and drop the profile used last
     -p, --profile    Use named profile for env generation
     --export-ci      Export env vars to $GITHUB_ENV (auto in CI)
 
   ci:
-    -f, --force      Apply a changed config to a stopped project
+    -f, --force      Choose all ports again and drop the profile used last
     -p, --profile    Use named profile for env generation
     --timeout        Passed through to tilt ci --timeout
     --export-ci      Export env vars to $GITHUB_ENV (auto in CI)
@@ -116,8 +116,8 @@ Arguments:
   [name]          Instance name (e.g., main, feature-x, dev)
 
 Options:
-  -f, --force     Apply a changed config to a stopped project
-  -p, --profile   Use named profile (overrides SILO_PROFILE env var)
+  -f, --force     Choose all ports again and drop the profile used last
+  -p, --profile   Use named profile (default: the one used last)
   -c, --config    Path to config file (default: silo.toml)
   -v, --verbose   Show verbose output
   -h, --help      Show help
@@ -189,7 +189,7 @@ Arguments:
   [name]          Instance name (e.g., main, feature-x, dev)
 
 Options:
-  -f, --force     Apply a changed config to a stopped project
+  -f, --force     Choose all ports again and drop the profile used last
   -p, --profile   Use named profile for env generation
   --export-ci     Export env vars to $GITHUB_ENV (auto in CI)
   -c, --config    Path to config file (default: silo.toml)
@@ -206,7 +206,7 @@ Arguments:
   [name]          Instance name (e.g., main, feature-x, dev)
 
 Options:
-  -f, --force     Apply a changed config to a stopped project
+  -f, --force     Choose all ports again and drop the profile used last
   -p, --profile   Use named profile for env generation
   --timeout       Passed through to tilt ci --timeout
   --export-ci     Export env vars to $GITHUB_ENV (auto in CI)
@@ -483,6 +483,10 @@ const main = async (): Promise<void> => {
     // run checks legacy state itself, and only when it would claim ports.
     if (["env", "up", "ci", "down", "status"].includes(command)) {
       await assertNoLegacyState(path.dirname(path.resolve(values.config)));
+    }
+    if (["env", "up", "ci", "down"].includes(command)) {
+      const { dropShellSettings } = await import("./core/shell_settings");
+      dropShellSettings(path.dirname(path.resolve(values.config)));
     }
 
     switch (command) {

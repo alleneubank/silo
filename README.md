@@ -110,6 +110,11 @@ When silo launches child processes (Tilt, hooks, k3d, kubectl), it injects:
 - `SILO_WORKSPACE=<workspace name>`
 - `SILO_ENV_FILE=<absolute path to generated env file>`
 
+`env`, `up`, `ci` and `down` ignore what the shell holds for `COMPOSE_*`,
+`K3D_*`, `SILO_PROFILE` and `TILT_PORT`, and name those variables in a warning.
+Other variables, such as secrets, pass through. `silo run` passes all of them.
+See `silo doc commands`.
+
 ## Process supervision
 
 All mutating tools use durable gated groups under

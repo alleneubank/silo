@@ -37,11 +37,14 @@ changing its configuration or repairing an environment. Discover topics with
 - Never delete the store, a lock or another project's reservation to make an
   allocation succeed. Never delete a conflicting object of somebody else. See
   `silo doc troubleshooting`.
-- `--force` applies a changed config to a project whose `phase` is `reserved` or
-  `stopped`. Run `down` before changing name, profile, ports or output paths. Parallel stacks require separate roots and names.
+- A changed name, profile or config applies when the project's `phase` is
+  `reserved` or `stopped`. Run `down` first otherwise. `--force` chooses all ports
+  again and drops the stored profile. Parallel stacks require separate roots and names.
   Clean before changing a recorded path (including capitalization) or removing
   a generated-file role, such as disabling k3d with a published kubeconfig.
-  Profile selection is `--profile` > `SILO_PROFILE` > stored profile > base.
+  Profile selection is `--profile` > stored profile > base.
+- `env`, `up`, `ci` and `down` ignore `COMPOSE_*`, `K3D_*`, `SILO_PROFILE` and
+  `TILT_PORT` from the shell and name them in a warning. See `silo doc commands`.
 - `LEGACY_STATE` is a host-wide, read-only refusal, including lock-only peers
   with no listener. Read its listing. Before a host's first new allocation,
   announce cutover, upgrade or retire every permitted old silo invocation,

@@ -43,8 +43,10 @@ ports gives a warning and does not hold this back.
 Candidate allocation still uses native TCP/UDP binds and
 therefore excludes connected sockets that would conflict with a service bind.
 
-`--force` applies a changed config only to a project that is `reserved` or
-`stopped`. It cannot take over a running stack. Parallel stacks require separate roots and names.
+A changed config applies by itself to a project that is `reserved` or `stopped`.
+Ports whose setting did not change keep their numbers while they are free; new
+and changed ones choose after them. `--force` chooses all of them again. It
+cannot take over a running stack. Parallel stacks require separate roots and names.
 
 ## Legacy cutover
 

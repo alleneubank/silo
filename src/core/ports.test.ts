@@ -27,8 +27,7 @@ describe("allocatePorts", () => {
     const allocated = await allocatePorts({
       ports: { APP_PORT: "random", API_PORT: "random" },
       order: ["APP_PORT", "API_PORT"],
-      lockfilePorts: undefined,
-      force: false,
+      kept: {},
       space,
       isPortFree: alwaysFree,
     });
@@ -37,20 +36,19 @@ describe("allocatePorts", () => {
     expect(allocated.API_PORT).toBe(FALLBACK_START + 1);
   });
 
-  test("reuses lockfile ports even when config uses random", async () => {
+  test("keeps its ports even when config uses random", async () => {
     const events: PortAllocationEvent[] = [];
     const allocated = await allocatePorts({
       ports: { APP_PORT: "random" },
       order: ["APP_PORT"],
-      lockfilePorts: { APP_PORT: 30000 },
-      force: false,
+      kept: { APP_PORT: 30000 },
       space,
       isPortFree: alwaysFree,
       onEvent: (event) => events.push(event),
     });
 
     expect(allocated.APP_PORT).toBe(30000);
-    expect(events[0]?.source).toBe("lockfile");
+    expect(events[0]?.source).toBe("kept");
     expect(events[0]?.requestedDefault).toBe("random");
   });
 
@@ -64,8 +62,7 @@ describe("allocatePorts", () => {
     const allocated = await allocatePorts({
       ports: { WEB_PORT: 3000 },
       order: ["WEB_PORT"],
-      lockfilePorts: undefined,
-      force: false,
+      kept: {},
       space,
       isPortFree: mockCheck,
       onEvent: (event) => events.push(event),
@@ -75,7 +72,7 @@ describe("allocatePorts", () => {
     expect(events[0]?.source).toBe("fallback");
   });
 
-  test("falls back to the fallback space when lockfile port is occupied", async () => {
+  test("falls back to the fallback space when a kept port is occupied", async () => {
     const occupiedPorts = new Set([30000]);
     const mockCheck = async (port: number): Promise<boolean> =>
       !occupiedPorts.has(port);
@@ -84,8 +81,7 @@ describe("allocatePorts", () => {
     const allocated = await allocatePorts({
       ports: { APP_PORT: "random" },
       order: ["APP_PORT"],
-      lockfilePorts: { APP_PORT: 30000 },
-      force: false,
+      kept: { APP_PORT: 30000 },
       space,
       isPortFree: mockCheck,
       onEvent: (event) => events.push(event),
@@ -107,8 +103,7 @@ describe("allocatePorts", () => {
     const allocated = await allocatePorts({
       ports: { APP_PORT: "random" },
       order: ["APP_PORT"],
-      lockfilePorts: undefined,
-      force: false,
+      kept: {},
       space,
       isPortFree: mockCheck,
     });
@@ -125,8 +120,7 @@ describe("allocatePorts", () => {
     const allocated = await allocatePorts({
       ports: { A: "random", B: "random" },
       order: ["A", "B"],
-      lockfilePorts: undefined,
-      force: false,
+      kept: {},
       space,
       excludedPorts: excluded,
       isPortFree: alwaysFree,
@@ -141,8 +135,7 @@ describe("allocatePorts", () => {
     const allocated = await allocatePorts({
       ports: { WEB_PORT: 3000 },
       order: ["WEB_PORT"],
-      lockfilePorts: undefined,
-      force: false,
+      kept: {},
       space,
       excludedPorts: excluded,
       isPortFree: alwaysFree,
@@ -152,14 +145,13 @@ describe("allocatePorts", () => {
     expect(events[0]?.source).toBe("fallback");
   });
 
-  test("excludedPorts force lockfile ports to the fallback space", async () => {
+  test("excludedPorts force kept ports to the fallback space", async () => {
     const excluded = new Set<number>([30000]);
     const events: PortAllocationEvent[] = [];
     const allocated = await allocatePorts({
       ports: { APP_PORT: "random" },
       order: ["APP_PORT"],
-      lockfilePorts: { APP_PORT: 30000 },
-      force: false,
+      kept: { APP_PORT: 30000 },
       space,
       excludedPorts: excluded,
       isPortFree: alwaysFree,
@@ -167,6 +159,20 @@ describe("allocatePorts", () => {
     });
     expect(allocated.APP_PORT).toBe(FALLBACK_START);
     expect(events[0]?.source).toBe("fallback");
+  });
+
+  test("a new entry listed first cannot take a number that another entry keeps", async () => {
+    const events: PortAllocationEvent[] = [];
+    const allocated = await allocatePorts({
+      ports: { NEW_PORT: 30000, APP_PORT: "random" },
+      order: ["NEW_PORT", "APP_PORT"],
+      kept: { APP_PORT: 30000 },
+      space,
+      isPortFree: alwaysFree,
+      onEvent: (event) => events.push(event),
+    });
+    expect(Object.entries(allocated)).toEqual([["NEW_PORT", FALLBACK_START], ["APP_PORT", 30000]]);
+    expect(events.map(({ source }) => source)).toEqual(["fallback", "kept"]);
   });
 
   test("fallback scan wraps past the last candidate", async () => {
@@ -178,8 +184,7 @@ describe("allocatePorts", () => {
     const allocated = await allocatePorts({
       ports: { A: "random" },
       order: ["A"],
-      lockfilePorts: undefined,
-      force: false,
+      kept: {},
       space,
       excludedPorts: excluded,
       isPortFree: alwaysFree,
@@ -192,7 +197,7 @@ describe("ports outside the kernel ephemeral range", () => {
   test("a declared default inside the ephemeral range is never assigned", async () => {
     const events: PortAllocationEvent[] = [];
     const allocated = await allocatePorts({
-      ports: { WEB_PORT: 50000 }, order: ["WEB_PORT"], lockfilePorts: undefined, force: false,
+      ports: { WEB_PORT: 50000 }, order: ["WEB_PORT"], kept: {},
       space, isPortFree: alwaysFree, onEvent: event => events.push(event),
     });
     expect(allocated.WEB_PORT).toBe(FALLBACK_START);
@@ -211,7 +216,7 @@ describe("ports outside the kernel ephemeral range", () => {
     const ephemeral = kernelEphemeralRange();
     expect(ephemeral.first).toBeLessThanOrEqual(ephemeral.last);
     const allocated = await allocatePorts({
-      ports: { A: "random", B: "random", C: ephemeral.first }, order: ["A", "B", "C"], lockfilePorts: undefined, force: false,
+      ports: { A: "random", B: "random", C: ephemeral.first }, order: ["A", "B", "C"], kept: {},
       space: livePortSpace(),
     });
     for (const port of Object.values(allocated)) expect(insideRange(port, ephemeral)).toBe(false);
@@ -249,8 +254,7 @@ describe("checkPortFree (integration)", () => {
       const allocated = await allocatePorts({
         ports: { TEST_PORT: boundPort },
         order: ["TEST_PORT"],
-        lockfilePorts: undefined,
-        force: false,
+        kept: {},
         space: probeSpace,
         // No isPortFree: the real checkPortFree runs.
         onEvent: (event) => events.push(event),
@@ -280,8 +284,7 @@ describe("checkPortFree (integration)", () => {
       const allocated = await allocatePorts({
         ports: { TEST_PORT: boundPort },
         order: ["TEST_PORT"],
-        lockfilePorts: undefined,
-        force: false,
+        kept: {},
         space: probeSpace,
         onEvent: (event) => events.push(event),
       });
@@ -309,8 +312,7 @@ describe("checkPortFree (integration)", () => {
     const allocated = await allocatePorts({
       ports: { TEST_PORT: freePort },
       order: ["TEST_PORT"],
-      lockfilePorts: undefined,
-      force: false,
+      kept: {},
       space: probeSpace,
       onEvent: (event) => events.push(event),
     });

@@ -213,7 +213,7 @@ const live = async (): Promise<void> => {
   await upB.exited;
   writeFileSync(path.join(b, "Tiltfile"), "fail('a broken Tiltfile')\n");
   await silo(b, ["down"]);
-  await silo(b, ["env", "--profile", "alternative", "--force"]);
+  await silo(b, ["env", "--profile", "alternative"]);
   assert.equal((await state(b)).allocation?.state.profile, "alternative");
   await silo(b, ["down", "--clean"]);
   passed("two stacks run side by side; one dies and is cleaned while the other answers");
@@ -467,6 +467,91 @@ const together = async (): Promise<void> => {
   passed("eight projects of two versions start and clean up at once, six times, beside slots");
 };
 
+/** The same folder gives the same setup, whatever the shell holds and whatever text was edited. */
+const isolation = async (): Promise<void> => {
+  const old = { cli: path.resolve(values.old!) };
+  const generated = async (directory: string, client?: Client): Promise<string> => {
+    await silo(directory, ["env"], client);
+    const { name } = (await state(directory)).allocation!.state;
+    projects.push({ directory, compose: `localnet-${name}` });
+    return name;
+  };
+
+  const shell = project("shell", "compose");
+  appendFileSync(path.join(shell, "Tiltfile"), "local('env > tilt-env')\n");
+  writeFileSync(path.join(shell, "compose.yaml"), readFileSync(path.join(shell, "compose.yaml"), "utf8").replace("services:\n", 'services:\n  extra:\n    image: redis:7-alpine\n    profiles: ["extras"]\n'));
+  const leftovers = { SILO_PROFILE: "alternative", COMPOSE_FILE: "/somebody/compose.yaml", COMPOSE_PROFILES: "extras", COMPOSE_PROJECT_NAME: "somebody", K3D_CLUSTER_NAME: "somebody", TILT_PORT: "1" };
+  const env = { ...baseEnv, ...leftovers, DATABASE_URL: "postgres://passes" };
+  for (const args of [["ci", nameOf("shell"), "--timeout=60s"], ["down", "--clean"]]) {
+    const { code, stderr, result } = await attempt(shell, args, { env });
+    assert.equal(code, 0, stderr);
+    assert(stderr.includes(`Ignored variables from this shell: ${Object.keys(leftovers).sort().join(", ")}.`) && !stderr.includes("somebody"), stderr);
+    if (args[0] !== "ci") continue;
+    assert.equal(result.project?.allocation?.state.profile, undefined);
+    assert.deepEqual((await objects(composeOf("shell"))).filter(name => name.startsWith("container/")), [`container/${composeOf("shell")}-web-1`]);
+    const seen = readFileSync(path.join(shell, "tilt-env"), "utf8").split("\n");
+    assert(seen.includes("DATABASE_URL=postgres://passes") && seen.includes(`COMPOSE_PROJECT_NAME=${composeOf("shell")}`));
+    assert(!seen.some(line => /^(SILO_PROFILE|COMPOSE_FILE|COMPOSE_PROFILES|K3D_CLUSTER_NAME)=/.test(line)));
+  }
+  await assertClean("shell");
+  passed("another project's variables in the shell steer nothing and are named");
+
+  const steady = project("one/steady", "compose"), sibling = project("two/steady", "compose");
+  const name = await generated(steady);
+  assert.notEqual(await generated(sibling), name);
+  await silo(steady, ["ci", "--timeout=60s"]);
+  await docker("exec", `localnet-${name}-web-1`, "sh", "-c", "echo proof > /kept/proof");
+  await silo(steady, ["down", "--clean"]);
+  assert.equal(await generated(steady), name);
+  await silo(steady, ["ci", "--timeout=60s"]);
+  assert.equal(await docker("exec", `localnet-${name}-web-1`, "cat", "/kept/proof"), "proof");
+  await silo(steady, ["down", "--clean"]);
+  await addForeign("container", `their-steady-${run}`, "--label", `com.docker.compose.project=localnet-${name}`);
+  assert.notEqual(await generated(steady), name);
+  for (const directory of [steady, sibling]) await silo(directory, ["down", "--clean"]);
+  await assertForeignUntouched();
+  passed("a generated name and its volume come back, and a name that is taken gives way to the next");
+
+  const edited = project("edited", "k3d"), config = path.join(edited, "silo.toml");
+  await silo(edited, ["ci", nameOf("edited"), "--timeout=120s"]);
+  const before = await state(edited);
+  appendFileSync(config, "# only text\n");
+  await silo(edited, ["env"]);
+  assert.equal((await state(edited)).generation, before.generation);
+  writeFileSync(config, readFileSync(config, "utf8").replace("[ports]\n", `[ports]\nNEW_PORT = ${before.ports.APP_PORT}\n`));
+  const there = await objects(nameOf("edited"));
+  await refused(edited, ["ci", "--timeout=120s"], "ALREADY_RUNNING");
+  assert.deepEqual(await objects(nameOf("edited")), there);
+  await silo(edited, ["down"]);
+  await refused(edited, ["env"], "ALREADY_RUNNING");
+  assert((await objects(nameOf("edited"))).includes(`container/k3d-${composeOf("edited")}-server-0`));
+  await silo(edited, ["down", "--delete-cluster"]);
+  await silo(edited, ["ci", "--timeout=120s"]);
+  const { NEW_PORT, ...others } = (await state(edited)).ports;
+  assert.deepEqual(others, before.ports);
+  assert(NEW_PORT !== undefined && !Object.values(others).includes(NEW_PORT));
+  await silo(edited, ["down", "--delete-cluster", "--clean"]);
+  await assertClean("edited");
+  passed("an edit of text changes nothing; a changed setting waits for the containers and the cluster and keeps the other ports");
+
+  for (const running of [false, true]) {
+    const upgraded = project(`upgraded${running ? "-running" : ""}`, "nothing");
+    const given = await generated(upgraded, old), { ports } = await state(upgraded);
+    const proc = running ? start(upgraded, given, old.cli) : undefined;
+    if (running) await until("1.4 runs Tilt", () => runningLaunch(upgraded, "tilt-up") !== undefined);
+    appendFileSync(path.join(upgraded, "silo.toml"), "# only text\n");
+    await silo(upgraded, ["env"]);
+    const now = await state(upgraded);
+    assert.deepEqual([now.allocation?.state.name, now.ports, now.phase], [given, ports, running ? "running" : "reserved"]);
+    await silo(upgraded, ["down"]);
+    if (proc) { await proc.exited; processes.delete(proc); }
+    await silo(upgraded, ["ci", "--timeout=60s"]);
+    assert.deepEqual((await state(upgraded)).ports, ports);
+    await silo(upgraded, ["down", "--clean"]);
+  }
+  passed("a project of 1.4, stopped or running, keeps its generated name and ports, also after an edit");
+};
+
 /** Silo 0.x keeps its records in JSON files. Every command refuses while one is there. */
 const legacy = async (): Promise<void> => {
   const [legacy09, legacy05] = [path.resolve(values.legacy09!), path.resolve(values.legacy05!)];
@@ -514,6 +599,7 @@ const suites: Record<string, { run: () => Promise<void>; needs: ("old" | "legacy
   live: { run: live, needs: [] }, files: { run: files, needs: [] }, cluster: { run: cluster, needs: [] }, taken: { run: taken, needs: [] },
   crash: { run: crash, needs: [] }, interrupted: { run: interrupted, needs: [] }, gone: { run: gone, needs: [] }, engine: { run: engine, needs: [] },
   release14: { run: release14, needs: ["old"] }, together: { run: together, needs: ["old"] },
+  isolation: { run: isolation, needs: ["old"] },
 };
 const chosen = values.suite === "all" ? Object.keys(suites) : values.suite.split(",");
 for (const name of chosen) assert(suites[name], `Unknown suite ${name}; use ${Object.keys(suites).join(", ")}`);

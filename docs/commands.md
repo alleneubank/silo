@@ -34,11 +34,34 @@ A successful release returns `{schemaVersion: 1, changed: true, released: {...}}
 Each listed or released project has `projectId`, `root` and `generation`.
 Refusals return `schemaVersion`, `code` and `message`.
 
-`env`, `up` and `ci` accept `--profile` and `--force`. Profile resolution is
-flag, `SILO_PROFILE`, stored profile, then base. `--force` reconfigures only a
-project whose state is `reserved` or `stopped`.
-Use separate roots and names for parallel stacks. Omitted names reuse the
-stored name or generate a bounded unique candidate for a new root.
+`env`, `up` and `ci` accept `--profile` and `--force`. The profile is the one
+from the flag, else the one used last, else none.
+
+A changed name, profile or `silo.toml` applies by itself when the project is
+`reserved` or `stopped`; otherwise run `silo down` first, with
+`--delete-cluster` if there is a cluster. Ports whose setting did not change
+keep their numbers while they are free. Comments, the order of entries, other
+profiles and `[slots]` do not count as a change. `--force` chooses all ports
+again and goes back to the base config, unless `--profile` names another.
+
+Without a name, a folder keeps the name it has. A new one gets the folder's name
+and four characters derived from its path, so the same folder gets the same name
+again after `down --clean`, and finds the data in its named volumes. If another
+project has that name, the next one is used. Parallel stacks need separate
+folders and names.
+
+`env`, `up`, `ci` and `down` ignore these variables from the shell, so that
+another project's values cannot change the setup:
+
+- `SILO_PROFILE`: use `--profile`.
+- `TILT_PORT`: name it in `[ports]`.
+- everything that begins with `COMPOSE_` or `K3D_`: set it in the Tiltfile, or
+  in Compose's own `.env` file.
+
+silo sets its own values for them, and a warning names the ones it ignored.
+All other variables reach hooks and Tilt. With `[k3d]`, silo also sets
+`KUBECONFIG`. `DOCKER_HOST` and `DOCKER_CONTEXT` choose the Docker engine.
+`silo run` passes every variable on.
 
 `silo prune --json` returns `schemaVersion: 1`, `changed`, `pruned` (an array of
 `{projectId, root}`) and `failed` (the same with `code` and `message`). It goes

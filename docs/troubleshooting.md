@@ -54,16 +54,22 @@ Host cutover checklist:
    entry and blocks the host again.
 3. Allocate with silo 1.x.
 
-## BUSY / ALREADY_RUNNING / CONFIG_CHANGED
+## BUSY / ALREADY_RUNNING
 
 `BUSY` means another operation owns this root. Wait for that operation; there
 is no timeout-based lock stealing. A repeated matching live `up` reports the
 existing instance and exits successfully. A changed name/profile/config or
 `--force` cannot take it over. Run `down` first, with `--delete-cluster` if there
-is a cluster. Then use `--force` with the changed config, or `--clean` to start
-afresh. Parallel stacks need separate folders and names.
+is a cluster; the next start applies the change. Parallel stacks need separate
+folders and names.
 Clean before dropping a generated file, such as disabling k3d after it wrote a
 kubeconfig, or changing its path or spelling.
+
+## "Ignored variables from this shell"
+
+The shell holds values that would steer Tilt, Compose or k3d, often because
+direnv loaded another checkout's env file. silo did not use them. Unset them to
+stop the warning. If the project needs one of them, see `silo doc commands`.
 
 ## ROOT_CONFLICT or "Project root or digest collision"
 
@@ -150,7 +156,7 @@ success.** With `--json`, read `portCheck` as described in `silo doc commands`.
    that showed the listener. `NAMES` shows whose container it is. If `lsof` shows OrbStack, the port
    belongs to a container or Linux machine; do not stop OrbStack itself.
 3. If it is another program, free the port through its owner, or give the project
-   another port: run `silo down`, change `silo.toml`, start with `--force`.
+   another port: run `silo down`, change `silo.toml`, start again.
 4. Then bring the project back on that port:
    - **The list in step 2 shows a container of the project:** run
      `docker restart <ID>`. In our tests, OrbStack did not publish the port again

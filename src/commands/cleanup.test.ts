@@ -4,11 +4,11 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rm
 import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
-import { privateAccount } from "../core/fixtures/private_account";
 import { storeAsRelease14 } from "../core/fixtures/release_1_4";
 import { ProjectOperation, processAbsent } from "../core/lease_store";
 import { installStandIns } from "./fixtures/stand_ins";
-import { addObject, objects } from "./fixtures/docker";
+import { createWorld } from "./fixtures/world";
+import { addObject } from "./fixtures/docker";
 
 let base: string;
 beforeAll(async () => {
@@ -17,48 +17,7 @@ beforeAll(async () => {
 });
 afterAll(() => { if (base) rmSync(base, { recursive: true }); });
 
-/** An account and an engine of its own for each test, so that prune sees no other test's projects. */
-const world = async (label: string) => {
-  const home = path.join(base, label);
-  const account = path.join(home, "account");
-  mkdirSync(account, { recursive: true });
-  const build = await Bun.build({ entrypoints: [path.resolve(import.meta.dir, "../cli.ts")], target: "bun", outdir: path.join(home, "silo"), plugins: [privateAccount(account)] });
-  if (!build.success) throw new AggregateError(build.logs, "Private CLI build failed");
-  const engine = path.join(home, "engine");
-  const storePath = path.join(account, ".silo/leases.sqlite");
-  const env: Record<string, string | undefined> = { ...process.env, PATH: `${path.join(base, "bin")}:${process.env.PATH}`, HOME: account, SILO_FAKE_DOCKER: engine, DOCKER_HOST: "unix:///private-fixture.sock", CI: "false", GITHUB_ACTIONS: "false" };
-  const command = [process.execPath, path.join(home, "silo/cli.js")];
-  const project = (name: string, { k3d = false, extra = "" } = {}) => {
-    const root = path.join(home, name);
-    mkdirSync(root);
-    writeFileSync(path.join(root, "silo.toml"), `version = 1\n${extra}${k3d ? "[k3d]\nenabled = true\n" : ""}[ports]\nTILT_PORT = "random"\n`);
-    writeFileSync(path.join(root, "quick-ci"), "");
-    writeFileSync(path.join(root, "planned-container"), JSON.stringify({ name: `localnet-${name}-web-1`, compose: `localnet-${name}` }));
-    return root;
-  };
-  const silo = async (root: string, ...args: string[]) => {
-    const proc = Bun.spawn([...command, ...args, "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 40_000 });
-    const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    return { exitCode, result: JSON.parse(stdout), stderr };
-  };
-  const ok = async (root: string, ...args: string[]) => {
-    const outcome = await silo(root, ...args);
-    expect(outcome.exitCode, JSON.stringify(outcome)).toBe(0);
-    return outcome.result;
-  };
-  /** Starts silo in the background and waits until a stand-in reports that it is busy. */
-  const busy = async (root: string, ...args: string[]) => {
-    const proc = Bun.spawn([...command, ...args], { cwd: root, env, detached: true, stdout: "ignore", stderr: "pipe" });
-    const deadline = Date.now() + 20_000;
-    while (!existsSync(path.join(root, "ready"))) {
-      if (proc.exitCode !== null || Date.now() > deadline) throw new Error(`silo ended early: ${await new Response(proc.stderr).text()}`);
-      await Bun.sleep(20);
-    }
-    return proc;
-  };
-  const names = () => objects(engine).map(({ kind, name }) => `${kind}/${name}`).sort();
-  return { home, engine, storePath, env, project, silo, ok, busy, names };
-};
+const world = (label: string) => createWorld(base, label);
 
 const FOREIGN = ["container/k3d-localnet-dev2-server-0", "container/localnet-dev2-web-1", "network/localnet-dev2_default", "volume/localnet-dev_data", "volume/peer"];
 const addForeign = (engine: string) => {

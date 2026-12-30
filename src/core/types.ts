@@ -1,7 +1,6 @@
 import type { BRAND } from "zod";
 import type { z } from "zod";
 import type { InstanceStateSchema } from "./lease_types";
-import type { LockfileSchema } from "./lockfile";
 import type { SlotConfig } from "./slot_types";
 
 export type PortConfigValue = number | "random";
@@ -45,7 +44,7 @@ export interface LifecycleHooks {
   "post-up"?: string[];
 }
 
-export interface ProfileAppendConfig {
+interface ProfileAppendConfig {
   hooks?: Partial<LifecycleHooks>;
   k3d?: {
     args?: string[];
@@ -105,7 +104,6 @@ export interface InstanceIdentity {
 }
 
 export type InstanceState = z.infer<typeof InstanceStateSchema>;
-export type Lockfile = z.infer<typeof LockfileSchema>;
 
 export type IdentityVars = Record<string, string> & {
   name: string;

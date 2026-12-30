@@ -13,8 +13,8 @@ one project, on the same computer.
 > hermetic, isolated configuration for projects (2026-12-29)
 
 The same folder and the same `silo.toml` give the same setup, whatever shell
-starts it. Only port numbers may differ. Variables that steer silo, Compose or
-k3d come from silo; other variables, such as secrets, pass through.
+starts it. Only port numbers may differ. Variables that steer silo, Tilt's
+port, Compose or k3d come from silo; other variables, such as secrets, pass through.
 
 ## The rule for cleanup
 
