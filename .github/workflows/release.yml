@@ -29,9 +29,6 @@ jobs:
       - name: Setup Node for npm publish
         uses: actions/setup-node@v4
         with:
-          # Trusted publishing needs npm >= 11.5.1, and current npm majors set
-          # their own Node floor (npm 12 wants ^24.15.0). Track the Node 24 line
-          # rather than pinning a patch that npm@latest will outgrow.
           node-version: '24'
           # No registry-url on purpose. It writes an .npmrc pinning
           # _authToken=${NODE_AUTH_TOKEN}, and with OIDC there is no token, so
@@ -40,10 +37,7 @@ jobs:
           # it again. registry.npmjs.org is the default anyway, and the OIDC
           # exchange does not read .npmrc.
 
-      # npm 11, not npm@latest: 11.5.1+ does trusted publishing, and npm 12
-      # changed `npm info --json` to emit an array where 11 emits an object.
-      # changesets reads `.versions` off that object, so under npm 12 it reads
-      # every published package as unpublished and republishes on every run.
+      # Trusted publishing needs npm 11.5.1 or later.
       - name: Use an npm that supports trusted publishing
         run: npm install -g npm@11
 
@@ -59,18 +53,15 @@ jobs:
       - name: Build
         run: bun run build
 
+      # No npm token: npm authenticates this workflow through OIDC against the
+      # trusted publisher configured on the package (alleneubank/silo,
+      # release.yml). Provenance is attached because this repository is public;
+      # npm rejects attestations from private ones (E422).
       - name: Create Release Pull Request or Publish
         id: changesets
-        uses: changesets/action@v1
+        uses: changesets/action@v2
         with:
-          version: bun run version
-          publish: npx changeset publish
-          title: 'chore: release'
-          commit: 'chore: release'
-        env:
-          # No npm token: the registry authenticates this workflow through OIDC
-          # against the trusted publisher configured on the package
-          # (alleneubank/silo, release.yml). Provenance is attached because the
-          # GitHub source repo is public; npm rejects attestations from private
-          # source repos (E422).
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          version-script: bun run version
+          publish-script: npx changeset publish
+          pr-title: 'chore: release'
+          commit-message: 'chore: release'
