@@ -314,7 +314,8 @@ const readAllocation = (db: Database, project: ProjectRow): AllocationRecord | n
   if (!storedByRelease14(project)) return { allocation: AllocationSchema.parse(snapshot), problem: row.problem };
   const launches = db.query<JsonRow, typeof key>("SELECT receipt FROM launches WHERE project_id = ? AND generation = ?").all(...key).map((launch): unknown => JSON.parse(launch.receipt));
   const liveResources = db.query("SELECT 1 FROM resources WHERE project_id = ? AND generation = ? AND deleted = 0 LIMIT 1").get(...key) !== null;
-  return { allocation: allocationOfRelease14(snapshot, { phase: row.phase, launches, liveResources }), problem: row.problem };
+  const abandoned = project.operation_token !== null && operationAvailable(project);
+  return { allocation: allocationOfRelease14(snapshot, { phase: row.phase, launches, liveResources, abandoned }), problem: row.problem };
 };
 
 /** A folder nobody may look at is not known to be gone. */
@@ -534,10 +535,9 @@ export class ProjectOperation {
         const records = (table: "files" | "completions"): JsonRow[] => db.query<JsonRow, typeof params>(`SELECT receipt FROM ${table} WHERE project_id = ? AND generation = ?`).all(...params);
         const launches = readLaunches(db, project);
         const completions = records("completions").map(r => ExecutorCompletionSchema.parse(JSON.parse(r.receipt)));
-        const operationAbandoned = project.operation_pid !== null && processAbsent(project.operation_pid);
         return {
           schemaVersion: 1 as const, projectId: project.id, root: project.root, generation: project.generation,
-          phase: record ? lifecyclePhase({ lifecycle: record.allocation.lifecycle, operationAbandoned,
+          phase: record ? lifecyclePhase({ lifecycle: record.allocation.lifecycle,
             launches: launches.map(launch => launchState(launch, completions.find(c => c.launchId === launch.id) ?? null)) }) : "unallocated",
           problem: record?.problem ?? null,
           operation: project.operation_token ? { token: project.operation_token, pid: project.operation_pid, startedAt: project.operation_started } : null,
@@ -666,7 +666,7 @@ export class ProjectOperation {
   /** Works out the state afresh; it looks at the recorded processes, so ask once and keep the answer. */
   phase(): LifecyclePhase {
     return lifecyclePhase({
-      lifecycle: this.current()!.allocation.lifecycle, operationAbandoned: false,
+      lifecycle: this.current()!.allocation.lifecycle,
       launches: this.launches().map(launch => launchState(launch, this.executorCompletion(launch.id))),
     });
   }

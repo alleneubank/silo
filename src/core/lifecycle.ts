@@ -4,11 +4,11 @@ import type { Lifecycle, LifecyclePhase } from "./lease_types";
 export type LaunchState = "live" | "unknown" | "unrecorded-end" | "ended";
 
 /** The one place that works out a project's state. It asks neither Docker nor the store. */
-export const lifecyclePhase = ({ lifecycle: { start, cleanup }, launches, operationAbandoned }: {
-  lifecycle: Lifecycle; launches: readonly LaunchState[]; operationAbandoned: boolean;
+export const lifecyclePhase = ({ lifecycle: { start, cleanup }, launches }: {
+  lifecycle: Lifecycle; launches: readonly LaunchState[];
 }): LifecyclePhase => {
   if (launches.includes("live")) return "running";
-  if (launches.some(state => state !== "ended") || operationAbandoned) return "cleanup-required";
+  if (launches.some(state => state !== "ended")) return "cleanup-required";
   if (cleanup?.ended === false || start?.ended === false) return "cleanup-required";
   if (start) return "retained";
   return cleanup ? "stopped" : "reserved";

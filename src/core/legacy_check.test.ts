@@ -88,6 +88,12 @@ describe("host-wide read-only legacy refusal", () => {
     } finally { chmodSync(locked, 0o755); }
   });
 
+  test.skipIf(process.getuid?.() === 0)("an unreadable project folder is named", async () => {
+    chmodSync(root, 0o000);
+    try { await expect(findLegacyState(root, inputs)).rejects.toThrow(root); }
+    finally { chmodSync(root, 0o755); }
+  });
+
   test("a failed directory query refuses instead of proving the account clean", async () => {
     writeFileSync(inputs.registryDir, "not a directory");
     await expect(findLegacyState(root, inputs)).rejects.toThrow(/Cannot check for records of silo 0\.x.*ENOTDIR/);

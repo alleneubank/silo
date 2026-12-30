@@ -37,7 +37,10 @@ export const up = async (name: string | undefined, options: {
   executorEntrypoint?: string; onPortCheck?: (check: PortCheck) => void;
 }): Promise<boolean> => {
   const started = await withAllocation(name, options, async (owner, allocation): Promise<Started | null> => {
-    const existing = owner.phase() === "running" ? owner.launches().find(launch => launch.phase === "running" && launch.kind === "tilt-up") : undefined;
+    const { start, cleanup } = allocation.lifecycle;
+    // Tilt can outlive a start or a cleanup that was killed; that is not a running stack.
+    const settled = start?.ended === true && cleanup?.ended !== false;
+    const existing = settled && owner.phase() === "running" ? owner.launches().find(launch => launch.phase === "running" && launch.kind === "tilt-up") : undefined;
     if (existing) {
       writeEnvAndLockfile(owner);
       if (allocation.state.k3dClusterCreated) await writeKubeconfig(owner);

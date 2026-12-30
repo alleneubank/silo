@@ -223,7 +223,7 @@ for (const stage of ["setup", "final-status"] as const) {
       expect(statusExit).toBe(0);
       const result = JSON.parse(statusOutput);
       expect(result.operationOwnerAbsent).toBe(stage === "setup");
-      expect(result.cleanupRequired).toBe(stage === "setup");
+      expect(result.cleanupRequired).toBe(false);
       if (stage === "final-status") expect(result.project.operation).toBe(null);
       const retry = Bun.spawn([...command, "ci", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
       const [retryExit, retryOutput, retryErrors] = await Promise.all([retry.exited, new Response(retry.stdout).text(), new Response(retry.stderr).text()]);

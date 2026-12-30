@@ -478,8 +478,8 @@ matching durable completion), `terminated` (ended without a known result), and
 Completion provenance matches project, generation, launch, leader and group.
 Status refuses a mismatched fact with `COMPLETION_PROVENANCE_MISMATCH`.
 `groupsAbsent` is a fresh observation. `operationOwnerAbsent` requires ESRCH for
-the recorded operation PID. `cleanupRequired` is true for the phase
-`cleanup-required` and for an absent operation owner. No observation changes
+the recorded operation PID; the next command takes over, so it does not ask for
+cleanup. `cleanupRequired` is true for the phase `cleanup-required`. No observation changes
 rows, claims or files. Checks: `src/commands/status.test.ts` and
 `src/commands/ci.test.ts`. At the 1024-launch limit, launches that ended are
 compacted with their completion facts.
