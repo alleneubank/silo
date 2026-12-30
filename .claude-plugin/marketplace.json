@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Isolated local development environments for Tilt and k3d projects",
-    "version": "2.0.1"
+    "version": "2.0.2"
   },
   "plugins": [
     {
       "name": "silo",
       "source": "./.claude-plugin/silo",
       "description": "CLI skill for managing isolated local development environments",
-      "version": "2.0.1",
+      "version": "2.0.2",
       "keywords": [
         "cli",
         "dev-environment",
