@@ -132,7 +132,11 @@ const objects = async (text: string): Promise<string[]> => {
 };
 
 const foreign: { kind: string; id: string; inspected: string }[] = [];
-const inspectForeign = async (kind: string, id: string): Promise<string> => docker(kind, "inspect", id);
+const InspectedSchema = z.array(z.object({ Mounts: z.array(z.object({ Destination: z.string() }).passthrough()).optional() }).passthrough());
+/** Docker lists a container's mounts in any order. */
+const inspectForeign = async (kind: string, id: string): Promise<string> => JSON.stringify(
+  InspectedSchema.parse(JSON.parse(await docker(kind, "inspect", id))).map(({ Mounts, ...rest }) =>
+    ({ ...rest, Mounts: Mounts?.sort((a, b) => a.Destination.localeCompare(b.Destination)) })), null, 2);
 const addForeign = async (kind: "container" | "network" | "volume", name: string, ...options: string[]): Promise<void> => {
   const id = kind === "container" ? await docker("container", "create", "--name", name, ...options, "redis:7-alpine") : await docker(kind, "create", ...options, name);
   foreign.push({ kind, id, inspected: await inspectForeign(kind, id) });
