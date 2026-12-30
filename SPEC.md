@@ -88,7 +88,8 @@ silo 1.4 cases, and `src/commands/ci.test.ts`, silo 1.4 cases.
 
 A project-wide operation token fences every env/up/ci/down operation, hooks,
 backend commands and deferred callbacks. Live or uncertain operation owners
-return `BUSY`; only process absence (`ESRCH`) permits recovery. Every mutation
+return `BUSY`; only process absence (`ESRCH`) lets the next command, of any
+kind, take over. Every mutation
 requires project ID, generation and operation token. No TTL or force takeover
 exists. Separate roots/names are required for parallel stacks.
 

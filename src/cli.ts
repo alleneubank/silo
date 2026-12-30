@@ -169,7 +169,9 @@ Options:
   release: `silo release <id> [--without-docker] [--json]
 
 Clean up one project whose folder is gone, as silo prune does for all. Find the
-ID with silo status --list. If the folder exists, run silo down there instead.
+ID with silo status --list. If the folder exists, run silo down there instead. A
+folder on a disk that is not connected counts as gone: connect the disk first to
+keep the project's ports and names.
 
 Options:
   --without-docker   When that Docker engine no longer exists: drop the files and

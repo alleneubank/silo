@@ -273,6 +273,32 @@ test("an engine that changes during a cleanup keeps the record", async () => {
   expect(names()).toEqual([]);
 }, 60_000);
 
+test("env takes over from a command that was killed", async () => {
+  const { home, project, ok, storePath } = await world("killed-env");
+  const root = project("dev");
+  const code = `const { ProjectOperation } = await import(${JSON.stringify(path.join(import.meta.dir, "../core/lease_store.ts"))});
+    await ProjectOperation.open(${JSON.stringify(root)}, ${JSON.stringify({ storePath, legacyInputs: { accountHome: home, home } })}); process.kill(process.pid, "SIGKILL");`;
+  await Bun.spawn([process.execPath, "-e", code], { stdout: "ignore", stderr: "inherit" }).exited;
+  expect(ProjectOperation.inspect(root, storePath)!.operation).not.toBeNull();
+  expect((await ok(root, "env", "dev")).project).toMatchObject({ phase: "reserved", operation: null });
+}, 60_000);
+
+test("a hook's output appears while the hook runs", async () => {
+  const { project, ok, command, env } = await world("hook-output");
+  const root = project("dev");
+  const config = path.join(root, "silo.toml");
+  writeFileSync(config, `${readFileSync(config, "utf8")}\n[hooks]\npre-up = ["echo seeding; while [ ! -e go ]; do sleep 0.05; done"]\n`);
+  const proc = Bun.spawn([...command, "ci", "dev"], { cwd: root, env, stdout: "ignore", stderr: "pipe", timeout: 15_000 });
+  let seen = "";
+  for await (const chunk of proc.stderr) {
+    seen += Buffer.from(chunk).toString();
+    if (seen.includes("seeding")) writeFileSync(path.join(root, "go"), "");
+  }
+  expect(await proc.exited, seen).toBe(0);
+  expect(seen).toContain("seeding");
+  await ok(root, "down", "--clean");
+}, 30_000);
+
 test("a start after a crash of a running project asks for down first", async () => {
   const { project, ok, silo, busy, storePath } = await world("crashed-up");
   const root = project("dev");

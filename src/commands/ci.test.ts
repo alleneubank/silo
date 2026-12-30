@@ -179,7 +179,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
       const retry = Bun.spawn([...command, "ci", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 15_000 });
       const [retryExit, retryOutput, retryErrors] = await Promise.all([retry.exited, new Response(retry.stdout).text(), new Response(retry.stderr).text()]);
       expect(retryExit, `Retry exited ${retryExit}\nstdout: ${retryOutput}\nstderr: ${retryErrors}`).toBe(1);
-      expect(JSON.parse(retryOutput)).toMatchObject({ code: "BUSY" });
+      expect(JSON.parse(retryOutput)).toMatchObject({ code: "CLEANUP_REQUIRED" });
       const recover = Bun.spawn([...command, "down", "--clean", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
       const [recoverExit, recoverOutput, recoverErrors] = await Promise.all([recover.exited, new Response(recover.stdout).text(), new Response(recover.stderr).text()]);
       if (recoverExit !== 0) throw new Error(`Recovery failed: ${recoverOutput}\n${recoverErrors}`);
@@ -228,13 +228,8 @@ for (const stage of ["setup", "final-status"] as const) {
       const retry = Bun.spawn([...command, "ci", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
       const [retryExit, retryOutput, retryErrors] = await Promise.all([retry.exited, new Response(retry.stdout).text(), new Response(retry.stderr).text()]);
       const retryDiagnostic = `Retry exited ${retryExit}\nstdout: ${retryOutput}\nstderr: ${retryErrors}`;
-      if (stage === "setup") {
-        expect(retryExit, retryDiagnostic).toBe(1);
-        expect(JSON.parse(retryOutput)).toMatchObject({ code: "BUSY" });
-      } else {
-        expect(retryExit, retryDiagnostic).toBe(0);
-        expect(JSON.parse(retryOutput).project.operation).toBe(null);
-      }
+      expect(retryExit, retryDiagnostic).toBe(0);
+      expect(JSON.parse(retryOutput).project.operation).toBe(null);
       const down = Bun.spawn([...command, "down", "--clean", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
       const [downExit, downOutput] = await Promise.all([down.exited, new Response(down.stdout).text()]);
       if (downExit !== 0) throw new Error(downOutput);

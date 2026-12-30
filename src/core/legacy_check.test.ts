@@ -90,7 +90,7 @@ describe("host-wide read-only legacy refusal", () => {
 
   test("a failed directory query refuses instead of proving the account clean", async () => {
     writeFileSync(inputs.registryDir, "not a directory");
-    await expect(findLegacyState(root, inputs)).rejects.toThrow("Cannot inspect legacy state");
+    await expect(findLegacyState(root, inputs)).rejects.toThrow(/Cannot check for records of silo 0\.x.*ENOTDIR/);
     expect(readFileSync(inputs.registryDir, "utf8")).toBe("not a directory");
   });
 });

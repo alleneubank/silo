@@ -90,7 +90,7 @@ const targets = (root: string) => [
   { role: "lock" as const, target: prepareFileTarget(root, ".silo.lock", "lock") },
   { role: "config" as const, target: prepareFileTarget(root, "silo.toml", "config") },
 ];
-const open = (root: string, recover = false) => ProjectOperation.open(root, { storePath, legacyInputs, recover });
+const open = (root: string) => ProjectOperation.open(root, { storePath, legacyInputs });
 const claims = (name: string, port: number): Claim[] => [
   { domain: "instance-name", resource: name }, { domain: "host-port", resource: String(port) },
 ];
@@ -165,8 +165,8 @@ describe("atomic account leases", () => {
     const owner = await open(known); const projectId = owner.projectId; owner.finish();
     expect(await ProjectOperation.openExisting(unknown, { storePath, legacyInputs })).toBe(null);
     expect(ProjectOperation.inspect(unknown, storePath)).toBe(null);
-    const recovered = await ProjectOperation.openExisting(known, { storePath, legacyInputs, recover: true });
-    expect(recovered?.projectId).toBe(projectId); recovered?.finish();
+    const reopened = await ProjectOperation.openExisting(known, { storePath, legacyInputs });
+    expect(reopened?.projectId).toBe(projectId); reopened?.finish();
   });
 
   test.each([1, 2])("unsupported proposal store format %s is refused without changing its bytes", async version => {

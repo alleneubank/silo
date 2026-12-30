@@ -7,7 +7,7 @@ import { commandRoot } from "./prepare";
 
 export const down = async (options: { config: string; "delete-cluster": boolean; clean: boolean; "without-docker": boolean; executorEntrypoint?: string }): Promise<boolean> => {
   if (options["without-docker"] && !options.clean) throw new SiloError("--without-docker needs --clean: it drops the project's files and record.", "INVALID_ARGUMENT");
-  const owner = await ProjectOperation.openExisting(commandRoot(options.config), { recover: true, ...(options.executorEntrypoint === undefined ? {} : { executorEntrypoint: options.executorEntrypoint }) });
+  const owner = await ProjectOperation.openExisting(commandRoot(options.config), options.executorEntrypoint === undefined ? {} : { executorEntrypoint: options.executorEntrypoint });
   if (!owner) { logger.info("No allocated instance. Nothing to stop."); return false; }
   try {
     if (!owner.current()) {

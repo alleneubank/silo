@@ -21,6 +21,7 @@ post-up = ["./scripts/seed-db.sh"]
 - Hooks run via `/bin/sh -c` from the project root.
 - Hooks inherit all generated environment variables, and the shell's own except
   those that silo ignores (`silo doc commands`).
+- A hook's output appears on stderr while it runs.
 - Each hook has a 5 minute timeout.
 - Each hook holds the project operation and uses a durable gated Janitor
   process group (`--pgroup-only`). Do not detach descendants or mutate peer
