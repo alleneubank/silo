@@ -1,5 +1,11 @@
 # @0xbigboss/silo
 
+## 2.0.1
+
+### Patch Changes
+
+- dfcdf9c: Commands no longer fail now and then with `LEASE_STORE_UNAVAILABLE` when several start at once on a computer that has no store yet, or while another command finishes writing or was killed while writing.
+
 ## 2.0.0
 
 ### Major Changes
