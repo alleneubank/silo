@@ -73,6 +73,7 @@ standard `local-registry-hosting` ConfigMap in the `kube-public` namespace. This
 allows Tilt to auto-discover the registry without `default_registry()`.
 
 Overrides:
+
 - `k3d.registry.advertise` (default: true)
 - `k3d.registry.host`
 - `k3d.registry.hostFromContainerRuntime`

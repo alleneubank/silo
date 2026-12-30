@@ -1,17 +1,17 @@
-export {};
+export {}
 
 const server = Bun.serve({
   port: 3000,
   fetch(req) {
-    const url = new URL(req.url);
-    const host = req.headers.get("host") ?? "unknown";
+    const url = new URL(req.url)
+    const host = req.headers.get('host') ?? 'unknown'
 
-    if (url.pathname === "/health") {
-      return Response.json({ status: "ok", host });
+    if (url.pathname === '/health') {
+      return Response.json({ status: 'ok', host })
     }
 
-    if (url.pathname === "/") {
-      const apiUrl = process.env.API_URL ?? "unknown";
+    if (url.pathname === '/') {
+      const apiUrl = process.env.API_URL ?? 'unknown'
       return new Response(
         `
         <html>
@@ -24,12 +24,12 @@ const server = Bun.serve({
           </body>
         </html>
       `,
-        { headers: { "Content-Type": "text/html" } }
-      );
+        { headers: { 'Content-Type': 'text/html' } },
+      )
     }
 
-    return new Response("Not found", { status: 404 });
+    return new Response('Not found', { status: 404 })
   },
-});
+})
 
-console.log(`Server running on port ${server.port}`);
+console.log(`Server running on port ${server.port}`)

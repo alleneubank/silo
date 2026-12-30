@@ -154,6 +154,7 @@ success.** With `--json`, read `portCheck` as described in `silo doc commands`.
    range that contains it, and `/tcp` or `/udp` must match the `lsof` command
    that showed the listener. `NAMES` shows whose container it is. If `lsof` shows OrbStack, the port
    belongs to a container or Linux machine; do not stop OrbStack itself.
+
 3. If it is another program, free the port through its owner, or give the project
    another port: run `silo down`, change `silo.toml`, start again.
 4. Then bring the project back on that port:

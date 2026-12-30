@@ -1,68 +1,70 @@
-import { drainWindowMs, startRunGate, type RunGate } from "../core/owned_command";
-import { probeProcess, readIdentity } from "../core/process_identity";
-import { OperationInterrupts } from "../utils/interrupt";
-import { logger } from "../utils/logger";
-import { KILL_SETTLE_MS, stopGroup, waitUntil } from "../core/process_group";
-import { observe, raceOperations, type Cancellable } from "../utils/timeout";
+import { drainWindowMs, startRunGate, type RunGate } from '../core/owned_command'
+import { probeProcess, readIdentity } from '../core/process_identity'
+import { OperationInterrupts } from '../utils/interrupt'
+import { logger } from '../utils/logger'
+import { KILL_SETTLE_MS, stopGroup, waitUntil } from '../core/process_group'
+import { observe, raceOperations, type Cancellable } from '../utils/timeout'
 
-const POLL_MS_MIN = 50;
-const POLL_MS_MAX = 1000;
+const POLL_MS_MIN = 50
+const POLL_MS_MAX = 1000
 /** The report's own output window plus margin; see startRunGate. */
-const REPORT_BUDGET_MS = 10_000;
+const REPORT_BUDGET_MS = 10_000
 /** Bound on one `ps` read of the executor's identity. */
-const PROBE_TIMEOUT_MS = 5000;
+const PROBE_TIMEOUT_MS = 5000
 /** How often a running command's executor is checked for having exited unreaped. */
-const EXECUTOR_IDENTITY_POLL_MS = 5000;
+const EXECUTOR_IDENTITY_POLL_MS = 5000
 
-type RunGateLaunch = Parameters<typeof startRunGate>[0];
+type RunGateLaunch = Parameters<typeof startRunGate>[0]
 
-export type Deadline = { atMs: number; label: string };
+export type Deadline = { atMs: number; label: string }
 
 /** Why a stop could not prove the command's processes gone. */
 export type UnprovedReason =
   // Janitor was lost, so descendants that left the group with setsid cannot be proved gone.
-  | "supervisor-lost"
+  | 'supervisor-lost'
   // Janitor was lost and the executor had exited, so silo sent the group no signal.
-  | "leader-exited"
+  | 'leader-exited'
   // Repeated reads could not tell whether the executor still runs.
-  | "liveness-unknown"
-  | "group-survived-kill"
-  | "group-outlived-supervisor";
+  | 'liveness-unknown'
+  | 'group-survived-kill'
+  | 'group-outlived-supervisor'
 
 /** What ended the run, once it ended. */
 export type Cause =
-  | { kind: "exited"; exitCode: number; stderr: string }
-  | { kind: "timed-out" }
-  | { kind: "interrupted"; interruption: unknown };
+  | { kind: 'exited'; exitCode: number; stderr: string }
+  | { kind: 'timed-out' }
+  | { kind: 'interrupted'; interruption: unknown }
 
 /**
  * Only a group proved gone may be reported as stopped, timed out or
  * released; every other end carries the reason it is unproved.
  */
 export type Supervised =
-  | { end: "proved-gone"; cause: Cause }
-  | { end: "unproved"; cause: Cause["kind"]; reason: UnprovedReason; groupId: number };
+  | { end: 'proved-gone'; cause: Cause }
+  | { end: 'unproved'; cause: Cause['kind']; reason: UnprovedReason; groupId: number }
 
-type Bounded<T> = { kind: "settled"; value: T } | { kind: "supervisor-lost" };
+type Bounded<T> = { kind: 'settled'; value: T } | { kind: 'supervisor-lost' }
 
 /** The executor as last read: still the recorded process, gone (exited or unreaped), or unknown. */
-type Executor = "recorded" | "gone" | "unknown";
+type Executor = 'recorded' | 'gone' | 'unknown'
 
 const after = <T>(delayMs: number, value: T): Cancellable<T> => {
-  let handle: ReturnType<typeof setTimeout> | undefined;
-  const result = new Promise<T>(resolve => { handle = setTimeout(() => resolve(value), Math.max(0, delayMs)); });
-  return { result, cancel: () => clearTimeout(handle) };
-};
+  let handle: ReturnType<typeof setTimeout> | undefined
+  const result = new Promise<T>((resolve) => {
+    handle = setTimeout(() => resolve(value), Math.max(0, delayMs))
+  })
+  return { result, cancel: () => clearTimeout(handle) }
+}
 
-const aborted = (signal: AbortSignal): Cancellable<"interrupt"> => {
-  let listener = () => {};
-  const result = new Promise<"interrupt">(resolve => {
-    listener = () => resolve("interrupt");
-    if (signal.aborted) listener();
-    else signal.addEventListener("abort", listener, { once: true });
-  });
-  return { result, cancel: () => signal.removeEventListener("abort", listener) };
-};
+const aborted = (signal: AbortSignal): Cancellable<'interrupt'> => {
+  let listener = () => {}
+  const result = new Promise<'interrupt'>((resolve) => {
+    listener = () => resolve('interrupt')
+    if (signal.aborted) listener()
+    else signal.addEventListener('abort', listener, { once: true })
+  })
+  return { result, cancel: () => signal.removeEventListener('abort', listener) }
+}
 
 /**
  * Runs one Janitor-supervised group until the first of: Janitor exits, the
@@ -73,58 +75,79 @@ const aborted = (signal: AbortSignal): Cancellable<"interrupt"> => {
  * process group, so a later signal cannot cut a stop short or fake an answer.
  */
 export const supervise = async (
-  gate: RunGateLaunch, deadline: Deadline | null, commandRecorded: () => boolean,
+  gate: RunGateLaunch,
+  deadline: Deadline | null,
+  commandRecorded: () => boolean,
 ): Promise<Supervised> => {
-  const running = await startRunGate(gate);
-  return OperationInterrupts.outside(() => watch(running, gate, deadline, commandRecorded));
-};
+  const running = await startRunGate(gate)
+  return OperationInterrupts.outside(() => watch(running, gate, deadline, commandRecorded))
+}
 
-const watch = async (running: RunGate, gate: RunGateLaunch, deadline: Deadline | null, commandRecorded: () => boolean): Promise<Supervised> => {
-  const { leaderPid, groupId } = running.identity;
+const watch = async (
+  running: RunGate,
+  gate: RunGateLaunch,
+  deadline: Deadline | null,
+  commandRecorded: () => boolean,
+): Promise<Supervised> => {
+  const { leaderPid, groupId } = running.identity
   // Read before the grant, while the executor cannot yet have run the command.
-  const recorded = running.leader;
-  const groupAbsent = () => probeProcess(-groupId) === "absent";
+  const recorded = running.leader
+  const groupAbsent = () => probeProcess(-groupId) === 'absent'
   const executor = async (): Promise<Executor> => {
-    if (recorded.kind !== "present") return recorded.kind === "absent" ? "gone" : "unknown";
-    const now = await readIdentity(leaderPid, PROBE_TIMEOUT_MS);
-    if (now.kind === "unknown") return "unknown";
+    if (recorded.kind !== 'present') return recorded.kind === 'absent' ? 'gone' : 'unknown'
+    const now = await readIdentity(leaderPid, PROBE_TIMEOUT_MS)
+    if (now.kind === 'unknown') return 'unknown'
     // An exited executor that Janitor has not reaped shows a different identity.
-    return now.kind === "present" && now.identity === recorded.identity ? "recorded" : "gone";
-  };
+    return now.kind === 'present' && now.identity === recorded.identity ? 'recorded' : 'gone'
+  }
 
   /** The one bounded wait: when its budget runs out Janitor is SIGKILLed and the wait reports it lost. */
   const within = async <T>(promise: Promise<T>, budgetMs: number): Promise<Bounded<T>> => {
-    const outcome = await raceOperations<{ kind: "settled"; value: T } | { kind: "expired" }>([
-      observe(promise.then(value => ({ kind: "settled" as const, value }))), after(budgetMs, { kind: "expired" as const }),
-    ]);
-    if (outcome.kind === "settled") return outcome;
-    running.kill();
-    return { kind: "supervisor-lost" };
-  };
+    const outcome = await raceOperations<{ kind: 'settled'; value: T } | { kind: 'expired' }>([
+      observe(promise.then((value) => ({ kind: 'settled' as const, value }))),
+      after(budgetMs, { kind: 'expired' as const }),
+    ])
+    if (outcome.kind === 'settled') return outcome
+    running.kill()
+    return { kind: 'supervisor-lost' }
+  }
 
   /** Fires once the executor has exited, whether or not Janitor reaps it. */
-  const executorExit = (): Cancellable<"executor-exited"> => {
-    let watching = true;
-    const result = new Promise<"executor-exited">(resolve => {
+  const executorExit = (): Cancellable<'executor-exited'> => {
+    let watching = true
+    const result = new Promise<'executor-exited'>((resolve) => {
       void (async () => {
-        let delay = POLL_MS_MIN;
-        let identityDue = Date.now() + EXECUTOR_IDENTITY_POLL_MS;
+        let delay = POLL_MS_MIN
+        let identityDue = Date.now() + EXECUTOR_IDENTITY_POLL_MS
         while (watching) {
-          await Bun.sleep(delay);
-          delay = Math.min(delay * 2, POLL_MS_MAX);
-          let exited = commandRecorded() || probeProcess(leaderPid) === "absent";
+          await Bun.sleep(delay)
+          delay = Math.min(delay * 2, POLL_MS_MAX)
+          let exited = commandRecorded() || probeProcess(leaderPid) === 'absent'
           if (!exited && Date.now() >= identityDue) {
-            exited = (await executor()) === "gone";
-            identityDue = Date.now() + EXECUTOR_IDENTITY_POLL_MS;
+            exited = (await executor()) === 'gone'
+            identityDue = Date.now() + EXECUTOR_IDENTITY_POLL_MS
           }
-          if (exited && watching) { resolve("executor-exited"); return; }
+          if (exited && watching) {
+            resolve('executor-exited')
+            return
+          }
         }
-      })();
-    });
-    return { result, cancel: () => { watching = false; } };
-  };
+      })()
+    })
+    return {
+      result,
+      cancel: () => {
+        watching = false
+      },
+    }
+  }
 
-  const unproved = (cause: Cause["kind"], reason: UnprovedReason): Supervised => ({ end: "unproved", cause, reason, groupId });
+  const unproved = (cause: Cause['kind'], reason: UnprovedReason): Supervised => ({
+    end: 'unproved',
+    cause,
+    reason,
+    groupId,
+  })
 
   /**
    * The executor has exited, and with Janitor dead it is an orphan its new
@@ -132,25 +155,33 @@ const watch = async (running: RunGate, gate: RunGateLaunch, deadline: Deadline |
    * alone keeps the group present, so the group is judged once it is reaped.
    */
   const afterExecutorExit = async (): Promise<UnprovedReason> => {
-    await waitUntil(() => groupAbsent() || probeProcess(leaderPid) === "absent", KILL_SETTLE_MS);
-    return groupAbsent() ? "supervisor-lost" : "leader-exited";
-  };
+    await waitUntil(() => groupAbsent() || probeProcess(leaderPid) === 'absent', KILL_SETTLE_MS)
+    return groupAbsent() ? 'supervisor-lost' : 'leader-exited'
+  }
 
   /** Without a working Janitor: signal the recorded group directly. Descendants outside it stay unproved. */
   const stopWithoutSupervisor = async (): Promise<UnprovedReason> => {
-    running.kill();
-    await within(running.supervisorEnd, KILL_SETTLE_MS);
-    const outcome = await stopGroup({ groupId, graceMs: gate.graceMs, owned: async () => {
-      const state = await executor();
-      return state === "recorded" ? "ours" : state;
-    } });
+    running.kill()
+    await within(running.supervisorEnd, KILL_SETTLE_MS)
+    const outcome = await stopGroup({
+      groupId,
+      graceMs: gate.graceMs,
+      owned: async () => {
+        const state = await executor()
+        return state === 'recorded' ? 'ours' : state
+      },
+    })
     switch (outcome) {
-      case "group-gone": return "supervisor-lost";
-      case "not-ours": return afterExecutorExit();
-      case "unknown": return "liveness-unknown";
-      case "survived-kill": return "group-survived-kill";
+      case 'group-gone':
+        return 'supervisor-lost'
+      case 'not-ours':
+        return afterExecutorExit()
+      case 'unknown':
+        return 'liveness-unknown'
+      case 'survived-kill':
+        return 'group-survived-kill'
     }
-  };
+  }
 
   /**
    * Proof needs Janitor to have exited on its own, which it does only after
@@ -158,48 +189,56 @@ const watch = async (running: RunGate, gate: RunGateLaunch, deadline: Deadline |
    * end of Janitor means silo stops the group itself, which proves nothing.
    */
   const drainedByJanitor = async (budgetMs: number): Promise<UnprovedReason | null> => {
-    const end = await within(running.supervisorEnd, budgetMs);
-    if (end.kind === "supervisor-lost" || end.value.signal !== null) return stopWithoutSupervisor();
-    return (await waitUntil(groupAbsent, KILL_SETTLE_MS)) ? null : "group-outlived-supervisor";
-  };
+    const end = await within(running.supervisorEnd, budgetMs)
+    if (end.kind === 'supervisor-lost' || end.value.signal !== null) return stopWithoutSupervisor()
+    return (await waitUntil(groupAbsent, KILL_SETTLE_MS)) ? null : 'group-outlived-supervisor'
+  }
 
   /** The deadline's and the interrupt's stop. SIGTERM to an exited Janitor is a no-op, so one path serves both. */
   // WAIVER(stop proof when Janitor already exited): stop has one path, and drainedByJanitor decides proof for every way Janitor ends; a Janitor that has already exited reaches stop only when its exit and a deadline or interrupt resolve in the same tick, which no test can stage. Permanent — there is no separate branch to get wrong.
   const stop = async (cause: Cause): Promise<Supervised> => {
-    if (cause.kind === "timed-out") logger.warn(`${deadline!.label} reached; stopping the command's process group (SIGTERM, then SIGKILL after ${gate.graceMs}ms)`);
-    running.stop();
-    const reason = await drainedByJanitor(drainWindowMs(gate.graceMs));
-    return reason === null ? { end: "proved-gone", cause } : unproved(cause.kind, reason);
-  };
+    if (cause.kind === 'timed-out')
+      logger.warn(
+        `${deadline!.label} reached; stopping the command's process group (SIGTERM, then SIGKILL after ${gate.graceMs}ms)`,
+      )
+    running.stop()
+    const reason = await drainedByJanitor(drainWindowMs(gate.graceMs))
+    return reason === null ? { end: 'proved-gone', cause } : unproved(cause.kind, reason)
+  }
 
   /** The command ended on its own; its status counts only once Janitor has exited cleanly. */
   const ended = async (): Promise<Supervised> => {
-    const reason = await drainedByJanitor(drainWindowMs(gate.graceMs));
-    if (reason !== null) return unproved("exited", reason);
-    const report = await within(running.report, REPORT_BUDGET_MS);
-    if (report.kind === "supervisor-lost") return unproved("exited", "supervisor-lost");
-    return { end: "proved-gone", cause: { kind: "exited", ...report.value } };
-  };
+    const reason = await drainedByJanitor(drainWindowMs(gate.graceMs))
+    if (reason !== null) return unproved('exited', reason)
+    const report = await within(running.report, REPORT_BUDGET_MS)
+    if (report.kind === 'supervisor-lost') return unproved('exited', 'supervisor-lost')
+    return { end: 'proved-gone', cause: { kind: 'exited', ...report.value } }
+  }
 
   /** A deadline is a timeout only while the command is still running; an unreadable executor stays unproved. */
   const atDeadline = async (): Promise<Supervised> => {
-    const state = commandRecorded() ? "gone" : await executor();
-    if (state === "gone") return ended();
-    const outcome = await stop({ kind: "timed-out" });
-    return state === "unknown" && outcome.end === "proved-gone" ? unproved("timed-out", "liveness-unknown") : outcome;
-  };
+    const state = commandRecorded() ? 'gone' : await executor()
+    if (state === 'gone') return ended()
+    const outcome = await stop({ kind: 'timed-out' })
+    return state === 'unknown' && outcome.end === 'proved-gone'
+      ? unproved('timed-out', 'liveness-unknown')
+      : outcome
+  }
 
-  const event = await raceOperations<"supervisor-ended" | "executor-exited" | "deadline" | "interrupt">([
-    observe(running.supervisorEnd.then(() => "supervisor-ended" as const)),
+  const event = await raceOperations<
+    'supervisor-ended' | 'executor-exited' | 'deadline' | 'interrupt'
+  >([
+    observe(running.supervisorEnd.then(() => 'supervisor-ended' as const)),
     executorExit(),
-    ...(deadline === null ? [] : [after(deadline.atMs - Date.now(), "deadline" as const)]),
+    ...(deadline === null ? [] : [after(deadline.atMs - Date.now(), 'deadline' as const)]),
     ...(gate.signal === undefined ? [] : [aborted(gate.signal)]),
-  ]);
-  let outcome: Supervised;
-  if (event === "interrupt") outcome = await stop({ kind: "interrupted", interruption: gate.signal!.reason });
-  else if (event === "deadline") outcome = await atDeadline();
-  else outcome = await ended();
+  ])
+  let outcome: Supervised
+  if (event === 'interrupt')
+    outcome = await stop({ kind: 'interrupted', interruption: gate.signal!.reason })
+  else if (event === 'deadline') outcome = await atDeadline()
+  else outcome = await ended()
   // Janitor is gone on every path, so the output settles within its own window.
-  await within(running.report, REPORT_BUDGET_MS);
-  return outcome;
-};
+  await within(running.report, REPORT_BUDGET_MS)
+  return outcome
+}

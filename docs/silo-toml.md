@@ -119,6 +119,7 @@ allocation refuses with `PORTS_EXHAUSTED`; an unreadable range refuses with
 `EPHEMERAL_RANGE_UNAVAILABLE`.
 
 Rules:
+
 - Ports must be within 1-65535.
 - Duplicate defaults are allowed: a port that keeps this number has it, else the first in the file
   gets it. The others get a fallback port.
@@ -135,6 +136,7 @@ API_HOST = "api.${name}.localhost"
 ```
 
 Defaults:
+
 - If `hosts` is omitted, `APP_HOST = "${name}.localhost"` is added.
 - `TILT_HOST` defaults to `APP_HOST` when omitted; explicit values are preserved.
 
@@ -172,6 +174,7 @@ The loadbalancer routes traffic from your host into the cluster. Without it, you
 need `kubectl port-forward` for every service.
 
 Notes:
+
 - Registry port requires `ports.K3D_REGISTRY_PORT`. The k3d API port is also
   claimed (`K3D_API_PORT`, automatically added if omitted).
 - User mappings must use declared allocated host ports. Silo owns network,
@@ -289,6 +292,7 @@ Templates use `${VAR}` syntax. Resolution happens in phases:
 ## Generated Env Vars
 
 silo writes an env file that includes:
+
 - Identity: `WORKSPACE_NAME`, `COMPOSE_PROJECT_NAME`, `DOCKER_NETWORK`, `VOLUME_PREFIX`, `CONTAINER_PREFIX`
 - Hosts: `APP_HOST`, `API_HOST`, `TILT_HOST`, etc
 - Ports: all entries from `[ports]`

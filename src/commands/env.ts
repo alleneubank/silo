@@ -1,21 +1,27 @@
-import { appendGithubEnv, writeEnvAndLockfile } from "../core/env";
-import { logKeyValues, logger } from "../utils/logger";
-import { envDidNotStartHint } from "../utils/breadcrumbs";
-import { resolveGithubEnvPath, shouldExportCiEnv } from "../utils/ci";
-import { withAllocation } from "./prepare";
+import { appendGithubEnv, writeEnvAndLockfile } from '../core/env'
+import { logKeyValues, logger } from '../utils/logger'
+import { envDidNotStartHint } from '../utils/breadcrumbs'
+import { resolveGithubEnvPath, shouldExportCiEnv } from '../utils/ci'
+import { withAllocation } from './prepare'
 
-export const env = async (name: string | undefined, options: {
-  config: string; force: boolean; profile: string | undefined; exportCi: boolean;
-  executorEntrypoint?: string;
-}): Promise<boolean> => {
-  const sink = shouldExportCiEnv(options.exportCi) ? resolveGithubEnvPath(options.exportCi) : null;
+export const env = async (
+  name: string | undefined,
+  options: {
+    config: string
+    force: boolean
+    profile: string | undefined
+    exportCi: boolean
+    executorEntrypoint?: string
+  },
+): Promise<boolean> => {
+  const sink = shouldExportCiEnv(options.exportCi) ? resolveGithubEnvPath(options.exportCi) : null
   return await withAllocation(name, options, async (owner, allocation) => {
-    const { envPath, changed } = writeEnvAndLockfile(owner);
-    if (sink) appendGithubEnv(owner, sink);
-    logKeyValues("Ports", allocation.state.ports);
-    logKeyValues("URLs", allocation.urls);
-    logger.info(`Project ${owner.projectId}, generation ${owner.generation}: reserved`);
-    logger.info(envDidNotStartHint(envPath));
-    return sink !== null || changed;
-  });
-};
+    const { envPath, changed } = writeEnvAndLockfile(owner)
+    if (sink) appendGithubEnv(owner, sink)
+    logKeyValues('Ports', allocation.state.ports)
+    logKeyValues('URLs', allocation.urls)
+    logger.info(`Project ${owner.projectId}, generation ${owner.generation}: reserved`)
+    logger.info(envDidNotStartHint(envPath))
+    return sink !== null || changed
+  })
+}

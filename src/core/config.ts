@@ -1,34 +1,37 @@
-import path from "path";
-import { z } from "zod";
+import path from 'path'
+import { z } from 'zod'
 import {
   CONFIG_VERSION,
   DEFAULT_HOSTS,
   DEFAULT_OUTPUT,
   DEFAULT_PREFIX,
   DEFAULT_URLS,
-} from "./constants";
-import type { LifecycleHooks, ResolvedConfig, SiloConfig } from "./types";
-import { SiloError } from "../utils/errors";
-import { ProjectRelativePathSchema } from "./file_target";
-import { SlotsConfigSchema } from "./slot_types";
+} from './constants'
+import type { LifecycleHooks, ResolvedConfig, SiloConfig } from './types'
+import { SiloError } from '../utils/errors'
+import { ProjectRelativePathSchema } from './file_target'
+import { SlotsConfigSchema } from './slot_types'
 
 const PortValueSchema = z.preprocess(
-  (value) => (value === 0 ? "random" : value),
-  z.union([z.number().int().min(1).max(65535), z.literal("random")], "use a port from 1 to 65535, or \"random\"")
-);
+  (value) => (value === 0 ? 'random' : value),
+  z.union(
+    [z.number().int().min(1).max(65535), z.literal('random')],
+    'use a port from 1 to 65535, or "random"',
+  ),
+)
 
 const PortsSchema = z
   .record(z.string(), PortValueSchema)
   .refine((ports) => Object.keys(ports).length > 0, {
-    message: "ports must define at least one entry",
-  });
+    message: 'ports must define at least one entry',
+  })
 
 const HooksSchema = z
   .object({
-    "pre-up": z.array(z.string()).optional(),
-    "post-up": z.array(z.string()).optional(),
+    'pre-up': z.array(z.string()).optional(),
+    'post-up': z.array(z.string()).optional(),
   })
-  .strict();
+  .strict()
 
 const RegistryAdvertiseSchema = z
   .object({
@@ -38,17 +41,17 @@ const RegistryAdvertiseSchema = z
     hostFromClusterNetwork: z.string().optional(),
     help: z.string().optional(),
   })
-  .strict();
+  .strict()
 
 const K3dRegistrySchema = RegistryAdvertiseSchema.extend({
   enabled: z.boolean(),
-}).strict();
+}).strict()
 
 const ProfileK3dRegistrySchema = RegistryAdvertiseSchema.extend({
   enabled: z.boolean().optional(),
-}).strict();
+}).strict()
 
-const TiltSchema = z.object({ webMode: z.literal("prod").optional() }).strict();
+const TiltSchema = z.object({ webMode: z.literal('prod').optional() }).strict()
 
 const K3dSchema = z
   .object({
@@ -57,7 +60,7 @@ const K3dSchema = z
     args: z.array(z.string()).optional(),
     registry: K3dRegistrySchema.optional(),
   })
-  .strict();
+  .strict()
 
 const ProfileK3dSchema = z
   .object({
@@ -66,7 +69,7 @@ const ProfileK3dSchema = z
     args: z.array(z.string()).optional(),
     registry: ProfileK3dRegistrySchema.optional(),
   })
-  .strict();
+  .strict()
 
 const ProfileAppendSchema = z
   .object({
@@ -78,7 +81,7 @@ const ProfileAppendSchema = z
       .strict()
       .optional(),
   })
-  .strict();
+  .strict()
 
 const ProfileConfigSchema = z
   .object({
@@ -91,7 +94,7 @@ const ProfileConfigSchema = z
     append: ProfileAppendSchema.optional(),
     registry: RegistryAdvertiseSchema.optional(),
   })
-  .strict();
+  .strict()
 
 const SiloConfigSchema = z
   .object({
@@ -110,39 +113,51 @@ const SiloConfigSchema = z
     registry: RegistryAdvertiseSchema.optional(),
     slots: SlotsConfigSchema.optional(),
   })
-  .strict();
+  .strict()
 
 const ensureAppHost = (hosts: Record<string, string>, resolvedPath: string): void => {
   if (!hosts.APP_HOST) {
-    throw new SiloError(`${resolvedPath} is not valid: hosts must include APP_HOST`, "INVALID_CONFIG");
+    throw new SiloError(
+      `${resolvedPath} is not valid: hosts must include APP_HOST`,
+      'INVALID_CONFIG',
+    )
   }
-};
+}
 
 export const parseConfig = (rawText: string, resolvedPath: string): ResolvedConfig => {
-  let rawParsed: unknown;
-  try { rawParsed = Bun.TOML.parse(rawText); }
-  catch (error) {
-    throw new SiloError(`${resolvedPath} is not valid TOML: ${error instanceof Error ? error.message : String(error)}`, "INVALID_CONFIG", { cause: error });
+  let rawParsed: unknown
+  try {
+    rawParsed = Bun.TOML.parse(rawText)
+  } catch (error) {
+    throw new SiloError(
+      `${resolvedPath} is not valid TOML: ${error instanceof Error ? error.message : String(error)}`,
+      'INVALID_CONFIG',
+      { cause: error },
+    )
   }
 
-  const checked = SiloConfigSchema.safeParse(rawParsed);
+  const checked = SiloConfigSchema.safeParse(rawParsed)
   if (!checked.success) {
-    throw new SiloError(`${resolvedPath} is not valid:\n${z.prettifyError(checked.error)}`, "INVALID_CONFIG", { cause: checked.error });
+    throw new SiloError(
+      `${resolvedPath} is not valid:\n${z.prettifyError(checked.error)}`,
+      'INVALID_CONFIG',
+      { cause: checked.error },
+    )
   }
-  const parsed = checked.data as SiloConfig;
-  const ports = parsed.ports ?? {};
-  const portOrder = Object.keys(ports);
+  const parsed = checked.data as SiloConfig
+  const ports = parsed.ports ?? {}
+  const portOrder = Object.keys(ports)
 
-  const hosts = parsed.hosts ? { ...parsed.hosts } : { ...DEFAULT_HOSTS };
-  ensureAppHost(hosts, resolvedPath);
-  const hostOrder = Object.keys(hosts);
+  const hosts = parsed.hosts ? { ...parsed.hosts } : { ...DEFAULT_HOSTS }
+  ensureAppHost(hosts, resolvedPath)
+  const hostOrder = Object.keys(hosts)
 
-  const urls = parsed.urls ? { ...parsed.urls } : { ...DEFAULT_URLS };
-  const urlOrder = Object.keys(urls);
+  const urls = parsed.urls ? { ...parsed.urls } : { ...DEFAULT_URLS }
+  const urlOrder = Object.keys(urls)
 
-  const hooks: LifecycleHooks = parsed.hooks ?? {};
+  const hooks: LifecycleHooks = parsed.hooks ?? {}
 
-  const configDir = path.dirname(resolvedPath);
+  const configDir = path.dirname(resolvedPath)
 
   return {
     version: CONFIG_VERSION,
@@ -162,14 +177,14 @@ export const parseConfig = (rawText: string, resolvedPath: string): ResolvedConf
     slots: parsed.slots ?? {},
     configPath: resolvedPath,
     projectRoot: configDir,
-  };
-};
+  }
+}
 
 export const loadConfig = async (configPath: string): Promise<ResolvedConfig> => {
-  const resolvedPath = path.resolve(process.cwd(), configPath);
-  const configFile = Bun.file(resolvedPath);
+  const resolvedPath = path.resolve(process.cwd(), configPath)
+  const configFile = Bun.file(resolvedPath)
   if (!(await configFile.exists())) {
-    throw new SiloError(`Config file not found: ${resolvedPath}`, "CONFIG_NOT_FOUND");
+    throw new SiloError(`Config file not found: ${resolvedPath}`, 'CONFIG_NOT_FOUND')
   }
-  return parseConfig(await configFile.text(), resolvedPath);
-};
+  return parseConfig(await configFile.text(), resolvedPath)
+}

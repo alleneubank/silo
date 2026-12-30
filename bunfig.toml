@@ -13,3 +13,9 @@ eqeqeq = "error"
 no-unused-vars = "error"
 no-var = "error"
 prefer-const = "error"
+
+[fmt]
+printWidth = 100
+semi = false
+singleQuote = true
+sortPackageJson = true

@@ -39,12 +39,12 @@ which could not work.
 
 ## Users and their tasks
 
-| User | Task | What they need |
-| --- | --- | --- |
-| A project author | Ship a project whose gate runs on any host the project's agents use | Declare a default cap per slot, per OS, in `silo.toml` |
-| A host operator | Run a fresh host with no setup; lower or raise one slot for this machine; turn one off | Nothing by default; an optional host file whose entries win |
-| An agent whose run waits or refuses | Know what cap applied and where it came from | `silo status` and the refusal name the cap's source |
-| An operator cutting a host over from 0.x | Clear every legacy entry, including ones no 0.x `down` can reach | `LEGACY_STATE` says, per entry, which next step works |
+| User                                     | Task                                                                                   | What they need                                              |
+| ---------------------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| A project author                         | Ship a project whose gate runs on any host the project's agents use                    | Declare a default cap per slot, per OS, in `silo.toml`      |
+| A host operator                          | Run a fresh host with no setup; lower or raise one slot for this machine; turn one off | Nothing by default; an optional host file whose entries win |
+| An agent whose run waits or refuses      | Know what cap applied and where it came from                                           | `silo status` and the refusal name the cap's source         |
+| An operator cutting a host over from 0.x | Clear every legacy entry, including ones no 0.x `down` can reach                       | `LEGACY_STATE` says, per entry, which next step works       |
 
 ## Part 1: caps
 
@@ -101,12 +101,12 @@ the cap still count as held, as today.
 
 ### Why the old protection still holds
 
-| Old risk | Now |
-| --- | --- |
-| `--slot` typo | Refuses: the name must be declared under `[slots.<name>]` in the project (unchanged) |
-| Typo'd slot name in `silo.toml` | It is its own slot with its own declared cap; bounded, and visible in `status` under that name with its source |
-| New host runs unbounded | Every grant uses a finite cap from the host file or a project default; no default means refuse |
-| One project raises the host's load | Smallest active default wins; only the host file can raise above it |
+| Old risk                           | Now                                                                                                            |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `--slot` typo                      | Refuses: the name must be declared under `[slots.<name>]` in the project (unchanged)                           |
+| Typo'd slot name in `silo.toml`    | It is its own slot with its own declared cap; bounded, and visible in `status` under that name with its source |
+| New host runs unbounded            | Every grant uses a finite cap from the host file or a project default; no default means refuse                 |
+| One project raises the host's load | Smallest active default wins; only the host file can raise above it                                            |
 
 ### Status
 
@@ -157,12 +157,12 @@ For each legacy registry entry with a recorded root, silo (read-only) decides
 whether that project's own 0.x `down` can remove it: 0.x removes
 `sha256(realpath(root)).json`.
 
-| Finding | Test | Next step printed |
-| --- | --- | --- |
-| reachable | `realpath(root)` exists and its hash is the file name | Stop it with that project's own silo 0.x (`silo down --clean` in the root), then upgrade the project's silo |
-| moved | the root resolves to a different path (symlink or move) | No 0.x `down` can remove this entry. If it is not in use, delete the file by hand |
-| root missing | the root does not exist | Same as moved |
-| unrecognized | not a 0.x entry | Unchanged |
+| Finding      | Test                                                    | Next step printed                                                                                           |
+| ------------ | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| reachable    | `realpath(root)` exists and its hash is the file name   | Stop it with that project's own silo 0.x (`silo down --clean` in the root), then upgrade the project's silo |
+| moved        | the root resolves to a different path (symlink or move) | No 0.x `down` can remove this entry. If it is not in use, delete the file by hand                           |
+| root missing | the root does not exist                                 | Same as moved                                                                                               |
+| unrecognized | not a 0.x entry                                         | Unchanged                                                                                                   |
 
 Liveness stays the operator's call: silo still does no attribution and deletes
 nothing. The finding's recorded ports and PIDs (already in `--json`
@@ -193,14 +193,14 @@ then allocate.
 
 ## Alternatives considered
 
-| Alternative | Why it lost |
-| --- | --- |
+| Alternative                                                       | Why it lost                                                                                                           |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | silo writes `~/.silo/host.toml` from the first project's defaults | Silently freezes one project's numbers as host policy; first writer wins every later conflict; edits an operator file |
-| Each run uses only its own project's default | Simple, but a cap-2 project lets the host take two simulators while a cap-1 project assumed one |
-| Largest default wins | Lets any project raise the whole host's load |
-| Refuse when projects disagree | A gate fails because an unrelated project is queued; the conflict is not the caller's to fix |
-| One `cap` with no per-OS form | op-forward documents different Linux caps (`docker-e2e = 1`) and macOS-only slots |
-| Host file `0` not added | A host could only refuse a slot by omitting it, which now means "use the project default" |
+| Each run uses only its own project's default                      | Simple, but a cap-2 project lets the host take two simulators while a cap-1 project assumed one                       |
+| Largest default wins                                              | Lets any project raise the whole host's load                                                                          |
+| Refuse when projects disagree                                     | A gate fails because an unrelated project is queued; the conflict is not the caller's to fix                          |
+| One `cap` with no per-OS form                                     | op-forward documents different Linux caps (`docker-e2e = 1`) and macOS-only slots                                     |
+| Host file `0` not added                                           | A host could only refuse a slot by omitting it, which now means "use the project default"                             |
 
 ## Verification (build PR)
 

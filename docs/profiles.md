@@ -53,6 +53,7 @@ hooks.post-up = ["./scripts/testnet-setup.sh"]
 ```
 
 Result:
+
 - `hooks.post-up` runs `seed-db.sh`, then `testnet-setup.sh`
 
 ## Profile Resolution Order

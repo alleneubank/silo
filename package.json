@@ -2,15 +2,52 @@
   "name": "@alleneubank/silo",
   "version": "2.0.2",
   "description": "Isolated local development environments for Tilt and k3d.",
+  "keywords": [
+    "ai-agent",
+    "bun",
+    "claude-code",
+    "cli",
+    "dev-environment",
+    "isolation",
+    "k3d",
+    "kubernetes",
+    "local-development",
+    "pi-package",
+    "ports",
+    "tilt"
+  ],
+  "homepage": "https://github.com/alleneubank/silo",
+  "bugs": {
+    "url": "https://github.com/alleneubank/silo/issues"
+  },
+  "license": "MIT",
   "author": "0xbigboss <allen@unrulysystems.com>",
-  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alleneubank/silo.git"
+  },
   "bin": {
     "silo": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "docs",
+    ".claude-plugin",
+    "tilt-extensions",
+    "README.md",
+    "LICENSE",
+    "SPEC.md",
+    "vendor/janitor/LICENSE"
+  ],
+  "type": "module",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   },
   "scripts": {
     "dev": "bun --watch src/cli.ts",
     "typecheck": "bun check",
-    "verify": "bun check && bun lint --quiet src scripts example && bunx --bun knip && bunx --bun jscpd src/",
+    "verify": "bun check && bun lint --quiet src scripts example && bun fmt --check && bunx --bun knip && bunx --bun jscpd src/",
     "test": "bun test --parallel=4",
     "test:allocation": "bun scripts/allocation-rehearsal.ts",
     "test:drain": "sh scripts/drain-test.sh",
@@ -19,7 +56,7 @@
     "build:trial": "bun scripts/build-trial.ts",
     "prepublishOnly": "bun run typecheck && bun run build",
     "changeset": "changeset",
-    "version": "changeset version && bun run sync-versions",
+    "version": "changeset version && bun run sync-versions && bun fmt",
     "sync-versions": "bun run scripts/sync-versions.ts",
     "release": "bun run build && changeset publish",
     "prepare": "bun scripts/fetch-janitor.ts"
@@ -33,43 +70,6 @@
     "jscpd": "^5.4.4",
     "knip": "^6.59.0"
   },
-  "files": [
-    "dist",
-    "docs",
-    ".claude-plugin",
-    "tilt-extensions",
-    "README.md",
-    "LICENSE",
-    "SPEC.md",
-    "vendor/janitor/LICENSE"
-  ],
-  "keywords": [
-    "pi-package",
-    "cli",
-    "dev-environment",
-    "tilt",
-    "k3d",
-    "kubernetes",
-    "local-development",
-    "ports",
-    "isolation",
-    "bun",
-    "claude-code",
-    "ai-agent"
-  ],
-  "publishConfig": {
-    "access": "public",
-    "provenance": true
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/alleneubank/silo.git"
-  },
-  "homepage": "https://github.com/alleneubank/silo",
-  "bugs": {
-    "url": "https://github.com/alleneubank/silo/issues"
-  },
-  "license": "MIT",
   "engines": {
     "bun": ">=1.4.5"
   },

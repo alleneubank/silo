@@ -3,24 +3,24 @@
 Use `silo help [command]` for options and `silo doc --list` for references.
 `--config` selects a config (default `silo.toml`); `--verbose` adds diagnostics.
 
-| Command | Behavior |
-| --- | --- |
-| `init` | Create starter config exclusively; refuse an existing file. |
-| `env [name]` | Reserve all identities/files/ports atomically; write the env file and lock. Start no stack. |
-| `up [name]` | Export, run hooks, prepare owned k3d if enabled, supervise Tilt in the foreground. Matching live up reuses it. |
-| `ci [name] [-- <tilt args>]` | Same preparation with supervised `tilt ci`; set `CI=true`. Its containers stay for `down`, also after a failure. |
-| `down` | Stop the project's processes and remove its containers and networks. The k3d cluster stays. |
-| `down --delete-cluster` | Also delete the k3d cluster and its image cache. |
-| `down --clean` | Also delete the generated files and the record, which frees the ports and names. Refuses while the cluster stays. |
-| `down --clean --without-docker` | For a Docker engine that no longer exists: stop processes, delete the files and the record, and remove nothing in Docker. |
-| `prune [--json]` | Clean up every project whose folder is gone, as `release` does. |
-| `release <id> [--without-docker] [--json]` | Clean up one project whose folder is gone: processes, containers, networks, cluster, files and record. |
-| `status [--json]` | Read authoritative ownership without repair. Supervisor liveness is not Tilt resource health. Lists host-wide slot holders and waiters. |
-| `status --list [--json]` | List allocated project IDs, roots and generations, including missing roots. |
+| Command                                                            | Behavior                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `init`                                                             | Create starter config exclusively; refuse an existing file.                                                                                                                                                                                                                                 |
+| `env [name]`                                                       | Reserve all identities/files/ports atomically; write the env file and lock. Start no stack.                                                                                                                                                                                                 |
+| `up [name]`                                                        | Export, run hooks, prepare owned k3d if enabled, supervise Tilt in the foreground. Matching live up reuses it.                                                                                                                                                                              |
+| `ci [name] [-- <tilt args>]`                                       | Same preparation with supervised `tilt ci`; set `CI=true`. Its containers stay for `down`, also after a failure.                                                                                                                                                                            |
+| `down`                                                             | Stop the project's processes and remove its containers and networks. The k3d cluster stays.                                                                                                                                                                                                 |
+| `down --delete-cluster`                                            | Also delete the k3d cluster and its image cache.                                                                                                                                                                                                                                            |
+| `down --clean`                                                     | Also delete the generated files and the record, which frees the ports and names. Refuses while the cluster stays.                                                                                                                                                                           |
+| `down --clean --without-docker`                                    | For a Docker engine that no longer exists: stop processes, delete the files and the record, and remove nothing in Docker.                                                                                                                                                                   |
+| `prune [--json]`                                                   | Clean up every project whose folder is gone, as `release` does.                                                                                                                                                                                                                             |
+| `release <id> [--without-docker] [--json]`                         | Clean up one project whose folder is gone: processes, containers, networks, cluster, files and record.                                                                                                                                                                                      |
+| `status [--json]`                                                  | Read authoritative ownership without repair. Supervisor liveness is not Tilt resource health. Lists host-wide slot holders and waiters.                                                                                                                                                     |
+| `status --list [--json]`                                           | List allocated project IDs, roots and generations, including missing roots.                                                                                                                                                                                                                 |
 | `run [--slot <name>]... [--wait <dur>] [--timeout <dur>] -- <cmd>` | Wait first in, first out for one unit of every named slot, run `on-acquire` then the command in one supervised group, release when it ends. `--timeout` stops the whole group at a deadline (exit 124). Without `--slot`, no config, store or queue. No project lock, generation or Docker. |
-| `profiles` | List configured profiles. |
-| `doc [topic]` | Print bundled reference; `--list` or `--json` discovers topics. |
-| `version` | Print CLI version. |
+| `profiles`                                                         | List configured profiles.                                                                                                                                                                                                                                                                   |
+| `doc [topic]`                                                      | Print bundled reference; `--list` or `--json` discovers topics.                                                                                                                                                                                                                             |
+| `version`                                                          | Print CLI version.                                                                                                                                                                                                                                                                          |
 
 Use `silo status --list` to find the full project ID for a deleted checkout.
 Then run `silo release <id>` from any folder, or `silo prune` for all of them.
@@ -71,12 +71,12 @@ on after a failure and exits 1 when `failed` is not empty.
 
 `status` shows the state of the project as `phase`:
 
-| `phase` | Meaning | Next |
-| --- | --- | --- |
-| `reserved` | Ports and names are reserved; nothing was started | `up`, `ci` |
-| `running` | A process of the project lives | `down` to stop it |
-| `retained` | Stopped; its containers or cluster can still be there | `up`, `ci` or `down` |
-| `stopped` | Stopped and removed; ports and names stay reserved | `up`, `ci` |
+| `phase`            | Meaning                                                 | Next                       |
+| ------------------ | ------------------------------------------------------- | -------------------------- |
+| `reserved`         | Ports and names are reserved; nothing was started       | `up`, `ci`                 |
+| `running`          | A process of the project lives                          | `down` to stop it          |
+| `retained`         | Stopped; its containers or cluster can still be there   | `up`, `ci` or `down`       |
+| `stopped`          | Stopped and removed; ports and names stay reserved      | `up`, `ci`                 |
 | `cleanup-required` | A start or a cleanup did not finish; `problem` says why | `down`, again if it failed |
 
 `ci`, `down`, `ci` keeps ports and names. So does `down --delete-cluster`
@@ -194,9 +194,19 @@ Tilt or Docker. With `--json`, the command's stdout goes to stderr and stdout
 carries one schemaVersion-1 result:
 
 ```json
-{"schemaVersion":1,"run":{"id":"…","root":"/repo","command":["./e2e.sh"],
- "slots":[{"slot":"phone-ports","unit":0,"ports":[49140,49141]}],
- "waitedMs":1520,"exitCode":0,"timedOut":false,"released":true}}
+{
+  "schemaVersion": 1,
+  "run": {
+    "id": "…",
+    "root": "/repo",
+    "command": ["./e2e.sh"],
+    "slots": [{ "slot": "phone-ports", "unit": 0, "ports": [49140, 49141] }],
+    "waitedMs": 1520,
+    "exitCode": 0,
+    "timedOut": false,
+    "released": true
+  }
+}
 ```
 
 ### Deadlines and runs without slots

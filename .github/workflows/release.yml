@@ -24,7 +24,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.5.0"
+          bun-version: '1.5.0'
 
       - name: Setup Node for npm publish
         uses: actions/setup-node@v4
@@ -32,7 +32,7 @@ jobs:
           # Trusted publishing needs npm >= 11.5.1, and current npm majors set
           # their own Node floor (npm 12 wants ^24.15.0). Track the Node 24 line
           # rather than pinning a patch that npm@latest will outgrow.
-          node-version: "24"
+          node-version: '24'
           # No registry-url on purpose. It writes an .npmrc pinning
           # _authToken=${NODE_AUTH_TOKEN}, and with OIDC there is no token, so
           # every registry read goes out unauthorized: `changeset publish` then
@@ -50,7 +50,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Types, lint, unused code and duplicates
+      - name: Types, lint, format, unused code and duplicates
         run: bun run verify
 
       - name: Test
@@ -65,8 +65,8 @@ jobs:
         with:
           version: bun run version
           publish: npx changeset publish
-          title: "chore: release"
-          commit: "chore: release"
+          title: 'chore: release'
+          commit: 'chore: release'
         env:
           # No npm token: the registry authenticates this workflow through OIDC
           # against the trusted publisher configured on the package

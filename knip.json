@@ -4,8 +4,6 @@
     "src/commands/fixtures/*.ts",
     "src/utils/fixtures/probe_cli.ts"
   ],
-  "project": [
-    "src/**/*.ts"
-  ],
+  "project": ["src/**/*.ts"],
   "ignoreExportsUsedInFile": true
 }

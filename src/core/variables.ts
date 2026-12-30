@@ -1,4 +1,4 @@
-import type { InstanceIdentity } from "./types";
+import type { InstanceIdentity } from './types'
 
 export const buildIdentityEnvVars = (identity: InstanceIdentity): Record<string, string> => ({
   WORKSPACE_NAME: identity.name,
@@ -6,14 +6,14 @@ export const buildIdentityEnvVars = (identity: InstanceIdentity): Record<string,
   DOCKER_NETWORK: identity.dockerNetwork,
   VOLUME_PREFIX: identity.volumePrefix,
   CONTAINER_PREFIX: identity.containerPrefix,
-});
+})
 
 export const buildTemplateVars = (params: {
-  identity: InstanceIdentity;
-  ports: Record<string, number>;
-  urls?: Record<string, string>;
+  identity: InstanceIdentity
+  ports: Record<string, number>
+  urls?: Record<string, string>
 }): Record<string, string | number> => {
-  const { identity, ports, urls } = params;
+  const { identity, ports, urls } = params
   const base = {
     name: identity.name,
     prefix: identity.prefix,
@@ -23,7 +23,7 @@ export const buildTemplateVars = (params: {
     ...(identity.k3dClusterName ? { K3D_CLUSTER_NAME: identity.k3dClusterName } : {}),
     ...(identity.k3dRegistryName ? { K3D_REGISTRY_NAME: identity.k3dRegistryName } : {}),
     ...(identity.kubeconfigPath ? { KUBECONFIG: identity.kubeconfigPath } : {}),
-  };
+  }
 
-  return urls ? { ...base, ...urls } : base;
-};
+  return urls ? { ...base, ...urls } : base
+}

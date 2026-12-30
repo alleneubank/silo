@@ -23,12 +23,12 @@ was the qualified version.
 
 ## Users and their tasks
 
-| User | Task | What they need |
-| --- | --- | --- |
-| Anyone installing silo (npm, bun, mise) | Run `silo up` or `silo run` | Nothing beyond Bun; Janitor comes with silo |
-| A standalone (`bun build --compile`) silo user | Same | The executable carries Janitor too |
-| A Janitor developer | Try a Janitor build under silo | One documented override |
-| silo's own tests | Substitute a stalled or refusing supervisor | The same override |
+| User                                           | Task                                        | What they need                              |
+| ---------------------------------------------- | ------------------------------------------- | ------------------------------------------- |
+| Anyone installing silo (npm, bun, mise)        | Run `silo up` or `silo run`                 | Nothing beyond Bun; Janitor comes with silo |
+| A standalone (`bun build --compile`) silo user | Same                                        | The executable carries Janitor too          |
+| A Janitor developer                            | Try a Janitor build under silo              | One documented override                     |
+| silo's own tests                               | Substitute a stalled or refusing supervisor | The same override                           |
 
 ## Design
 
@@ -55,14 +55,14 @@ was the qualified version.
 
 ### States
 
-| State | Result |
-| --- | --- |
-| First launch for this account and Janitor build | Copies the binary, then launches |
-| Copy already present | Launches it |
-| Two silo processes copy at once | Each renames its own complete file; same bytes |
-| Embedded bytes do not match the pinned digest (broken build) | `LAUNCH_FAILED`, nothing launched |
-| Account home not writable | `LAUNCH_FAILED` naming the path |
-| `SILO_JANITOR` set | That file is executed as is |
+| State                                                        | Result                                         |
+| ------------------------------------------------------------ | ---------------------------------------------- |
+| First launch for this account and Janitor build              | Copies the binary, then launches               |
+| Copy already present                                         | Launches it                                    |
+| Two silo processes copy at once                              | Each renames its own complete file; same bytes |
+| Embedded bytes do not match the pinned digest (broken build) | `LAUNCH_FAILED`, nothing launched              |
+| Account home not writable                                    | `LAUNCH_FAILED` naming the path                |
+| `SILO_JANITOR` set                                           | That file is executed as is                    |
 
 ## Compatibility
 
@@ -75,13 +75,13 @@ was the qualified version.
 
 ## Alternatives considered
 
-| Alternative | Why it lost |
-| --- | --- |
+| Alternative                                                              | Why it lost                                                                                                                                              |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Per-platform npm packages as optional dependencies (esbuild/bun pattern) | Four new npm artifacts and a release pipeline in the Janitor repo; some installers skip optional dependencies; standalone builds still need another path |
-| Rewrite the supervisor in TypeScript (silo re-execs itself) | Reimplements proven process-safety code on a runtime without `setsid`/process-tree primitives |
-| Binaries in the package, executed in place | Needs the npm exec bit to survive every installer, and does not work for standalone builds |
-| Commit the binaries to git | 7.5 MB per Janitor version in history; the pinned digests already make the fetch reproducible |
-| Keep `PATH` as a fallback | Two resolution paths, and an unqualified Janitor version can win |
+| Rewrite the supervisor in TypeScript (silo re-execs itself)              | Reimplements proven process-safety code on a runtime without `setsid`/process-tree primitives                                                            |
+| Binaries in the package, executed in place                               | Needs the npm exec bit to survive every installer, and does not work for standalone builds                                                               |
+| Commit the binaries to git                                               | 7.5 MB per Janitor version in history; the pinned digests already make the fetch reproducible                                                            |
+| Keep `PATH` as a fallback                                                | Two resolution paths, and an unqualified Janitor version can win                                                                                         |
 
 ## Verification
 
