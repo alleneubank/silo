@@ -215,10 +215,13 @@ export const openDatabase = (storePath: string, readonly: boolean, create = !rea
       if (create) mkdirSync(path.dirname(storePath), { recursive: true });
       if (existsSync(storePath)) fileIdentity(storePath);
     }
-    const db = new Database(storePath, { readonly, create, strict: true });
+    // A reader may have to roll back a crashed writer's journal, which SQLite
+    // refuses on a read-only connection. query_only still refuses its writes.
+    const db = new Database(storePath, { readwrite: true, create, strict: true });
     connection = db;
-    db.exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs};`);
-    const initialVersion = databaseVersion(db, create);
+    db.exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA query_only = ${readonly ? "ON" : "OFF"};`);
+    // One transaction, so that a store another process is creating reads as absent or complete.
+    const initialVersion = db.transaction(() => databaseVersion(db, create))();
     if (!readonly) {
       const mode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode;
       if (mode?.toLowerCase() !== "delete") db.exec("PRAGMA journal_mode = DELETE;");
