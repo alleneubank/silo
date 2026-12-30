@@ -29,7 +29,7 @@ const root = realpathSync(mkdtempSync(path.join(path.resolve(values.root), "rehe
 const run = path.basename(root).slice(-6).toLowerCase();
 
 const baseEnv: Record<string, string | undefined> = { ...process.env, CI: "false" };
-for (const name of ["SILO_PORT_REGISTRY_DIR", "SILO_PROFILE", "GITHUB_ENV", "GITHUB_ACTIONS"]) delete baseEnv[name];
+for (const name of Object.keys(baseEnv)) if (/^(COMPOSE_|K3D_|(SILO_PORT_REGISTRY_DIR|SILO_PROFILE|TILT_PORT|GITHUB_ENV|GITHUB_ACTIONS)$)/.test(name)) delete baseEnv[name];
 const log = (event: Record<string, unknown>): void => {
   const line = JSON.stringify(event);
   console.log(line);
