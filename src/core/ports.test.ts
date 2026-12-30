@@ -3,7 +3,8 @@ import net from "node:net";
 import { once } from "node:events";
 import { networkInterfaces } from "node:os";
 import { connectedUdp } from "./fixtures/connected_udp";
-import { allocatePorts, checkPortFree, checkPortListenerAbsent, livePortSpace, type PortAllocationEvent, type PortSpace } from "./ports";
+import { allocatePorts, checkPortFree, livePortSpace, type PortAllocationEvent, type PortSpace } from "./ports";
+import { readListeningPorts } from "./socket_listeners";
 import { fallbackPorts, insideRange, kernelEphemeralRange } from "./port_range";
 
 // A fixture space whose fallback candidates are one contiguous ascending run,
@@ -320,7 +321,9 @@ describe("checkPortFree (integration)", () => {
   });
 });
 
-describe("checkPortListenerAbsent (integration)", () => {
+const checkPortListenerAbsent = async (port: number): Promise<boolean> => !(await readListeningPorts(AbortSignal.timeout(60_000))).has(port);
+
+describe("readListeningPorts (integration)", () => {
   test("a TCP listener on any address remains", async () => {
     const nonLoopback = Object.values(networkInterfaces()).flat().find(address => address?.family === "IPv4" && !address.internal)?.address;
     for (const hostname of ["127.0.0.1", "::1", "0.0.0.0", ...(nonLoopback ? [nonLoopback] : [])]) {

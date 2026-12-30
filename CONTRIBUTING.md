@@ -13,14 +13,17 @@ bun install
 bun test
 bun run typecheck
 bun run lint
-./silo version
+bun run build:trial
 ```
+
+`./silo` uses the real store in `~/.silo`. Try a change with the trial build
+instead; see [AGENTS.md](AGENTS.md).
 
 Nix users can enter the development tools with `nix develop` (or direnv, via
 the tracked `.envrc`). Verify Bun 1.4.5 before qualification.
 
 The portable allocation rehearsal requires a disposable native account or
-filesystem view. Follow [macos-rehearsal.md](macos-rehearsal.md) for its
+filesystem view. Follow [scripts/allocation-rehearsal.md](scripts/allocation-rehearsal.md) for its
 preconditions and commands; never point it at the real account store. The
 `test:drain` and `test:duplicate` commands accept the same `--root` and `--silo`
 arguments and run the live suite. `example/test-silo.sh` runs the backend suite.
@@ -29,8 +32,8 @@ The example stack is the live e2e:
 
 ```bash
 cd example
-../silo ci ci-run --timeout 300s
-../silo down --delete-cluster --clean
+bun ../.trial/cli.js ci trial --timeout 300s
+bun ../.trial/cli.js down --delete-cluster --clean
 ```
 
 Do not commit `.localnet.env`, `.silo.lock`, or `.envrc.private`.

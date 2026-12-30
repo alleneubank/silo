@@ -1,6 +1,5 @@
 import { TILT_CI_TIMEOUT_MS } from "../core/constants";
-import { startOwnedCommand } from "../core/owned_command";
-import { runProducerCommand } from "./ownership";
+import { runOwnedCommand, startOwnedCommand } from "../core/owned_command";
 import type { ProjectOperation } from "../core/lease_store";
 import type { TiltConfig } from "../core/types";
 import { SiloError } from "../utils/errors";
@@ -20,9 +19,9 @@ export const buildTiltCiArgv = ({ timeout, extraArgs, webMode, managesPort }: Ti
 
 export const startTilt = (owner: ProjectOperation, env: Record<string, string>, webMode?: TiltConfig["webMode"]) =>
   startOwnedCommand(owner, ["tilt", "up", ...(webMode === undefined ? [] : [`--web-mode=${webMode}`])], {
-    kind: "tilt-up", effect: "workload", env, timeoutMs: null, capture: false,
+    kind: "tilt-up", env, timeoutMs: null, capture: false,
   });
 
 export const tiltCi = async (owner: ProjectOperation, env: Record<string, string>, options: TiltCiOptions) => {
-  return runProducerCommand(owner, buildTiltCiArgv(options), { kind: "tilt-ci", effect: "workload", env, timeoutMs: TILT_CI_TIMEOUT_MS });
+  return runOwnedCommand(owner, buildTiltCiArgv(options), { kind: "tilt-ci", env, timeoutMs: TILT_CI_TIMEOUT_MS });
 };

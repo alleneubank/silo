@@ -1,20 +1,22 @@
 import { Database } from "bun:sqlite";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import {
-  existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync,
-} from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import { SiloError } from "../utils/errors";
-import { AllocationSchema, BackendReceiptSchema, ExecutorCompletionSchema, FileReceiptSchema, LaunchSchema, OwnedImageCacheSchema, isOwnedImageCache, matchesResource, resourceReceiptKey } from "./lease_types";
-import type { Allocation, BackendReceipt, Claim, DockerDeletionTarget, ExecutorCompletion, ExecutorContext, FileReceipt, Launch, LifecyclePhase, ObservedBackendReceipt, OwnedImageCache } from "./lease_types";
-import { fileIdentity, FileTargetSchema, literalParentStat, parsePhysicalId, prepareFileTarget, rebindDevice, refreshTargetDevice, stalePlaceholderDevice, type FileRole, type FileTarget } from "./file_target";
-import { OwnedFile, appendSink } from "./owned_file";
+import { AllocationSchema, ExecutorCompletionSchema, FileReceiptSchema, LaunchSchema } from "./lease_types";
+import type { Allocation, Claim, Engine, ExecutorCompletion, ExecutorContext, FileReceipt, Launch, Lifecycle, LifecyclePhase, RunningLaunch } from "./lease_types";
+import { allocationOfRelease14, fileOfRelease14, launchOfRelease14 } from "./release_1_4";
+import { lifecyclePhase, type LaunchState } from "./lifecycle";
+import { observeProcesses } from "./launch_processes";
+import { fileIdentity, fileMissing, isSameTarget, prepareFileTarget, type FileRole, type FileTarget } from "./file_target";
+import { foreignFile, GeneratedFile, readOccupant } from "./generated_file";
 import { assertNoLegacyState, legacyRegistryDirectories, type findLegacyState } from "./legacy_check";
 import { accountStorePath } from "./allocation_domain";
-import { checkPortListenerAbsent, type PortCheckFn } from "./ports";
 import { STORE_BUSY_TIMEOUT_MS } from "./constants";
 import { probeProcess } from "./process_identity";
+import { KILL_SETTLE_MS, waitUntil } from "./process_group";
 import { OperationInterrupts } from "../utils/interrupt";
 
 const MAX_PROJECTS = 10_000;
@@ -139,31 +141,8 @@ type ProjectRow = {
 type ProjectReference = { projectId: string; root: string };
 type AllocatedProjectReference = ProjectReference & { generation: number };
 type OperationRecord = Pick<ProjectRow, "operation_token" | "operation_pid" | "operation_started">;
-type AllocationRow = { snapshot: string; phase: LifecyclePhase; problem: string | null };
+type AllocationRow = { snapshot: string; problem: string | null };
 type JsonRow = { receipt: string };
-
-const CACHE_AUTHORITY = Symbol("image-cache-deletion-authority");
-export interface CacheDeletionCapability { readonly [CACHE_AUTHORITY]: true }
-
-const cleanupRequired = (message: string): never => {
-  throw new SiloError(`CLEANUP_REQUIRED: ${message}; cache receipts and claims retained`, "CLEANUP_REQUIRED");
-};
-
-/** Store authority is an active persisted creation receipt, never a parsed target. */
-const activeImageCache = (db: Database, projectId: string, generation: number, key: string, allocation: Allocation): OwnedImageCache => {
-  const row = db.query<JsonRow, [string, number, string]>("SELECT receipt FROM resources WHERE project_id = ? AND generation = ? AND receipt_key = ? AND deleted = 0").get(projectId, generation, key);
-  if (!row) return cleanupRequired(`no active owned image-cache creation receipt for ${key}`);
-  const receipt = BackendReceiptSchema.parse(JSON.parse(row.receipt));
-  if (!isOwnedImageCache(receipt) || resourceReceiptKey(receipt) !== key) return cleanupRequired("image-cache receipt class or key differs");
-  if (receipt.projectId !== projectId || receipt.generation !== generation || receipt.cluster !== allocation.state.identity.k3dClusterName ||
-    receipt.name !== `k3d-${receipt.cluster}-images` || receipt.id !== receipt.name || !receipt.createdAt ||
-    receipt.engine.endpoint !== allocation.engine?.endpoint || receipt.engine.id !== allocation.engine.id ||
-    receipt.labels["io.silo.project"] !== projectId || receipt.labels["io.silo.generation"] !== String(generation) ||
-    receipt.labels["k3d.cluster"] !== receipt.cluster || receipt.labels["io.silo.creation"] !== receipt.creationToken) {
-    return cleanupRequired(`image-cache receipt ownership differs: ${receipt.name}`);
-  }
-  return receipt;
-};
 
 // A failed nonblocking read on a peer connection can leave an existing
 // Bun/SQLite connection unusable on Darwin. Poll only through a sole connection.
@@ -178,42 +157,23 @@ const selectCompletion = (db: Database, key: Omit<CompletionKey, "storePath">): 
   return row ? ExecutorCompletionSchema.parse(JSON.parse(row.receipt)) : null;
 };
 
-const FILE_AUTHORITY = Symbol("owned-file-authority");
-export interface FileAuthority {
-  readonly [FILE_AUTHORITY]: true;
-  readonly projectId: string;
-  readonly generation: number;
-  assertCurrent(): void;
-  assertPublishing(): void;
-  assertRemoving(): void;
-  receipt(): FileReceipt;
-  checkpoint(receipt: FileReceipt): void;
-}
-
-class RetirementProof {
-  constructor(private readonly owner: ProjectOperation, private readonly generation: number, private readonly token: string, readonly missingRoot: boolean) {}
-  assertFor(owner: ProjectOperation): void {
-    owner.assertCurrent();
-    if (this.owner !== owner || this.generation !== owner.generation || this.token !== owner.token) throw new SiloError("Retirement proof belongs to another operation", "STALE_OPERATION");
-  }
-}
-
 export const digest = (value: string | Uint8Array): string => createHash("sha256").update(value).digest("hex");
 
 /** Only ESRCH proves absence. Permission failures and recycled live PIDs retain claims. */
 export const processAbsent = (pidOrGroup: number): boolean => probeProcess(pidOrGroup) === "absent";
 
-const MAX_SNAPSHOT_BYTES = 1024 * 1024;
-type RootIdentity = { canonical: string; device: string; inode: string; physical: string; hash: string; birthtimeNs: bigint };
+export const problemText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 4096);
+
+type RootIdentity = { canonical: string; hash: string };
 
 const rootIdentity = (root: string): RootIdentity => {
   const canonical = realpathSync(root);
-  const stat = statSync(canonical, { bigint: true });
-  if (!stat.isDirectory()) throw new SiloError(`Project root is not a directory: ${canonical}`, "INVALID_ROOT");
-  const device = String(stat.dev);
-  const inode = String(stat.ino);
-  return { canonical, device, inode, physical: `${device}/${inode}`, hash: digest(canonical), birthtimeNs: stat.birthtimeNs };
+  if (!statSync(canonical).isDirectory()) throw new SiloError(`Project root is not a directory: ${canonical}`, "INVALID_ROOT");
+  return { canonical, hash: digest(canonical) };
 };
+
+/** The column held disk and folder numbers up to silo 1.4, which refuses a project stored like this. */
+const pathIdentity = (rootDigest: string): string => `path:${rootDigest}`;
 
 const databaseVersion = (db: Database, create: boolean): number => {
   const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
@@ -283,164 +243,21 @@ export const openDatabase = (storePath: string, readonly: boolean, create = !rea
   }
 };
 
-const OUTPUT_WAY_OUT = "in silo.toml, set output to a file in another folder of this project: a new one, or one kept for silo output. Another instance name does not help. The claim stays even if that project's folder was deleted.";
+const OUTPUT_WAY_OUT = "In silo.toml, set output to a file in another folder of this project: a new one, or one kept for silo output. Another instance name does not help. The claim stays even if that project's folder was deleted.";
 
 const unallocatedAndUnlocked = (row: ProjectRow): boolean => row.generation === 0 && row.operation_token === null;
-
-const RELEASE_WARNING = "release permanently gives up the project's ports, names, and ID, and any leftover snapshot files moved back will fail with PATH_CONFLICT until removed";
-
-const samePathInodeConflict = (canonical: string, row: ProjectRow): SiloError =>
-  new SiloError(
-    `ROOT_CONFLICT: ${canonical} has a different directory inode than recorded for project ${row.id}. If this project lives on a separate disk that is not mounted, attach that disk first. If the original directory was moved, restore it and run silo down --clean. Only if the original directory was permanently deleted: move this directory aside, remove any recorded snapshot files still on disk (including any default kubeconfig in ~/.kube), and run silo release ${row.id} — ${RELEASE_WARNING}.`,
-    "ROOT_CONFLICT",
-    { details: { projectId: row.id, root: row.root } },
-  );
-
-const samePathLegacyNoSnapshotConflict = (canonical: string, row: ProjectRow): SiloError =>
-  new SiloError(
-    `ROOT_CONFLICT: ${canonical} matched project ${row.id}'s path and inode after a device-number change, but no recorded snapshot file remains on disk and this older record has no stored directory birth time. Nothing is exported on disk for this allocation (only reserved ports and names are held). If this project lives on a separate disk that is not mounted, attach that disk first. Otherwise, to release the reservation and reallocate: move ${canonical} aside, run silo release ${row.id} from another directory (release permanently gives up the project's ports, names, and ID), move the directory back, and rerun silo env or silo up.`,
-    "ROOT_CONFLICT",
-    { details: { projectId: row.id, root: row.root } },
-  );
-
-const samePathProofConflict = (canonical: string, row: ProjectRow, observation: string): SiloError =>
-  new SiloError(
-    `ROOT_CONFLICT: ${canonical} matched project ${row.id}'s path and inode after a device-number change, but ${observation}. If this project lives on a separate disk that is not mounted, attach that disk first. If the original directory or snapshots were moved, edited, or deleted, restore them and run silo down --clean. Only if the original directory was permanently deleted: move this directory aside, remove any recorded snapshot files still on disk (including any default kubeconfig in ~/.kube), and run silo release ${row.id} — ${RELEASE_WARNING}.`,
-    "ROOT_CONFLICT",
-    { details: { projectId: row.id, root: row.root } },
-  );
-
-const differentPathConflict = (canonical: string, row: ProjectRow): SiloError =>
-  new SiloError(
-    `ROOT_CONFLICT: ${canonical} conflicts with recorded root ${row.root} (project ${row.id}). If ${row.root} lives on a separate disk that is not mounted, attach that disk first and run a writable silo command there before retrying. If ${row.root} was moved here, move it back before running silo down --clean. Only if ${row.root} was permanently deleted: remove any remaining recorded snapshot files (including any default kubeconfig in ~/.kube) and run silo release ${row.id} — release permanently gives up that project's ports, names, and ID.`,
-    "ROOT_CONFLICT",
-    { details: { projectId: row.id, root: row.root } },
-  );
-
-const busyPeerConflict = (canonical: string, physical: string, peer: ProjectRow): SiloError =>
-  new SiloError(
-    `ROOT_CONFLICT: ${canonical} cannot claim device/inode ${physical} while project ${peer.id} (${peer.root}) has an active or unrecovered operation (pid ${peer.operation_pid ?? "unknown"}). Wait for that operation to finish (or recover it with silo down in ${peer.root} once its process is absent), then retry.`,
-    "ROOT_CONFLICT",
-    { details: { projectId: peer.id, root: peer.root } },
-  );
-
-const unprovablePeerConflict = (canonical: string, physical: string, peer: ProjectRow, reason: string): SiloError =>
-  new SiloError(
-    `ROOT_CONFLICT: ${canonical} cannot claim device/inode ${physical} because project ${peer.id} (${peer.root}) still holds it and could not be proved at a new device number (${reason}). If ${peer.root} lives on a separate disk that is not mounted, attach that disk first. Otherwise resolve project ${peer.id} in ${peer.root} (restore its directory or snapshots and run silo down --clean, or only if ${peer.root} was permanently deleted, remove its remaining snapshot files and run silo release ${peer.id}, which permanently gives up its ports, names, and ID).`,
-    "ROOT_CONFLICT",
-    { details: { projectId: peer.id, root: peer.root } },
-  );
-
-const pathMissing = (file: string): boolean => {
-  try { lstatSync(file); return false; }
-  catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return true;
-    throw error;
-  }
-};
-
-const fileMatchesInodeAndHash = (filePath: string, expectedDevice: string, expectedInode: string, expectedHash: string): boolean => {
-  let stat;
-  try { stat = lstatSync(filePath, { bigint: true }); }
-  catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return false;
-    throw error;
-  }
-  if (!stat.isFile() || stat.nlink !== 1n || stat.size > BigInt(MAX_SNAPSHOT_BYTES)) return false;
-  if (String(stat.dev) !== expectedDevice || String(stat.ino) !== expectedInode) return false;
-  return digest(readFileSync(filePath)) === expectedHash;
-};
-
-const snapshotMatchesOnDisk = (receipt: FileReceipt, parentDevice: string): boolean => {
-  if (receipt.pending?.action === "publish") {
-    const pendingId = parsePhysicalId(receipt.pending.identity);
-    if (pendingId && (
-      fileMatchesInodeAndHash(receipt.target.path, parentDevice, pendingId.inode, receipt.pending.hash) ||
-      fileMatchesInodeAndHash(receipt.pending.temporary, parentDevice, pendingId.inode, receipt.pending.hash)
-    )) return true;
-  }
-  if (receipt.published !== null) {
-    const publishedId = parsePhysicalId(receipt.published.identity);
-    if (publishedId && fileMatchesInodeAndHash(receipt.target.path, parentDevice, publishedId.inode, receipt.published.hash)) {
-      return true;
-    }
-  }
-  return false;
-};
-
-type ContinuityResult = { ok: true } | { ok: false; kind: "proof" | "legacy-no-snapshot"; observation: string };
-
-/**
- * Proves an unmoved allocated directory after a volume st_dev change.
- * Prefers silo-authored in-root snapshots on the root's own device (inode +
- * SHA-256 committing to projectId). When no snapshot remains on disk (failed
- * first up or interrupted final delete), requires a stored rootBirthtimeNs
- * matching the directory's non-zero birth time; legacy 1.4.x records without
- * rootBirthtimeNs refuse rather than matching on age alone.
- */
-const verifyRootContinuity = (db: Database, row: ProjectRow, identity: RootIdentity): ContinuityResult => {
-  assert(row.generation > 0, "Root continuity proof applies to allocated projects");
-  const receipts = db.query<JsonRow, [string, number]>(
-    "SELECT receipt FROM files WHERE project_id = ? AND generation = ?",
-  ).all(row.id, row.generation).map(r => FileReceiptSchema.parse(JSON.parse(r.receipt)));
-
-  const snapshots = receipts.filter(r => r.target.base === row.root && r.role !== "config");
-  let expectedSnapshots = 0;
-  for (const snapshot of snapshots) {
-    const expectsOnDisk = snapshot.pending?.action === "publish"
-      || (snapshot.pending === null && snapshot.published !== null)
-      || (snapshot.pending?.action === "delete" && snapshot.published !== null && !pathMissing(snapshot.target.path));
-    if (!expectsOnDisk) continue;
-    expectedSnapshots += 1;
-    const parentStat = literalParentStat(snapshot.target);
-    if (!parentStat || String(parentStat.dev) !== identity.device || String(parentStat.ino) !== snapshot.target.parentInode) continue;
-    if (snapshotMatchesOnDisk(snapshot, identity.device)) return { ok: true };
-  }
-  if (expectedSnapshots > 0) {
-    return { ok: false, kind: "proof", observation: "no recorded snapshot file could be verified" };
-  }
-
-  // No snapshot remains on disk: require stored rootBirthtimeNs, never config bytes or age alone.
-  const record = readAllocation(db, row);
-  if (!record) {
-    return { ok: false, kind: "proof", observation: "no recorded snapshot file remains and no allocation exists" };
-  }
-  if (record.allocation.rootBirthtimeNs === undefined) {
-    return { ok: false, kind: "legacy-no-snapshot", observation: "no recorded snapshot file remains on disk and this older record has no stored directory birth time" };
-  }
-  if (identity.birthtimeNs === 0n) {
-    return { ok: false, kind: "proof", observation: "no recorded snapshot file remains and the filesystem reports no directory birth time" };
-  }
-  return String(identity.birthtimeNs) === record.allocation.rootBirthtimeNs
-    ? { ok: true }
-    : { ok: false, kind: "proof", observation: "no recorded snapshot file remains and the directory birth time does not match the allocation" };
-};
 
 const lookupProject = (db: Database, root: RootIdentity): ProjectRow | null => {
   const row = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND digest = ?").get(root.hash);
   if (!row) return null;
-  if (row.root !== root.canonical) throw differentPathConflict(root.canonical, row);
-  if (row.physical_root !== root.physical) {
-    if (unallocatedAndUnlocked(row)) return null;
-    const parsed = parsePhysicalId(row.physical_root);
-    if (!parsed || parsed.inode !== root.inode) throw samePathInodeConflict(root.canonical, row);
-    if (row.generation > 0) {
-      const proof = verifyRootContinuity(db, row, root);
-      if (!proof.ok) {
-        if (proof.kind === "legacy-no-snapshot") throw samePathLegacyNoSnapshotConflict(root.canonical, row);
-        throw samePathProofConflict(root.canonical, row, proof.observation);
-      }
-    }
-  }
+  assert.equal(row.root, root.canonical, "Two project paths have the same digest");
   // Older versions left rows at generation zero after successful cleanup.
   if (unallocatedAndUnlocked(row) && db.query("SELECT 1 FROM allocations WHERE project_id = ? LIMIT 1").get(row.id)) return null;
   return row;
 };
 
 const assertRootMissing = ({ id, root }: ProjectRow): void => {
-  if (!pathMissing(root)) {
+  if (!fileMissing(root)) {
     throw new SiloError(`Project ${id} still has a root at ${root}. Run silo down --clean from that project.`, "PROJECT_ROOT_EXISTS");
   }
 };
@@ -453,237 +270,84 @@ const takeOperation = (db: Database, projectId: string, token: string): void => 
     .run(token, process.pid, new Date().toISOString(), projectId);
 };
 
-/** Called in the writer transaction after retirement proof or for an idle legacy row. */
+/** Deletes the record and everything it reserved; called in a write transaction. */
 const discardProject = (db: Database, projectId: string): void => {
-  // Leave claims, uncertain sinks and active resources to block deletion through their foreign keys.
-  db.query("DELETE FROM resources WHERE project_id = ? AND deleted = 1").run(projectId);
-  for (const table of ["completions", "launches", "files", "allocations"]) {
+  for (const table of ["claims", "completions", "launches", "files", "resources", "sinks", "allocations"]) {
     db.query(`DELETE FROM ${table} WHERE project_id = ?`).run(projectId);
   }
   db.query("DELETE FROM projects WHERE id = ?").run(projectId);
 };
 
-type FileTargetUpdate = { role: string; oldKey: string; newKey: string; receipt: FileReceipt; target: FileTarget };
-type SinkTargetUpdate = { oldKey: string; newKey: string; receipt: string; target: FileTarget };
+const storedByRelease14 = (row: ProjectRow): boolean => row.physical_root !== pathIdentity(row.digest);
 
-const rebindFileReceipt = (receipt: FileReceipt, refreshed: { target: FileTarget; oldDevice: string; newDevice: string }): FileReceipt => ({
-  ...receipt,
-  target: refreshed.target,
-  published: receipt.published ? { ...receipt.published, identity: rebindDevice(receipt.published.identity, refreshed.oldDevice, refreshed.newDevice) } : null,
-  pending: receipt.pending?.action === "publish"
-    ? { ...receipt.pending, identity: rebindDevice(receipt.pending.identity, refreshed.oldDevice, refreshed.newDevice) }
-    : receipt.pending,
-});
-
-const tryRootIdentity = (root: string): { ok: true; identity: RootIdentity } | { ok: false; missing: boolean; reason: string } => {
-  try { return { ok: true, identity: rootIdentity(root) }; }
-  catch (error) {
-    const code = error instanceof Error && "code" in error ? String(error.code) : "";
-    if (code === "ENOENT" || code === "ENOTDIR") return { ok: false, missing: true, reason: "its recorded directory is missing" };
-    if (error instanceof SiloError && error.code === "INVALID_ROOT") return { ok: false, missing: false, reason: "its recorded path is no longer a directory" };
-    return { ok: false, missing: false, reason: `its recorded path could not be read (${code || "unreadable"})` };
-  }
+const readLaunches = (db: Database, project: ProjectRow): Launch[] => {
+  const read = storedByRelease14(project) ? launchOfRelease14 : (stored: unknown) => LaunchSchema.parse(stored);
+  return db.query<JsonRow, [string, number]>("SELECT receipt FROM launches WHERE project_id = ? AND generation = ? ORDER BY rowid").all(project.id, project.generation).map(row => read(JSON.parse(row.receipt)));
 };
 
-const peerDeviceBusy = (peer: ProjectRow): boolean =>
-  peer.operation_token !== null && (peer.operation_pid === null || !processAbsent(peer.operation_pid));
+type AllocationRecord = { allocation: Allocation; problem: string | null };
 
-const rebindTargetToDevice = (target: FileTarget, oldDevice: string, newDevice: string): FileTarget | null => {
-  if (target.parentDevice !== oldDevice) return null;
-  const prefix = `${oldDevice}/${target.parentInode}/`;
-  if (!target.key.startsWith(prefix)) return null;
-  const leaf = target.key.slice(prefix.length);
-  return { ...target, parentDevice: newDevice, key: `${newDevice}/${target.parentInode}/${leaf}` };
-};
-
-const collectTargetUpdates = (db: Database, project: Pick<ProjectRow, "id" | "generation">): { files: FileTargetUpdate[]; sinks: SinkTargetUpdate[] } => {
-  if (project.generation === 0) return { files: [], sinks: [] };
-  const files: FileTargetUpdate[] = [];
-  const fileRows = db.query<{ role: string; receipt: string }, [string, number]>(
-    "SELECT role, receipt FROM files WHERE project_id = ? AND generation = ?",
-  ).all(project.id, project.generation);
-  for (const row of fileRows) {
-    const parsed = FileReceiptSchema.parse(JSON.parse(row.receipt));
-    const refreshed = refreshTargetDevice(parsed.target);
-    if (!refreshed) continue;
-    files.push({
-      role: row.role, oldKey: parsed.target.key, newKey: refreshed.target.key,
-      receipt: rebindFileReceipt(parsed, refreshed), target: refreshed.target,
-    });
-  }
-  const sinks: SinkTargetUpdate[] = [];
-  const sinkRows = db.query<{ target_key: string; receipt: string }, [string, number]>(
-    "SELECT target_key, receipt FROM sinks WHERE project_id = ? AND generation = ?",
-  ).all(project.id, project.generation);
-  for (const row of sinkRows) {
-    const parsed = JSON.parse(row.receipt) as Record<string, unknown>;
-    const target = FileTargetSchema.parse(parsed.target);
-    const refreshed = refreshTargetDevice(target);
-    if (!refreshed) continue;
-    sinks.push({
-      oldKey: row.target_key, newKey: refreshed.target.key,
-      receipt: JSON.stringify({ ...parsed, target: refreshed.target }), target: refreshed.target,
-    });
-  }
-  return { files, sinks };
-};
-
-/**
- * Parks one stale project's physical_root onto its unique `stale:<id>:<dev>`
- * placeholder without reading the peer's disk. Keeps its inode, ports, names,
- * resources, and operation token intact.
- */
-const parkPeerRoot = (db: Database, peer: ProjectRow): void => {
-  const parsed = parsePhysicalId(peer.physical_root);
-  assert(parsed !== null, "Active project physical_root must parse");
-  const placeholder = stalePlaceholderDevice(peer.id, parsed.device);
-  db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(`${placeholder}/${parsed.inode}`, peer.id);
-};
-
-/**
- * Parks one stale file-target claim (and its owning files/sinks row) onto the
- * holder's unique placeholder without reading the peer's disk. Returns false
- * when the holder recorded the same canonical parent and folded leaf (a live
- * PATH_CONFLICT).
- */
-const parkPeerFileTarget = (db: Database, peerId: string, peerGeneration: number, key: string, requesterTarget: FileTarget): boolean => {
-  const requesterLeaf = path.basename(requesterTarget.path).toLowerCase();
-  const samePath = (target: FileTarget): boolean =>
-    target.parent === requesterTarget.parent && path.basename(target.path).toLowerCase() === requesterLeaf;
-
-  const fileRows = db.query<{ role: string; receipt: string }, [string, number]>(
-    "SELECT role, receipt FROM files WHERE project_id = ? AND generation = ?",
-  ).all(peerId, peerGeneration);
-  for (const row of fileRows) {
-    const parsed = FileReceiptSchema.parse(JSON.parse(row.receipt));
-    if (parsed.target.key !== key) continue;
-    if (samePath(parsed.target)) return false;
-    const placeholder = stalePlaceholderDevice(peerId, parsed.target.parentDevice);
-    const rebound = rebindTargetToDevice(parsed.target, parsed.target.parentDevice, placeholder);
-    assert(rebound !== null, "File target key must match its parentDevice/parentInode prefix");
-    const nextReceipt = rebindFileReceipt(parsed, { target: rebound, oldDevice: parsed.target.parentDevice, newDevice: placeholder });
-    db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(key, peerId, peerGeneration);
-    db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(FileReceiptSchema.parse(nextReceipt)), peerId, peerGeneration, row.role);
-    db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, ?, 0)").run(rebound.key, peerId, peerGeneration);
-    return true;
-  }
-
-  const sinkRows = db.query<{ target_key: string; receipt: string }, [string, number]>(
-    "SELECT target_key, receipt FROM sinks WHERE project_id = ? AND generation = ?",
-  ).all(peerId, peerGeneration);
-  for (const row of sinkRows) {
-    if (row.target_key !== key) continue;
-    const parsed = JSON.parse(row.receipt) as Record<string, unknown>;
-    const target = FileTargetSchema.parse(parsed.target);
-    if (samePath(target)) return false;
-    const placeholder = stalePlaceholderDevice(peerId, target.parentDevice);
-    const rebound = rebindTargetToDevice(target, target.parentDevice, placeholder);
-    assert(rebound !== null, "Sink target key must match its parentDevice/parentInode prefix");
-    db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(key, peerId, peerGeneration);
-    db.query("UPDATE sinks SET target_key = ?, receipt = ? WHERE project_id = ? AND generation = ? AND target_key = ?")
-      .run(rebound.key, JSON.stringify({ ...parsed, target: rebound }), peerId, peerGeneration, key);
-    db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, ?, 0)").run(rebound.key, peerId, peerGeneration);
-    return true;
-  }
-  return false;
-};
-
-/**
- * Atomically refreshes one proven project's physical_root and file/sink
- * targets inside the caller's BEGIN IMMEDIATE transaction without reading any
- * peer's disk. Any peer holding a needed physical_root or distinct-path
- * file-target key has that one stale entry parked on its own placeholder.
- */
-const refreshProvenProject = (db: Database, project: ProjectRow, newPhysical: string): void => {
-  if (project.physical_root !== newPhysical) {
-    const occupant = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND physical_root = ?").get(newPhysical);
-    if (occupant && occupant.id !== project.id) parkPeerRoot(db, occupant);
-    db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(newPhysical, project.id);
-  }
-
-  const { files: fileUpdates, sinks: sinkUpdates } = collectTargetUpdates(db, project);
-  if (fileUpdates.length === 0 && sinkUpdates.length === 0) return;
-
-  const claimTarget = (key: string, target: FileTarget): void => {
-    const holder = db.query<{ project_id: string; generation: number; root: string }, [string]>(
-      "SELECT claims.project_id, claims.generation, projects.root FROM claims JOIN projects ON projects.id = claims.project_id WHERE claims.domain = 'file-target' AND claims.resource = ?",
-    ).get(key);
-    if (holder && (holder.project_id === project.id || !parkPeerFileTarget(db, holder.project_id, holder.generation, key, target))) {
-      throw new SiloError(`PATH_CONFLICT: file-target/${key} belongs to ${holder.root}; choose another name or output.`, "PATH_CONFLICT", { details: { owner: holder.root, resource: { domain: "file-target", resource: key } } });
-    }
-    db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES ('file-target', ?, ?, ?, 0)").run(key, project.id, project.generation);
-  };
-
-  for (const u of fileUpdates) {
-    db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(u.oldKey, project.id, project.generation);
-  }
-  for (const u of sinkUpdates) {
-    db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(u.oldKey, project.id, project.generation);
-    db.query("DELETE FROM sinks WHERE project_id = ? AND generation = ? AND target_key = ?").run(project.id, project.generation, u.oldKey);
-  }
-  for (const u of fileUpdates) {
-    db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(FileReceiptSchema.parse(u.receipt)), project.id, project.generation, u.role);
-    claimTarget(u.newKey, u.target);
-  }
-  for (const u of sinkUpdates) {
-    db.query("INSERT INTO sinks (project_id, generation, target_key, receipt) VALUES (?, ?, ?, ?)").run(project.id, project.generation, u.newKey, u.receipt);
-    claimTarget(u.newKey, u.target);
-  }
-};
-
-const clearRootConflicts = (db: Database, root: RootIdentity): void => {
-  // Discard idle rows for this canonical path first.
-  const sameDigest = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND digest = ?").all(root.hash);
-  for (const row of sameDigest) {
-    if (!unallocatedAndUnlocked(row)) throw differentPathConflict(root.canonical, row);
-    discardProject(db, row.id);
-  }
-  const occupant = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE retired = 0 AND physical_root = ?").get(root.physical);
-  if (!occupant) return;
-
-  const probe = tryRootIdentity(occupant.root);
-  if (!probe.ok) {
-    if (unallocatedAndUnlocked(occupant)) { discardProject(db, occupant.id); return; }
-    throw probe.missing ? differentPathConflict(root.canonical, occupant) : unprovablePeerConflict(root.canonical, root.physical, occupant, probe.reason);
-  }
-  if (probe.identity.canonical !== occupant.root) {
-    if (unallocatedAndUnlocked(occupant)) { discardProject(db, occupant.id); return; }
-    throw unprovablePeerConflict(root.canonical, root.physical, occupant, "its recorded path now resolves elsewhere");
-  }
-  if (probe.identity.physical === occupant.physical_root) {
-    throw differentPathConflict(root.canonical, occupant);
-  }
-  if (unallocatedAndUnlocked(occupant)) { discardProject(db, occupant.id); return; }
-  if (peerDeviceBusy(occupant)) throw busyPeerConflict(root.canonical, root.physical, occupant);
-  const parsed = parsePhysicalId(occupant.physical_root);
-  if (!parsed || parsed.inode !== probe.identity.inode) {
-    throw unprovablePeerConflict(root.canonical, root.physical, occupant, "its directory inode differs");
-  }
-  if (occupant.generation > 0) {
-    let proof: ContinuityResult;
-    try { proof = verifyRootContinuity(db, occupant, probe.identity); }
-    catch (error) {
-      const code = error instanceof Error && "code" in error ? String(error.code) : "unreadable";
-      throw unprovablePeerConflict(root.canonical, root.physical, occupant, `its recorded files could not be read (${code})`);
-    }
-    if (!proof.ok) throw unprovablePeerConflict(root.canonical, root.physical, occupant, proof.observation);
-  }
-  refreshProvenProject(db, occupant, probe.identity.physical);
-};
-
-const readAllocation = (db: Database, project: ProjectRow): { allocation: Allocation; phase: LifecyclePhase; problem: string | null } | null => {
+const readAllocation = (db: Database, project: ProjectRow): AllocationRecord | null => {
   if (project.generation === 0) return null;
-  const row = db.query<AllocationRow, [string, number]>("SELECT snapshot, phase, problem FROM allocations WHERE project_id = ? AND generation = ?").get(project.id, project.generation);
+  const key: [string, number] = [project.id, project.generation];
+  const row = db.query<AllocationRow & { phase: string }, typeof key>("SELECT snapshot, phase, problem FROM allocations WHERE project_id = ? AND generation = ?").get(...key);
   if (!row) throw new SiloError("Committed allocation is missing; refusing recovery", "LEASE_STORE_UNAVAILABLE");
-  return { allocation: AllocationSchema.parse(JSON.parse(row.snapshot)), phase: row.phase, problem: row.problem };
+  const snapshot: unknown = JSON.parse(row.snapshot);
+  if (!storedByRelease14(project)) return { allocation: AllocationSchema.parse(snapshot), problem: row.problem };
+  const launches = db.query<JsonRow, typeof key>("SELECT receipt FROM launches WHERE project_id = ? AND generation = ?").all(...key).map((launch): unknown => JSON.parse(launch.receipt));
+  const liveResources = db.query("SELECT 1 FROM resources WHERE project_id = ? AND generation = ? AND deleted = 0 LIMIT 1").get(...key) !== null;
+  return { allocation: allocationOfRelease14(snapshot, { phase: row.phase, launches, liveResources }), problem: row.problem };
+};
+
+/** A folder nobody may look at is not known to be gone. */
+const rootIsGone = (root: string): boolean => {
+  try { return fileMissing(root); }
+  catch (error) {
+    if (error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM")) return false;
+    throw error;
+  }
+};
+
+/** Converts a project stored by silo 1.4, which refuses it from then on. */
+const adoptProject = (db: Database, row: ProjectRow): ProjectRow => {
+  if (!storedByRelease14(row)) return row;
+  const adopted = { ...row, physical_root: pathIdentity(row.digest) };
+  const current = readAllocation(db, row);
+  const launches = readLaunches(db, row);
+  // Nothing reads an earlier generation, whose cleanup preceded this one.
+  for (const table of ["completions", "launches", "files", "resources", "sinks", "allocations"]) {
+    db.query(`DELETE FROM ${table} WHERE project_id = ? AND generation != ?`).run(row.id, row.generation);
+  }
+  db.query("DELETE FROM claims WHERE project_id = ? AND domain = 'file-target'").run(row.id);
+  for (const table of ["resources", "sinks"]) db.query(`DELETE FROM ${table} WHERE project_id = ?`).run(row.id);
+  for (const file of db.query<{ role: string; receipt: string }, [string]>("SELECT role, receipt FROM files WHERE project_id = ?").all(row.id)) {
+    const { receipt, temporary } = fileOfRelease14(JSON.parse(file.receipt));
+    if (temporary) rmSync(temporary, { force: true });
+    db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND role = ?").run(JSON.stringify(receipt), row.id, file.role);
+  }
+  for (const launch of launches) db.query("UPDATE launches SET receipt = ? WHERE project_id = ? AND id = ?").run(JSON.stringify(launch), row.id, launch.id);
+  if (current) db.query("UPDATE allocations SET snapshot = ? WHERE project_id = ?").run(JSON.stringify(current.allocation), row.id);
+  db.query("UPDATE projects SET physical_root = ? WHERE id = ?").run(adopted.physical_root, row.id);
+  return adopted;
+};
+
+/** Compares the process with the recorded one, because its number alone may name another program by now. */
+const launchState = (launch: Launch, completion: ExecutorCompletion | null): LaunchState => {
+  // Nobody granted a planned command, so it never ran.
+  if (launch.phase !== "running") return "ended";
+  const { supervisor, group } = observeProcesses(launch);
+  if (supervisor === "ours" || group === "ours") return "live";
+  if (supervisor === "unknown" || group === "unknown") return "unknown";
+  return completion ? "ended" : "unrecorded-end";
 };
 
 export type ProjectInspection = {
   schemaVersion: 1; projectId: string; root: string; generation: number;
   phase: LifecyclePhase | "unallocated"; problem: string | null;
   operation: { token: string; pid: number | null; startedAt: string | null } | null;
-  allocation: Allocation | null; claims: Claim[]; resources: (BackendReceipt & { deleted: boolean })[]; launches: Launch[];
-  files: FileReceipt[]; sinks: unknown[];
+  allocation: Allocation | null; claims: Claim[]; launches: Launch[]; files: FileReceipt[];
+  /** Always empty: silo 1.4 kept records here that nothing needs. */
+  resources: []; sinks: [];
   completions: ExecutorCompletion[];
 };
 
@@ -692,16 +356,12 @@ type OperationOptions = {
   legacyInputs?: Parameters<typeof findLegacyState>[1];
   recover?: boolean;
   executorEntrypoint?: string;
-  listenerProbe?: PortCheckFn;
 };
 
 /** The sole mutation capability: every effect is fenced by this root, generation and operation. */
 export class ProjectOperation {
   private closed = false;
   private sealedInterruptionRow: AllocationRow | null = null;
-  private readonly cacheCapabilities = new WeakMap<CacheDeletionCapability, { key: string; generation: number; token: string }>();
-  private readonly cacheCreations = new Set<string>();
-  private mutationState: "active" | "allocating" | "proving-retirement" | "retiring" = "active";
 
   private constructor(
     private readonly db: Database,
@@ -710,7 +370,6 @@ export class ProjectOperation {
     readonly token: string,
     readonly executorEntrypoint: string,
     readonly completionJournal: "account" | "parent",
-    private readonly listenerProbe: PortCheckFn,
     private readonly protectedDirectories: readonly string[],
   ) {
     const connections = operationConnections.get(storePath) ?? new Set<Database>();
@@ -727,7 +386,7 @@ export class ProjectOperation {
 
   private interruptionRow(): AllocationRow | null {
     if (this.closed) return this.sealedInterruptionRow;
-    return this.db.query<AllocationRow, [string, number]>("SELECT snapshot, phase, problem FROM allocations WHERE project_id = ? AND generation = ?").get(this.projectId, this.generation);
+    return this.db.query<AllocationRow, [string, number]>("SELECT snapshot, problem FROM allocations WHERE project_id = ? AND generation = ?").get(this.projectId, this.generation);
   }
 
   private recordInterruption(error: unknown): void {
@@ -740,12 +399,12 @@ export class ProjectOperation {
     const db = this.closed ? openDatabase(this.storePath, false, false) : this.db;
     try {
       withStoreBusy(this.storePath, () => db.transaction(() => {
-        db.query(`UPDATE allocations SET phase = 'cleanup-required', problem = ?
+        db.query(`UPDATE allocations SET problem = ?
           WHERE project_id = ? AND generation = ? AND EXISTS (
             SELECT 1 FROM projects WHERE id = ? AND generation = ?
               AND (operation_token = ? OR (operation_token IS NULL
-                AND snapshot = ? AND phase = ? AND problem IS ?)))`)
-          .run((error instanceof Error ? error.message : String(error)).slice(0, 4096), this.projectId, this.generation, this.projectId, this.generation, this.token, row.snapshot, row.phase, row.problem);
+                AND snapshot = ? AND problem IS ?)))`)
+          .run(problemText(error), this.projectId, this.generation, this.projectId, this.generation, this.token, row.snapshot, row.problem);
       }).immediate());
     } finally { if (this.closed) db.close(); }
   }
@@ -773,17 +432,17 @@ export class ProjectOperation {
         let row = lookupProject(db, identity);
         if (!row && existingOnly) return null;
         if (!row) {
-          clearRootConflicts(db, identity);
+          const idle = db.query<{ id: string }, [string]>("SELECT id FROM projects WHERE retired = 0 AND digest = ?").get(identity.hash);
+          if (idle) discardProject(db, idle.id);
           const count = db.query<{ count: number }, []>("SELECT count(*) AS count FROM projects").get()!.count;
           if (count >= MAX_PROJECTS) throw new SiloError("Lease store project limit reached", "STORE_FULL");
-          db.query("INSERT INTO projects (id, root, digest, physical_root) VALUES (?, ?, ?, ?)").run(randomUUID(), identity.canonical, identity.hash, identity.physical);
+          db.query("INSERT INTO projects (id, root, digest, physical_root) VALUES (?, ?, ?, ?)").run(randomUUID(), identity.canonical, identity.hash, pathIdentity(identity.hash));
           row = lookupProject(db, identity)!;
         }
         if (!operationAvailable(row, options.recover === true)) {
           throw new SiloError(`BUSY: project ${row.root} has operation ${row.operation_token} (pid ${row.operation_pid}). Use status; recover through down only after its owner is absent.`, "BUSY");
         }
-        refreshProvenProject(db, row, identity.physical);
-        row = { ...row, physical_root: identity.physical };
+        row = adoptProject(db, row);
         takeOperation(db, row.id, token);
         return { ...row, operation_token: token, operation_pid: process.pid };
       }).immediate();
@@ -791,7 +450,6 @@ export class ProjectOperation {
       return new ProjectOperation(db, storePath, project, token,
         options.executorEntrypoint ?? new URL("../cli.ts", import.meta.url).pathname,
         options.storePath === undefined ? "account" : "parent",
-        options.listenerProbe ?? checkPortListenerAbsent,
         legacyRegistryDirectories(options.legacyInputs),
       );
     } catch (error) {
@@ -802,7 +460,7 @@ export class ProjectOperation {
 
   /** Lists allocated records by stored identity, even when their roots cannot be opened. */
   static listAllocated(storePath = accountStorePath()): AllocatedProjectReference[] {
-    if (pathMissing(storePath)) return [];
+    if (fileMissing(storePath)) return [];
     const db = openDatabase(storePath, true);
     try {
       return withStoreBusy(storePath, () => db.query<AllocatedProjectReference, []>(
@@ -811,47 +469,38 @@ export class ProjectOperation {
     } finally { db.close(); }
   }
 
-  /** Retires the exact missing-root project after proving it has no remaining effects. */
-  static async release(projectId: string, storePath = accountStorePath()): Promise<AllocatedProjectReference> {
+  /** Opens a project whose folder is gone, to clean it up. */
+  static openMissing(projectId: string, storePath = accountStorePath()): ProjectOperation {
     const notFound = () => new SiloError(`No allocated project lease for ID ${projectId}.`, "LEASE_NOT_FOUND");
-    if (pathMissing(storePath)) throw notFound();
+    if (fileMissing(storePath)) throw notFound();
     const db = openDatabase(storePath, false, false);
-    let owner: ProjectOperation | undefined;
-    let project: ProjectRow | undefined;
     const token = randomUUID();
     try {
-      project = withStoreBusy(storePath, () => db.transaction(() => {
+      const project = withStoreBusy(storePath, () => db.transaction(() => {
         const row = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE id = ? AND retired = 0 AND generation > 0").get(projectId);
         if (!row) throw notFound();
         assertRootMissing(row);
         if (!operationAvailable(row, true)) {
-          throw new SiloError(`BUSY: project ${row.id} at ${row.root} has an operation (pid ${row.operation_pid}). Wait for its owner to exit, then retry silo release.`, "BUSY");
+          throw new SiloError(`BUSY: project ${row.id} at ${row.root} has an operation (pid ${row.operation_pid}). Wait for its owner to exit, then retry.`, "BUSY");
         }
+        const adopted = adoptProject(db, row);
         takeOperation(db, row.id, token);
-        return row;
+        return { ...adopted, operation_token: token, operation_pid: process.pid };
       }).immediate());
-      owner = new ProjectOperation(db, storePath, project, token, import.meta.path, "parent", checkPortListenerAbsent, []);
-      owner.retire(await owner.proveRetirement(true));
-      return { projectId, root: project.root, generation: project.generation };
-    } finally {
-      if (owner && project) owner.finishOperation(project);
-      else db.close();
-    }
+      return new ProjectOperation(db, storePath, project, token, import.meta.path, "parent", []);
+    } catch (error) { db.close(); throw error; }
   }
 
-  static prune(storePath = accountStorePath()): ProjectReference[] {
-    if (pathMissing(storePath)) return [];
+  /** Deletes records that reserve nothing: those that silo 1.4 retired, and those never allocated whose folder is gone. */
+  static pruneIdle(storePath = accountStorePath()): ProjectReference[] {
+    if (fileMissing(storePath)) return [];
     const db = openDatabase(storePath, false, false);
     try {
       return withStoreBusy(storePath, () => db.transaction(() => {
-        const candidates = db.query<{ id: string; root: string }, []>("SELECT id, root FROM projects WHERE generation = 0 AND operation_token IS NULL ORDER BY root, id").all();
-        const pruned: ProjectReference[] = [];
-        for (const candidate of candidates) {
-          if (!pathMissing(candidate.root)) continue;
-          discardProject(db, candidate.id);
-          pruned.push({ projectId: candidate.id, root: candidate.root });
-        }
-        return pruned;
+        const idle = db.query<ProjectRow & { retired: number }, []>("SELECT * FROM projects WHERE retired = 1 OR generation = 0 ORDER BY root, id").all()
+          .filter(row => operationAvailable(row, true) && (row.retired === 1 || rootIsGone(row.root)));
+        for (const { id } of idle) discardProject(db, id);
+        return idle.map(({ id, root }) => ({ projectId: id, root }));
       }).immediate());
     } finally { db.close(); }
   }
@@ -865,19 +514,20 @@ export class ProjectOperation {
         if (!project) return null;
         const record = readAllocation(db, project);
         const params: [string, number] = [project.id, project.generation];
-        const records = (table: "resources" | "launches" | "files" | "sinks" | "completions"): JsonRow[] => db.query<JsonRow, typeof params>(`SELECT receipt FROM ${table} WHERE project_id = ? AND generation = ?`).all(...params);
+        const records = (table: "files" | "completions"): JsonRow[] => db.query<JsonRow, typeof params>(`SELECT receipt FROM ${table} WHERE project_id = ? AND generation = ?`).all(...params);
+        const launches = readLaunches(db, project);
+        const completions = records("completions").map(r => ExecutorCompletionSchema.parse(JSON.parse(r.receipt)));
+        const operationAbandoned = project.operation_pid !== null && processAbsent(project.operation_pid);
         return {
           schemaVersion: 1 as const, projectId: project.id, root: project.root, generation: project.generation,
-          phase: record?.phase ?? "unallocated", problem: record?.problem ?? null,
+          phase: record ? lifecyclePhase({ lifecycle: record.allocation.lifecycle, operationAbandoned,
+            launches: launches.map(launch => launchState(launch, completions.find(c => c.launchId === launch.id) ?? null)) }) : "unallocated",
+          problem: record?.problem ?? null,
           operation: project.operation_token ? { token: project.operation_token, pid: project.operation_pid, startedAt: project.operation_started } : null,
           allocation: record?.allocation ?? null,
           claims: db.query<Claim, typeof params>("SELECT domain, resource, is_prefix AS prefix FROM claims WHERE project_id = ? AND generation = ? ORDER BY domain, resource").all(...params).map(c => ({ domain: c.domain, resource: c.resource, ...(c.prefix ? { prefix: true } : {}) })),
-          resources: db.query<JsonRow & { deleted: number }, typeof params>("SELECT receipt, deleted FROM resources WHERE project_id = ? AND generation = ?").all(...params)
-            .map(r => ({ ...BackendReceiptSchema.parse(JSON.parse(r.receipt)), deleted: r.deleted === 1 })),
-          launches: records("launches").map(r => LaunchSchema.parse(JSON.parse(r.receipt))),
-          files: records("files").map(r => FileReceiptSchema.parse(JSON.parse(r.receipt))),
-          sinks: records("sinks").map(r => JSON.parse(r.receipt) as unknown),
-          completions: records("completions").map(r => ExecutorCompletionSchema.parse(JSON.parse(r.receipt))),
+          launches, files: records("files").map(r => FileReceiptSchema.parse(JSON.parse(r.receipt))),
+          resources: [], sinks: [], completions,
         };
       })());
     } finally { db.close(); }
@@ -887,17 +537,17 @@ export class ProjectOperation {
   get root(): string { return this.project.root; }
   get generation(): number { return this.project.generation; }
 
-  private static executorGrant(db: Database, context: ExecutorContext): Extract<Launch, { phase: "granted" }> {
+  private static executorGrant(db: Database, context: ExecutorContext): RunningLaunch {
     if (context.leaderPid !== process.pid || context.groupId !== process.pid) throw new SiloError("Executor does not own the recorded group leader", "STALE_EXECUTOR");
     const project = lookupProject(db, rootIdentity(context.root));
     if (project?.id !== context.projectId || project.generation !== context.generation) throw new SiloError("Executor generation no longer exists", "STALE_EXECUTOR");
     const row = db.query<JsonRow, [string, number, string]>("SELECT receipt FROM launches WHERE project_id = ? AND generation = ? AND id = ?").get(context.projectId, context.generation, context.launchId);
     const launch = row ? LaunchSchema.parse(JSON.parse(row.receipt)) : null;
-    if (launch?.phase !== "granted" || launch.leaderPid !== process.pid || launch.groupId !== context.groupId) throw new SiloError("Executor grant does not match this process", "STALE_EXECUTOR");
+    if (launch?.phase !== "running" || launch.leaderPid !== process.pid || launch.groupId !== context.groupId) throw new SiloError("Executor grant does not match this process", "STALE_EXECUTOR");
     return launch;
   }
 
-  static async validateExecutorGrant(context: ExecutorContext, grant: Extract<Launch, { phase: "granted" }>): Promise<void> {
+  static async validateExecutorGrant(context: ExecutorContext, grant: RunningLaunch): Promise<void> {
     await assertNoLegacyState(context.root);
     const storePath = accountStorePath();
     const db = openDatabase(storePath, true);
@@ -905,31 +555,10 @@ export class ProjectOperation {
     finally { db.close(); }
   }
 
-  /** Read-only authority check repeated by the actual executor before its final inspect. */
-  static async executorImageCache(context: ExecutorContext, grant: Extract<Launch, { phase: "granted" }>): Promise<OwnedImageCache> {
-    await assertNoLegacyState(context.root);
-    const storePath = accountStorePath();
-    const db = openDatabase(storePath, true);
-    try {
-      return withStoreBusy(storePath, () => {
-        assert.deepEqual(this.executorGrant(db, context), grant, "Executor grant differs from its durable receipt");
-        const target = grant.deletionTarget;
-        if (grant.effect !== "delete" || target?.kind !== "image-cache") return cleanupRequired("executor lacks an image-cache target");
-        const row = db.query<AllocationRow, [string, number]>("SELECT snapshot, phase, problem FROM allocations WHERE project_id = ? AND generation = ?").get(context.projectId, context.generation);
-        if (!row) return cleanupRequired("executor allocation is absent");
-        const receipt = activeImageCache(db, context.projectId, context.generation, target.receiptKey, AllocationSchema.parse(JSON.parse(row.snapshot)));
-        if (resourceReceiptKey(target.receipt) !== target.receiptKey) return cleanupRequired("executor target key differs");
-        assert.deepEqual(receipt, target.receipt, "Executor target differs from its active creation receipt");
-        assert.deepEqual(grant.command, ["docker", "volume", "rm", receipt.name], "Executor cache command differs from receipt");
-        return receipt;
-      });
-    } finally { db.close(); }
-  }
-
   /** Refusal is journaled only if the parent durably granted this exact executor. */
   static async recordExecutorRefusal(context: ExecutorContext): Promise<void> {
     const launch = this.inspect(context.root)?.launches.find(launch => launch.id === context.launchId);
-    if (launch?.phase !== "granted" || launch.leaderPid !== context.leaderPid || launch.groupId !== context.groupId) return;
+    if (launch?.phase !== "running" || launch.leaderPid !== context.leaderPid || launch.groupId !== context.groupId) return;
     await this.recordExecutorCompletion(context, { started: false, exitCode: 77, completedAt: new Date().toISOString() });
   }
 
@@ -978,51 +607,30 @@ export class ProjectOperation {
     return selectCompletion(this.db, { projectId: this.projectId, generation: this.generation, launchId });
   }
 
-  applyCompletions(): void {
+  /** Records each command that has ended since the last look, also when nobody recorded how. */
+  settleLaunches(): void {
     for (const launch of this.launches()) {
-      if (launch.phase !== "granted") continue;
+      if (launch.phase === "planned") { this.storeLaunch({ ...launch, phase: "ended", exitCode: null }); continue; }
+      if (launch.phase !== "running") continue;
       const completion = this.executorCompletion(launch.id);
-      if (!completion) continue;
-      assert.deepEqual([completion.projectId, completion.generation, completion.leaderPid, completion.groupId], [this.projectId, this.generation, launch.leaderPid, launch.groupId], "Completion provenance differs from the grant");
-      this.checkpointLaunch({ ...launch, phase: "exited", started: completion.started, exitCode: completion.exitCode, reconciled: !completion.started || launch.effect === "none" });
-    }
-    // Completion import must be sufficient after a crash; there may be no
-    // remaining object on which to execute another successful retry.
-    for (const launch of this.launches()) {
-      if (launch.phase === "exited" && launch.effect === "delete" && launch.exitCode === 0 && launch.deletionTarget?.kind !== "image-cache") this.reconcileDeletion(launch);
+      const state = launchState(launch, completion);
+      if (state === "ended" || state === "unrecorded-end") this.endLaunch(launch, completion?.exitCode ?? null);
     }
   }
 
-  recordCommandResult(result: Extract<Launch, { phase: "exited" }>): Extract<Launch, { phase: "exited" }> {
-    if (this.completionJournal === "parent") { this.checkpointLaunch(result); return result; }
-    this.applyCompletions();
-    const recorded = this.launches().find(l => l.id === result.id);
-    if (recorded?.phase !== "exited") throw new SiloError(`CLEANUP_REQUIRED: executor ${result.id} has no durable completion fact; claims retained`, "CLEANUP_REQUIRED");
-    return recorded;
+  /** Records a command whose supervisor exited, and returns the exit code to go by: the executor's own, when it left one. */
+  async recordEnd(launchId: string, supervisorExitCode: number): Promise<number> {
+    const launch = this.launches().find(({ id }) => id === launchId);
+    if (launch?.phase !== "running") throw new SiloError(`Launch ${launchId} is not running in this operation`, "STALE_OPERATION");
+    const gone = await waitUntil(() => ["ended", "unrecorded-end"].includes(launchState(launch, null)), KILL_SETTLE_MS);
+    if (!gone) throw new SiloError(`CLEANUP_REQUIRED: ${launch.kind} lost its supervisor, and processes it started may still run. Run silo down.`, "CLEANUP_REQUIRED");
+    const exitCode = this.executorCompletion(launchId)?.exitCode ?? supervisorExitCode;
+    this.endLaunch(launch, exitCode);
+    return exitCode;
   }
 
-  /** A successful repeat resolves completed deletions of the same target, never creates or unknown requests. */
-  reconcileDeletion(result: Extract<Launch, { phase: "exited" }>): Extract<Launch, { phase: "exited" }> {
-    this.assertMutable();
-    const completed = this.launches().find(launch => launch.id === result.id);
-    assert(completed?.phase === "exited" && completed.exitCode === 0 && completed.effect === "delete", "Deletion reconciliation requires a successful durable result");
-    assert(completed.deletionTarget?.kind !== "image-cache", "Cache deletion reconciles only on exact receipt absence");
-    // Launch rows are append-only. Only intents preceding this success can be
-    // retries it resolves; a later failed request must retain its uncertainty.
-    const earlier = this.db.query<JsonRow, [string, number, string, number, string]>(`SELECT receipt FROM launches
-      WHERE project_id = ? AND generation = ? AND rowid <= (
-        SELECT rowid FROM launches WHERE project_id = ? AND generation = ? AND id = ?)
-      ORDER BY rowid`).all(this.projectId, this.generation, this.projectId, this.generation, completed.id);
-    for (const row of earlier) {
-      const previous = LaunchSchema.parse(JSON.parse(row.receipt));
-      if (previous.phase === "exited" && previous.exitCode !== null && previous.effect === "delete" &&
-        (previous.terminal || previous.id === completed.id) && previous.kind === completed.kind &&
-        JSON.stringify(previous.command) === JSON.stringify(completed.command) &&
-        JSON.stringify(previous.deletionTarget) === JSON.stringify(completed.deletionTarget)) {
-        this.checkpointLaunch({ ...previous, reconciled: true });
-      }
-    }
-    return { ...completed, reconciled: true };
+  private endLaunch({ id, kind, command }: RunningLaunch, exitCode: number | null): void {
+    this.storeLaunch({ id, kind, command, phase: "ended", exitCode });
   }
 
   assertCurrent(): void {
@@ -1033,19 +641,21 @@ export class ProjectOperation {
     }
   }
 
-  private assertMutable(): void {
-    this.assertCurrent();
-    if (this.mutationState !== "active") throw new SiloError("OPERATION_SEALED: operation is proving or consuming terminal resource ownership", "OPERATION_SEALED");
-  }
-
-  current(): { allocation: Allocation; phase: LifecyclePhase; problem: string | null } | null {
+  current(): AllocationRecord | null {
     this.assertCurrent();
     return readAllocation(this.db, this.project);
   }
 
-  private transaction<T>(run: () => T, sealed = false): T {
+  /** Works out the state afresh; it looks at the recorded processes, so ask once and keep the answer. */
+  phase(): LifecyclePhase {
+    return lifecyclePhase({
+      lifecycle: this.current()!.allocation.lifecycle, operationAbandoned: false,
+      launches: this.launches().map(launch => launchState(launch, this.executorCompletion(launch.id))),
+    });
+  }
+
+  private transaction<T>(run: () => T): T {
     this.assertCurrent();
-    if (!sealed) this.assertMutable();
     return withStoreBusy(this.storePath, () => this.db.transaction(() => { this.assertCurrent(); return run(); }).immediate());
   }
 
@@ -1056,7 +666,7 @@ export class ProjectOperation {
     return new Set([...claimed, ...slotted]);
   }
 
-  private insertClaim(claim: Claim, generation: number, wayOut = "choose another name or output."): void {
+  private insertClaim(claim: Claim, generation: number): void {
     const conflict = this.db.query<{ resource: string; root: string }, [string, string, string, number, string, string]>(
       `SELECT resource, root FROM claims JOIN projects ON projects.id = claims.project_id
        WHERE domain = ? AND (resource = ? OR (is_prefix = 1 AND substr(?, 1, length(resource)) = resource)
@@ -1068,116 +678,98 @@ export class ProjectOperation {
       : null;
     if (conflict || slotHolder) {
       const owner = conflict?.root ?? `a slot run in ${slotHolder!.root}`;
-      const code = claim.domain === "host-port" ? "PORT_CLAIM_CONFLICT" : claim.domain === "file-target" ? "PATH_CONFLICT" : "NAME_CONFLICT";
-      throw new SiloError(`${code}: ${claim.domain}/${claim.resource} belongs to ${owner}; ${wayOut}`, code, { details: { owner, resource: claim } });
+      const code = claim.domain === "host-port" ? "PORT_CLAIM_CONFLICT" : "NAME_CONFLICT";
+      throw new SiloError(`${code}: ${claim.domain}/${claim.resource} belongs to ${owner}; choose another name.`, code, { details: { owner, resource: claim } });
     }
     this.db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES (?, ?, ?, ?, ?)").run(claim.domain, claim.resource, this.projectId, generation, claim.prefix ? 1 : 0);
   }
 
   /** Commits the complete snapshot and all claims, or leaves the prior generation intact. */
-  async allocate(allocation: Allocation, claims: Claim[], targets: { role: FileRole; target: FileTarget }[]): Promise<void> {
-    this.assertMutable();
-    this.mutationState = "allocating";
-    try {
-      if (this.current()) await this.verifyTerminalResources();
-      this.commitAllocation(allocation, claims, targets);
-    } finally { this.mutationState = "active"; }
-  }
-
-  private commitAllocation(allocation: Allocation, claims: Claim[], targets: { role: FileRole; target: FileTarget }[]): void {
+  allocate(allocation: Allocation, claims: Claim[], targets: { role: FileRole; target: FileTarget }[]): void {
     if (claims.length + targets.length > MAX_CLAIMS) throw new SiloError("Allocation exceeds claim limit", "INVALID_CONFIG");
     const previous = this.current();
-    if (previous) {
-      if (this.resources().length > 0 || this.launches().some(l => !l.terminal || !l.reconciled)) {
-        throw new SiloError("CLEANUP_REQUIRED: stop and reconcile retained resources before changing this generation", "CLEANUP_REQUIRED");
-      }
-    }
+    assert(!previous?.allocation.lifecycle.start, "Only a project without anything started may be allocated again");
     const generation = this.db.query<{ next: number }, [string]>("SELECT coalesce(max(generation), 0) + 1 AS next FROM allocations WHERE project_id = ?").get(this.projectId)!.next;
     if (!Number.isSafeInteger(generation)) throw new SiloError("Allocation generation limit reached", "STORE_FULL");
     const receipts = targets.map(({ role, target }): FileReceipt => {
-      this.protectStoreTarget(target);
-      const old = this.fileReceipt(role);
-      if (old && (old.target.key !== target.key || old.target.path !== target.path)) {
-        throw new SiloError(`PATH_CONFLICT: ${role} target changed; down --clean uses its recorded target. Clean before reallocating.`, "PATH_CONFLICT");
-      }
-      const identity = fileIdentity(target.path);
-      if (role === "config") {
-        if (identity === null) throw new SiloError(`Config disappeared: ${target.path}`, "PATH_CHANGED");
-        return { role, target, published: { identity, hash: digest(readFileSync(target.path)), generation }, pending: null };
-      }
-      if (!old && identity !== null) {
-        throw new SiloError(`PATH_CONFLICT: unreceipted file exists: ${target.path}. Inspect its owner; silo will not overwrite or delete it.`, "PATH_CONFLICT");
-      }
-      return { role, target, published: old?.published ?? null, pending: null };
+      const unmarkedHashes = this.fileReceipt(role)?.unmarkedHashes;
+      return { role, target, ...(unmarkedHashes ? { unmarkedHashes } : {}) };
     });
-    const rootBirthtimeNs = allocation.rootBirthtimeNs ?? (() => {
-      const birth = statSync(this.project.root, { bigint: true }).birthtimeNs;
-      return birth > 0n ? String(birth) : undefined;
-    })();
-    const persistedAllocation: Allocation = rootBirthtimeNs === undefined ? allocation : { ...allocation, rootBirthtimeNs };
-    this.transaction(() => {
-      if (previous) {
-        this.releaseGenerationClaims(receipts);
+    for (const receipt of receipts) {
+      if (receipts.some(other => other !== receipt && isSameTarget(other.target, receipt.target))) {
+        throw new SiloError(`PATH_CONFLICT: two generated files, or one and the config, share the path ${receipt.target.path}`, "PATH_CONFLICT");
       }
-      this.db.query("INSERT INTO allocations (project_id, generation, snapshot, phase) VALUES (?, ?, ?, 'reserved')").run(this.projectId, generation, JSON.stringify(AllocationSchema.parse(persistedAllocation)));
+      this.assertUnusedByOthers(receipt.target);
+      if (receipt.role !== "config" && readOccupant(receipt).kind === "foreign") throw foreignFile(receipt.target.path);
+    }
+    for (const old of this.files()) {
+      if (old.role === "config" || receipts.some(next => next.role === old.role && next.target.path === old.target.path)) continue;
+      if (readOccupant(old).kind === "generated") {
+        throw new SiloError(`PATH_CONFLICT: this config no longer uses ${old.target.path}. Run silo down --clean, then retry.`, "PATH_CONFLICT");
+      }
+    }
+    this.transaction(() => {
+      if (previous) this.releaseClaims();
+      this.db.query("INSERT INTO allocations (project_id, generation, snapshot, phase) VALUES (?, ?, ?, 'reserved')").run(this.projectId, generation, JSON.stringify(AllocationSchema.parse(allocation)));
       for (const claim of claims) this.insertClaim(claim, generation);
       for (const receipt of receipts) {
-        this.insertClaim({ domain: "file-target", resource: receipt.target.key }, generation, receipt.role === "env" ? OUTPUT_WAY_OUT : undefined);
+        this.assertUnusedByOthers(receipt.target);
         this.db.query("INSERT INTO files (project_id, generation, role, receipt) VALUES (?, ?, ?, ?)").run(this.projectId, generation, receipt.role, JSON.stringify(receipt));
       }
       this.db.query("UPDATE projects SET generation = ? WHERE id = ? AND operation_token = ? AND generation = ?").run(generation, this.projectId, this.token, this.generation);
-    }, true);
+    });
     this.project = { ...this.project, generation };
   }
 
-  fileReceipt(role: FileRole): FileReceipt | null {
+  private files(): FileReceipt[] {
     this.assertCurrent();
-    const row = this.db.query<JsonRow, [string, number, string]>("SELECT receipt FROM files WHERE project_id = ? AND generation = ? AND role = ?").get(this.projectId, this.generation, role);
-    return row ? FileReceiptSchema.parse(JSON.parse(row.receipt)) : null;
+    return this.db.query<JsonRow, [string, number]>("SELECT receipt FROM files WHERE project_id = ? AND generation = ?").all(this.projectId, this.generation).map(r => FileReceiptSchema.parse(JSON.parse(r.receipt)));
   }
 
-  prepareTarget(base: string, relative: string, role: FileRole | "sink"): FileTarget {
-    this.assertMutable();
+  private fileReceipt(role: FileRole): FileReceipt | undefined {
+    return this.files().find(receipt => receipt.role === role);
+  }
+
+  prepareTarget(base: string, relative: string, role: FileRole): FileTarget {
+    this.assertCurrent();
     return prepareFileTarget(base, relative, role, this.protectedDirectories);
   }
 
-  private checkpointFile(receipt: FileReceipt): void {
-    this.transaction(() => {
-      const old = this.fileReceipt(receipt.role);
-      if (!old || old.target.key !== receipt.target.key || old.target.path !== receipt.target.path) throw new SiloError("File receipt changed", "STALE_OPERATION");
-      this.db.query("UPDATE files SET receipt = ? WHERE project_id = ? AND generation = ? AND role = ?").run(JSON.stringify(FileReceiptSchema.parse(receipt)), this.projectId, this.generation, receipt.role);
-    }, true);
+  /** The root of another project that writes this file. Silo 1.4 claims files in another form, so the recorded paths decide. */
+  otherProjectWriting(target: FileTarget): string | null {
+    const peers = this.db.query<{ root: string; receipt: string }, [string, string]>(
+      `SELECT projects.root, files.receipt FROM files JOIN projects ON projects.id = files.project_id AND projects.generation = files.generation
+       WHERE projects.retired = 0 AND projects.id != ? AND json_extract(files.receipt, '$.target.parent') = ?`,
+    ).all(this.projectId, target.parent);
+    return peers.find(peer => isSameTarget(FileReceiptSchema.parse(JSON.parse(peer.receipt)).target, target))?.root ?? null;
   }
 
-  file(role: Exclude<FileRole, "config">): OwnedFile {
-    const generation = this.generation;
+  private assertUnusedByOthers(target: FileTarget): void {
+    const owner = this.otherProjectWriting(target);
+    if (owner !== null) throw new SiloError(`PATH_CONFLICT: ${target.path} belongs to ${owner}. ${OUTPUT_WAY_OUT}`, "PATH_CONFLICT", { details: { owner, path: target.path } });
+  }
+
+  assertFileWritable(target: FileTarget): void {
+    this.assertCurrent();
+    this.assertUnusedByOthers(target);
+  }
+
+  file(role: Exclude<FileRole, "config">): GeneratedFile {
     const receipt = this.fileReceipt(role);
-    if (!receipt) throw new SiloError(`No owned ${role} target in this allocation`, "PATH_CONFLICT");
-    const assertCurrent = () => {
-      this.assertCurrent();
-      if (this.generation !== generation) throw new SiloError("File capability belongs to an earlier generation", "STALE_OPERATION");
-    };
-    const authority: FileAuthority = {
-      [FILE_AUTHORITY]: true, projectId: this.projectId, generation,
-      assertCurrent,
-      assertPublishing: () => { assertCurrent(); this.assertMutable(); },
-      assertRemoving: () => {
-        assertCurrent();
-        if (this.mutationState === "allocating" || this.mutationState === "proving-retirement") throw new SiloError("File mutation is sealed during resource proof", "OPERATION_SEALED");
-      },
-      receipt: () => { assertCurrent(); return this.fileReceipt(role)!; },
-      checkpoint: next => {
-        assertCurrent();
-        assert(next.role === role && next.target.key === receipt.target.key && next.target.path === receipt.target.path, "Owned file target and role are immutable");
-        this.checkpointFile(next);
-      },
-    };
-    return new OwnedFile(authority);
+    if (!receipt) throw new SiloError(`This allocation has no ${role} file`, "PATH_CONFLICT");
+    return new GeneratedFile(this, receipt);
+  }
+
+  /** Deletes the generated files and returns the paths where it left a file of somebody else. */
+  removeFiles(): string[] {
+    return this.files().filter(receipt => receipt.role !== "config")
+      .filter(receipt => new GeneratedFile(this, receipt).remove().leftForeign)
+      .map(receipt => receipt.target.path);
   }
 
   launches(): Launch[] {
     this.assertCurrent();
-    return this.db.query<JsonRow, [string, number]>("SELECT receipt FROM launches WHERE project_id = ? AND generation = ?").all(this.projectId, this.generation).map(r => LaunchSchema.parse(JSON.parse(r.receipt)));
+    return readLaunches(this.db, this.project);
   }
 
   resourceClaims(): Claim[] {
@@ -1185,326 +777,108 @@ export class ProjectOperation {
     return this.db.query<Claim, [string, number]>("SELECT domain, resource, is_prefix AS prefix FROM claims WHERE project_id = ? AND generation = ?").all(this.projectId, this.generation).map(c => ({ domain: c.domain, resource: c.resource, ...(c.prefix ? { prefix: true } : {}) }));
   }
 
-  planLaunch(input: Pick<Launch, "kind" | "command" | "effect"> & { deletionTarget?: DockerDeletionTarget }): Extract<Launch, { phase: "planned" }> {
-    assert(input.deletionTarget === undefined || input.effect === "delete", "Only a deletion may carry a deletion target");
-    assert(!input.deletionTarget || input.deletionTarget.kind === "container" || input.deletionTarget.kind === "network", "Generic launch planning excludes cache targets");
-    const { kind, command, effect, deletionTarget } = input;
-    return this.insertLaunch({ kind, command, effect, ...(deletionTarget ? { deletionTarget } : {}) });
-  }
-
-  planImageCacheCreation(): Extract<Launch, { phase: "planned" }> {
-    const cluster = this.current()?.allocation.state.identity.k3dClusterName;
-    if (!cluster || !this.current()?.allocation.engine) return cleanupRequired("cache creation requires a recorded cluster and engine");
-    const creation = { token: randomUUID(), cluster, name: `k3d-${cluster}-images` };
-    const launch = this.insertLaunch({ kind: "k3d-image-cache-create", effect: "create", cacheCreation: creation,
-      command: ["docker", "volume", "create", "--label", `io.silo.project=${this.projectId}`,
-        "--label", `io.silo.generation=${this.generation}`, "--label", `k3d.cluster=${cluster}`,
-        "--label", `io.silo.creation=${creation.token}`, creation.name] });
-    this.cacheCreations.add(launch.id);
-    return launch;
-  }
-
-  authorizeImageCacheDeletion(receiptKey: string): CacheDeletionCapability {
-    return this.transaction(() => {
-      activeImageCache(this.db, this.projectId, this.generation, receiptKey, this.current()!.allocation);
-      const capability: CacheDeletionCapability = { [CACHE_AUTHORITY]: true };
-      this.cacheCapabilities.set(capability, { key: receiptKey, generation: this.generation, token: this.token });
-      return capability;
-    });
-  }
-
-  planImageCacheDeletion(capability: CacheDeletionCapability): Extract<Launch, { phase: "planned" }> {
-    return this.transaction(() => {
-      const binding = this.cacheCapabilities.get(capability);
-      if (!binding || binding.generation !== this.generation || binding.token !== this.token) return cleanupRequired("cache capability belongs to another operation");
-      const receipt = activeImageCache(this.db, this.projectId, this.generation, binding.key, this.current()!.allocation);
-      return this.insertLaunch({ kind: "owned-image-cache-delete", effect: "delete", command: ["docker", "volume", "rm", receipt.name],
-        deletionTarget: { kind: "image-cache", receiptKey: binding.key, receipt } });
-    });
-  }
-
-  private insertLaunch(input: Pick<Launch, "kind" | "command" | "effect" | "deletionTarget" | "cacheCreation">): Extract<Launch, { phase: "planned" }> {
-    const launch: Extract<Launch, { phase: "planned" }> = { ...input, id: randomUUID(), phase: "planned", reconciled: false, terminal: false, supervisorPid: null, leaderPid: null, groupId: null, supervisorIdentity: null, exitCode: null };
+  /** Records a command before it can run. From here on, the project may own something in Docker. */
+  planLaunch({ kind, command }: Pick<Launch, "kind" | "command">): Extract<Launch, { phase: "planned" }> {
+    const launch = { id: randomUUID(), kind, command, phase: "planned" as const };
     this.transaction(() => {
       if (this.launches().length >= MAX_LAUNCHES) {
-        // Only facts whose processes and effects are resolved can be discarded.
-        // Resource/mount history is independent and remains available for audit.
-        for (const old of this.launches().filter(l => l.terminal && l.reconciled)) {
-          this.db.query("DELETE FROM completions WHERE project_id = ? AND generation = ? AND launch_id = ?").run(this.projectId, this.generation, old.id);
-          this.db.query("DELETE FROM launches WHERE project_id = ? AND generation = ? AND id = ?").run(this.projectId, this.generation, old.id);
+        for (const { id } of this.launches().filter(({ phase }) => phase === "ended")) {
+          this.db.query("DELETE FROM completions WHERE project_id = ? AND generation = ? AND launch_id = ?").run(this.projectId, this.generation, id);
+          this.db.query("DELETE FROM launches WHERE project_id = ? AND generation = ? AND id = ?").run(this.projectId, this.generation, id);
         }
       }
-      if (this.launches().length >= MAX_LAUNCHES) throw new SiloError("Launch capacity is occupied by unresolved processes or effects; inspect status and reconcile their exact targets", "STORE_FULL");
+      if (this.launches().length >= MAX_LAUNCHES) throw new SiloError(`More than ${MAX_LAUNCHES} commands of this project have not ended. Run silo down.`, "STORE_FULL");
       this.db.query("INSERT INTO launches (project_id, generation, id, receipt) VALUES (?, ?, ?, ?)").run(this.projectId, this.generation, launch.id, JSON.stringify(LaunchSchema.parse(launch)));
     });
     return launch;
   }
 
-  checkpointLaunch(launch: Launch): void {
-    this.assertMutable();
-    this.storeLaunch(launch);
-  }
+  recordRunning(launch: RunningLaunch): void { this.storeLaunch(launch); }
 
   private storeLaunch(launch: Launch): void {
     this.transaction(() => {
-      const old = this.launches().find(l => l.id === launch.id);
-      if (!old) throw new SiloError("Launch intent no longer belongs to this operation", "STALE_OPERATION");
-      const transitions = { planned: ["planned", "granted", "cancelled"], granted: ["granted", "exited", "resolved"], exited: ["exited"], cancelled: ["cancelled"], resolved: ["resolved"] };
-      assert(transitions[old.phase].includes(launch.phase), `Invalid launch transition: ${old.phase} -> ${launch.phase}`);
-      assert.deepEqual([launch.kind, launch.effect, launch.command, launch.deletionTarget, launch.cacheCreation], [old.kind, old.effect, old.command, old.deletionTarget, old.cacheCreation], "Launch identity is immutable");
-      if (old.phase === "planned" && launch.phase === "granted" && launch.deletionTarget?.kind === "image-cache") {
-        const target = launch.deletionTarget;
-        const receipt = activeImageCache(this.db, this.projectId, this.generation, target.receiptKey, this.current()!.allocation);
-        assert.deepEqual(receipt, target.receipt, "Cache grant requires the unchanged active creation receipt");
-      }
-      if (old.phase !== "planned") assert.deepEqual(
-        [launch.supervisorPid, launch.leaderPid, launch.groupId, launch.supervisorIdentity],
-        [old.supervisorPid, old.leaderPid, old.groupId, old.supervisorIdentity], "Executor identity is immutable",
-      );
-      if (launch.terminal && !old.terminal && !this.launchIsAbsent(launch)) {
-        throw new SiloError("CLEANUP_REQUIRED: executor terminal proof is unavailable", "CLEANUP_REQUIRED");
-      }
-      const next = { ...launch, terminal: old.terminal || launch.terminal, reconciled: old.reconciled || launch.reconciled };
-      const result = this.db.query("UPDATE launches SET receipt = ? WHERE project_id = ? AND generation = ? AND id = ?").run(JSON.stringify(LaunchSchema.parse(next)), this.projectId, this.generation, launch.id);
-      if (result.changes !== 1) throw new SiloError("Launch intent no longer belongs to this operation", "STALE_OPERATION");
-    }, true);
+      const old = this.launches().find(({ id }) => id === launch.id);
+      const next = { planned: ["running", "ended"], running: ["ended"], ended: [] } as const satisfies Record<Launch["phase"], readonly Launch["phase"][]>;
+      assert(old && next[old.phase].some(phase => phase === launch.phase), `Launch ${launch.id} cannot become ${launch.phase}`);
+      this.db.query("UPDATE launches SET receipt = ? WHERE project_id = ? AND generation = ? AND id = ?").run(JSON.stringify(LaunchSchema.parse(launch)), this.projectId, this.generation, launch.id);
+    });
   }
 
-  private launchIsAbsent(launch: Launch): boolean {
-    if (launch.phase === "planned" || launch.phase === "cancelled") return true;
-    return launch.supervisorPid !== null && launch.groupId !== null &&
-      processAbsent(launch.supervisorPid) && processAbsent(-launch.groupId);
-  }
-
-  /** Terminal proof is monotonic: a later reuse of a numeric PID is not this executor. */
-  markLaunchTerminal(id: string): void {
-    this.assertMutable();
-    const launch = this.launches().find(l => l.id === id);
-    if (!launch) throw new SiloError("Launch intent not found", "STALE_OPERATION");
-    this.proveLaunchTerminal(launch);
-  }
-
-  private assertLaunchAbsent(launch: Launch): void {
-    if (!launch.terminal && !this.launchIsAbsent(launch)) {
-      throw new SiloError(`CLEANUP_REQUIRED: recorded executor ${launch.id} is live or unknown`, "CLEANUP_REQUIRED");
-    }
-  }
-
-  private proveLaunchTerminal(launch: Launch): void {
-    if (launch.terminal) return;
-    this.assertLaunchAbsent(launch);
-    if (launch.phase === "planned") this.storeLaunch({ ...launch, phase: "cancelled", terminal: true, reconciled: true });
-    else this.storeLaunch({ ...launch, terminal: true });
-  }
-
-  resources(includeDeleted = false): BackendReceipt[] {
-    this.assertCurrent();
-    return this.db.query<JsonRow, [string, number, number]>("SELECT receipt FROM resources WHERE project_id = ? AND generation = ? AND (? = 1 OR deleted = 0)").all(this.projectId, this.generation, includeDeleted ? 1 : 0).map(r => BackendReceiptSchema.parse(JSON.parse(r.receipt)));
-  }
-
-  recordResources(resources: ObservedBackendReceipt[]): void {
-    if (resources.length > MAX_CLAIMS) throw new SiloError("Too many backend resources", "STORE_FULL");
+  private change(edit: (allocation: Allocation) => Allocation, problem: string | null): void {
     this.transaction(() => {
-      for (const resource of resources) {
-        assert(!isOwnedImageCache(resource), "Generic observations cannot confer cache creation authority");
-        const sameName = this.resources().find(r => r.kind === resource.kind && r.name === resource.name);
-        if (sameName && isOwnedImageCache(sameName)) {
-          if (!matchesResource(sameName, resource)) return cleanupRequired(`owned cache identity changed: ${resource.name}`);
-          continue;
-        }
-        this.insertResource(resource);
-      }
+      const record = readAllocation(this.db, this.project);
+      assert(record, "Only an allocated project has a state");
+      this.db.query("UPDATE allocations SET snapshot = ?, problem = ? WHERE project_id = ? AND generation = ?").run(JSON.stringify(AllocationSchema.parse(edit(record.allocation))), problem, this.projectId, this.generation);
     });
   }
 
-  /** Only a successful direct creator with a durable fact can issue this receipt. */
-  recordImageCacheCreation(launchId: string, observed: ObservedBackendReceipt): OwnedImageCache {
-    return this.transaction(() => {
-      const launch = this.launches().find(l => l.id === launchId);
-      const fact = this.executorCompletion(launchId);
-      if (!this.cacheCreations.has(launchId) || launch?.phase !== "exited" || launch.reconciled || !launch.started || launch.exitCode !== 0 || launch.effect !== "create" ||
-        !launch.cacheCreation || !fact?.started || fact.exitCode !== 0) return cleanupRequired("cache creator has no successful durable completion");
-      const allocation = this.current()!.allocation;
-      const creation = launch.cacheCreation;
-      if (observed.kind !== "volume" || observed.authority !== "observed" || observed.source !== "k3d" ||
-        observed.name !== creation.name || observed.id !== creation.name || !observed.createdAt ||
-        creation.cluster !== allocation.state.identity.k3dClusterName || !allocation.engine ||
-        observed.labels["io.silo.project"] !== this.projectId || observed.labels["io.silo.generation"] !== String(this.generation) ||
-        observed.labels["k3d.cluster"] !== creation.cluster || observed.labels["io.silo.creation"] !== creation.token) {
-        return cleanupRequired(`direct cache creation result differs: ${observed.name}`);
-      }
-      const receipt = OwnedImageCacheSchema.parse({ ...observed, authority: "owned-image-cache", purpose: "k3d-image-cache",
-        creationToken: creation.token, projectId: this.projectId, generation: this.generation, cluster: creation.cluster, engine: allocation.engine });
-      this.insertResource(receipt);
-      this.cacheCreations.delete(launchId);
-      return receipt;
-    });
+  private recordLifecycle(edit: (lifecycle: Lifecycle) => Lifecycle, problem: string | null): void {
+    this.change(allocation => ({ ...allocation, lifecycle: edit(allocation.lifecycle) }), problem);
   }
 
-  private insertResource(resource: BackendReceipt): void {
-    const claimed = this.resourceClaims().some(c => c.domain === resource.kind && (c.resource === resource.name || (c.prefix && resource.name.startsWith(c.resource))));
-    if (!claimed) throw new SiloError(`NAME_CONFLICT: resource lies outside this allocation's claims: ${resource.name}`, "NAME_CONFLICT");
-    const key = resourceReceiptKey(resource);
-    const sameName = this.resources().find(r => r.kind === resource.kind && r.name === resource.name);
-    if (sameName && resourceReceiptKey(sameName) !== key) {
-      if (isOwnedImageCache(sameName) || isOwnedImageCache(resource)) return cleanupRequired(`live cache identity changed: ${resource.name}`);
-      throw new SiloError(`NAME_CONFLICT: live resource identity changed: ${resource.kind}/${resource.name}`, "NAME_CONFLICT");
-    }
-    const old = this.resources(true).find(r => resourceReceiptKey(r) === key || (r.kind !== "volume" && r.kind === resource.kind && r.id === resource.id));
-    if (old && (old.name !== resource.name || old.createdAt !== resource.createdAt || !this.resources().some(r => resourceReceiptKey(r) === resourceReceiptKey(old)))) {
-      throw new SiloError(`NAME_CONFLICT: resource identity changed or reappeared: ${resource.kind}/${resource.name}`, "NAME_CONFLICT");
-    }
-    if (!old) this.db.query("INSERT INTO resources (project_id, generation, kind, name, id, created_at, receipt_key, receipt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(this.projectId, this.generation, resource.kind, resource.name, resource.id, resource.createdAt, key, JSON.stringify(BackendReceiptSchema.parse(resource)));
+  /** From here until the start's end is recorded, a crash leaves a project that needs cleanup. */
+  beginStart(): void {
+    this.recordLifecycle(({ start }) => ({ start: { at: start?.at ?? new Date().toISOString(), ended: false }, cleanup: null }), null);
   }
 
-  /** The backend must first prove this exact identity absent on the allocation's engine. */
-  recordResourceAbsence(resource: BackendReceipt): void {
-    this.transaction(() => {
-      const key = resourceReceiptKey(resource);
-      const stored = this.resources(true).find(r => resourceReceiptKey(r) === key);
-      assert.deepEqual(stored, resource, "Absence must consume this generation's exact receipt");
-      if (resource.kind !== "volume" || isOwnedImageCache(resource)) {
-        for (const launch of this.launches()) {
-          const target = launch.deletionTarget;
-          const matches = target?.kind === "image-cache" ? target.receiptKey === key && resourceReceiptKey(target.receipt) === key :
-            target?.kind === resource.kind && target.id === resource.id;
-          if (!launch.terminal || launch.effect !== "delete" || !matches || !target) continue;
-          if (launch.phase === "exited") this.checkpointLaunch({ ...launch, reconciled: true });
-          else if (launch.phase === "granted") this.checkpointLaunch({ ...launch, phase: "resolved", effect: "delete", deletionTarget: target,
-            resolution: "target-absent", terminal: true, reconciled: true });
-        }
-      }
-      const updated = this.db.query("UPDATE resources SET deleted = 1 WHERE project_id = ? AND generation = ? AND receipt_key = ?").run(this.projectId, this.generation, key);
-      assert.equal(updated.changes, 1, "Absence must tombstone one exact receipt");
-    });
+  /** A failed start has ended too; `problem` keeps why for status. */
+  endStart(problem: string | null = null): void {
+    this.recordLifecycle(({ start, cleanup }) => ({ start: start && { ...start, ended: true }, cleanup }), problem);
   }
 
-  update(allocation: Allocation, phase: LifecyclePhase, problem: string | null = null): void {
-    this.transaction(() => {
-      const result = this.db.query("UPDATE allocations SET snapshot = ?, phase = ?, problem = ? WHERE project_id = ? AND generation = ?").run(JSON.stringify(AllocationSchema.parse(allocation)), phase, problem, this.projectId, this.generation);
-      if (result.changes !== 1) throw new SiloError("Allocation no longer belongs to this operation", "STALE_OPERATION");
-    });
+  beginCleanup(k3d: boolean): void {
+    this.recordLifecycle(({ start }) => ({ start, cleanup: { at: new Date().toISOString(), ended: false, k3d } }), null);
   }
 
-  noteFailure(error: unknown): void {
+  /** `k3d` tells whether nothing of the cluster is left; then the project owns nothing in Docker any more. */
+  endCleanup(k3d: boolean): void {
+    this.change(({ state: { tiltPid: _pid, tiltStartedAt: _at, ...state }, lifecycle, ...allocation }) => ({
+      ...allocation, state: { ...state, k3dClusterCreated: state.k3dClusterCreated && !k3d },
+      lifecycle: { start: k3d ? null : lifecycle.start && { ...lifecycle.start, ended: true }, cleanup: { at: new Date().toISOString(), ended: true, k3d } },
+    }), null);
+  }
+
+  /** `k3d cluster create` ran to its end. Whether the cluster still exists is Docker's to say. */
+  recordClusterCreated(): void {
+    this.change(allocation => ({ ...allocation, state: { ...allocation.state, k3dClusterCreated: true } }), null);
+  }
+
+  /** Only for a project that owns nothing in Docker, so nothing is left behind in the earlier engine. */
+  recordEngine(engine: Engine): void {
+    this.change(allocation => {
+      assert(allocation.lifecycle.start === null, "A project that started something keeps its engine");
+      return { ...allocation, engine };
+    }, null);
+  }
+
+  recordTilt(supervisorPid: number | null): void {
+    this.change(({ state: { tiltPid: _pid, tiltStartedAt: _at, ...state }, ...allocation }) => ({
+      ...allocation, state: { ...state, ...(supervisorPid === null ? {} : { tiltPid: supervisorPid, tiltStartedAt: new Date().toISOString() }) },
+    }), null);
+  }
+
+  noteProblem(error: unknown): void {
     if (this.signal?.aborted) return; // The command scope records interruption across acquisition gaps.
-    const problem = (error instanceof Error ? error.message : String(error)).slice(0, 4096);
-    this.transaction(() => {
-      this.db.query("UPDATE allocations SET phase = 'cleanup-required', problem = ? WHERE project_id = ? AND generation = ?").run(problem, this.projectId, this.generation);
-    }, true);
+    this.change(allocation => allocation, problemText(error));
   }
 
-  appendGithubEnv(file: string, content: string): void { appendSink(this, file, content); }
-
-  claimSink(target: FileTarget): void {
-    this.transaction(() => {
-      this.protectStoreTarget(target);
-      this.insertClaim({ domain: "file-target", resource: target.key }, this.generation);
-      this.db.query("INSERT INTO sinks (project_id, generation, target_key, receipt) VALUES (?, ?, ?, ?)").run(this.projectId, this.generation, target.key, JSON.stringify({ target, state: "append-uncertain", operation: this.token }));
-    });
-  }
-
-  completeSink(target: FileTarget): void {
-    this.transaction(() => {
-      this.db.query("DELETE FROM sinks WHERE project_id = ? AND generation = ? AND target_key = ?").run(this.projectId, this.generation, target.key);
-      this.db.query("DELETE FROM claims WHERE domain = 'file-target' AND resource = ? AND project_id = ? AND generation = ?").run(target.key, this.projectId, this.generation);
-    });
-  }
-
-  protectStoreTarget(target: FileTarget): void {
-    for (const suffix of ["", "-journal", "-wal", "-shm"]) {
-      const protectedTarget = prepareFileTarget(path.dirname(this.storePath), path.basename(this.storePath) + suffix, "config");
-      if (target.key === protectedTarget.key) throw new SiloError(`PATH_CONFLICT: lease-store control target: ${target.path}`, "PATH_CONFLICT");
-    }
-  }
-
-  private async verifyTerminalResources(missingRoot = false): Promise<void> {
-    this.assertCurrent();
-    const launches = this.launches();
-    for (const launch of launches) {
-      if (missingRoot) this.assertLaunchAbsent(launch);
-      else this.proveLaunchTerminal(launch);
-    }
-    if (this.resources().length > 0 || launches.some(l => l.phase === "granted" || (l.phase === "exited" && !l.reconciled))) {
-      throw new SiloError("CLEANUP_REQUIRED: resources, process groups or unresolved tool intents remain; claims retained", "CLEANUP_REQUIRED");
-    }
-    const { proveBackendAbsent } = await import("../backends/ownership");
-    await proveBackendAbsent(this, missingRoot ? { root: process.cwd() } : this);
-    const current = this.current();
-    for (const port of Object.values(current?.allocation.state.ports ?? {})) {
-      if (!(await this.listenerProbe(port))) throw new SiloError(`CLEANUP_REQUIRED: declared port ${port} still has a TCP or UDP listener; no listener was stopped`, "CLEANUP_REQUIRED");
-    }
-    this.assertCurrent();
-  }
-
-  /** Seals backend mutation before any snapshot cleanup can consume the proof. */
-  prepareRetirement(): Promise<RetirementProof> {
-    return this.proveRetirement(false);
-  }
-
-  private async proveRetirement(missingRoot: boolean): Promise<RetirementProof> {
-    this.assertMutable();
-    this.mutationState = "proving-retirement";
-    try {
-      await this.verifyTerminalResources(missingRoot);
-      this.mutationState = "retiring";
-      return new RetirementProof(this, this.generation, this.token, missingRoot);
-    } catch (error) { this.mutationState = "active"; throw error; }
-  }
-
-  /** Only a terminal, resource-free owner may retire its complete claim set. */
-  retire(proof: RetirementProof): void {
-    proof.assertFor(this);
-    if (this.mutationState !== "retiring") throw new SiloError("Retirement proof has already been consumed", "STALE_OPERATION");
-    this.transaction(() => {
-      if (proof.missingRoot) assertRootMissing(this.project);
-      this.releaseGenerationClaims([], proof.missingRoot);
-      discardProject(this.db, this.projectId);
-    }, true);
+  /** Deletes this project's record and frees its ports and names. */
+  retire(): void {
+    this.transaction(() => discardProject(this.db, this.projectId));
     this.close();
   }
 
-  /** A generation may release claims only after every file obligation is discharged or transferred. */
-  private releaseGenerationClaims(transfers: readonly FileReceipt[], missingRoot = false): void {
-    if (this.db.query<{ count: number }, [string, number]>("SELECT count(*) AS count FROM sinks WHERE project_id = ? AND generation = ?").get(this.projectId, this.generation)!.count > 0) {
-      throw new SiloError("CLEANUP_REQUIRED: interrupted CI append remains uncertain; sink and generation claims retained. Inspect the runner file with its owner; silo cannot undo or replay an uncertain append.", "CLEANUP_REQUIRED");
-    }
-    const receipts = this.db.query<JsonRow, [string, number]>("SELECT receipt FROM files WHERE project_id = ? AND generation = ?").all(this.projectId, this.generation).map(r => FileReceiptSchema.parse(JSON.parse(r.receipt)));
-    for (const receipt of receipts) {
-      if (receipt.role === "config") continue;
-      if (missingRoot) {
-        const pending = receipt.pending;
-        const occupied = [receipt.target.path, ...(pending?.action === "publish" ? [pending.temporary] : [])].find(file => !pathMissing(file));
-        if (occupied !== undefined) {
-          throw new SiloError(`CLEANUP_REQUIRED: snapshot file still exists at ${occupied}; claims retained`, "CLEANUP_REQUIRED");
-        }
-        continue;
-      }
-      const next = transfers.find(file => file.role === receipt.role);
-      if (next) {
-        assert(next.target.key === receipt.target.key && next.target.path === receipt.target.path, "Transferred file target is immutable");
-        this.file(receipt.role).verify();
-        assert.deepEqual(next.published, receipt.published, "Transferred snapshot retains its receipt");
-        assert(next.pending === null, "Only completed snapshots can transfer");
-      } else if (receipt.published || receipt.pending || fileIdentity(receipt.target.path) !== null) {
-        throw new SiloError(`CLEANUP_REQUIRED: owned ${receipt.role} snapshot remains at ${receipt.target.path}. Run down --clean before removing its role; claims retained.`, "CLEANUP_REQUIRED");
-      }
-    }
+  private releaseClaims(): void {
     this.db.query("DELETE FROM claims WHERE project_id = ? AND generation = ?").run(this.projectId, this.generation);
   }
 
   finish(): void {
-    this.finishOperation(null);
-  }
-
-  private finishOperation(previous: OperationRecord | null): void {
     if (this.closed) return;
     try {
       this.transaction(() => {
         this.sealedInterruptionRow = this.interruptionRow();
-        this.db.query("UPDATE projects SET operation_token = ?, operation_pid = ?, operation_started = ? WHERE id = ? AND generation = ? AND operation_token = ?")
-          .run(previous?.operation_token ?? null, previous?.operation_pid ?? null, previous?.operation_started ?? null, this.projectId, this.generation, this.token);
-      }, true);
+        this.db.query("UPDATE projects SET operation_token = NULL, operation_pid = NULL, operation_started = NULL WHERE id = ? AND generation = ? AND operation_token = ?").run(this.projectId, this.generation, this.token);
+      });
     } finally { this.close(); }
   }
 

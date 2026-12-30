@@ -2,9 +2,9 @@ import { runCommand } from "../utils/exec";
 import { SiloError } from "../utils/errors";
 import { K3D_CREATE_TIMEOUT_MS, K3D_LIST_TIMEOUT_MS } from "../core/constants";
 import type { ProjectOperation } from "../core/lease_store";
-import { commandFailure, startImageCacheCreation } from "../core/owned_command";
-import { inspectObject } from "./docker";
-import { K3D_CLUSTER_CREATE_KIND, assertEngine, assertNamesAvailable, captureFinishedProducers, runProducerCommand, deleteOwnedContainers, deleteOwnedNetworks, deleteOwnedImageCaches, verifyResource } from "./ownership";
+import { runOwnedCommand } from "../core/owned_command";
+import { markKubeconfig } from "../core/generated_file";
+import { imageCacheName, ownedObjects } from "./ownership";
 
 const CONTROL_FLAGS = new Set([
   "--config", "-c", "--network", "--registry-create", "--api-port", "--runtime-label",
@@ -36,78 +36,39 @@ export const stripDebugOutput = (output: string): string => output.split("\n").f
   return !ansi.test(line) && !/^(DEBU|INFO|WARN|ERRO)\[/.test(line);
 }).join("\n");
 
-const recordCreation = async (owner: ProjectOperation, command: string[], kind: string): Promise<void> => {
-  await runProducerCommand(owner, command, { kind, effect: "create", timeoutMs: K3D_CREATE_TIMEOUT_MS });
-};
-
-export const createImageCache = async (owner: ProjectOperation): Promise<void> => {
-  await assertEngine(owner);
-  await assertNamesAvailable(owner.resourceClaims(), owner, owner.resources());
-  const running = await startImageCacheCreation(owner, K3D_CREATE_TIMEOUT_MS);
-  const result = await running.exited;
-  const launch = owner.recordCommandResult(result.launch);
-  if (launch.exitCode !== 0) {
-    await captureFinishedProducers(owner);
-    throw commandFailure({ ...result, launch, exitCode: launch.exitCode ?? result.exitCode }, launch.kind, owner.generation);
-  }
-  await assertEngine(owner);
-  const name = launch.cacheCreation!.name;
-  const observed = await inspectObject({ kind: "volume", name, id: name }, "k3d", owner);
-  owner.recordImageCacheCreation(launch.id, observed.receipt);
-  owner.markLaunchTerminal(launch.id);
-  owner.checkpointLaunch({ ...launch, terminal: true, reconciled: true });
-};
-
-/** Every backend mutation is bound to this allocation, never to a lockfile name. */
+/** Creates the cluster, or keeps the one an earlier start finished creating. */
 export const ensureCluster = async (owner: ProjectOperation): Promise<void> => {
-  const current = owner.current();
-  if (!current) throw new Error("Cluster creation requires an allocation");
-  const allocation = current.allocation;
+  const { allocation } = owner.current()!;
   const cluster = allocation.state.identity.k3dClusterName;
   if (!cluster) return;
-  await assertEngine(owner);
-  await assertNamesAvailable(owner.resourceClaims(), owner, owner.resources());
-  if (allocation.state.k3dClusterCreated) {
-    for (const receipt of owner.resources().filter(r => r.source === "k3d")) {
-      if (!(await verifyResource(owner, receipt))) throw new SiloError(`CLEANUP_REQUIRED: retained resource disappeared: ${receipt.name}`, "CLEANUP_REQUIRED");
-    }
-    return;
+  const existing = (await ownedObjects(owner)).filter(({ as }) => as !== "project");
+  if (existing.length > 0) {
+    if (allocation.state.k3dClusterCreated && existing.some(({ object }) => object.name === `k3d-${cluster}-server-0`)) return;
+    throw new SiloError(`CLEANUP_REQUIRED: the k3d cluster ${cluster} is incomplete. Run silo down --delete-cluster, then start again.`, "CLEANUP_REQUIRED");
   }
-  const labels = ["--label", `io.silo.project=${owner.projectId}`, "--label", `io.silo.generation=${owner.generation}`, "--label", `k3d.cluster=${cluster}`];
-  await recordCreation(owner, ["docker", "network", "create", ...labels, `k3d-${cluster}`], "k3d-network-create");
-  await createImageCache(owner);
+  const run = (command: string[], kind: string) => runOwnedCommand(owner, command, { kind, timeoutMs: K3D_CREATE_TIMEOUT_MS });
+  const labels = ["--label", `io.silo.project=${owner.projectId}`, "--label", `k3d.cluster=${cluster}`];
+  await run(["docker", "network", "create", ...labels, `k3d-${cluster}`], "k3d-network-create");
+  await run(["docker", "volume", "create", ...labels, imageCacheName(cluster)], "k3d-image-cache-create");
   const command = [
     "k3d", "cluster", "create", cluster, "--no-rollback",
     "--kubeconfig-update-default=false", "--kubeconfig-switch-context=false",
     "--network", `k3d-${cluster}`, "--api-port", `127.0.0.1:${allocation.state.ports.K3D_API_PORT}`,
     "--runtime-label", `io.silo.project=${owner.projectId}@all`,
-    "--runtime-label", `io.silo.generation=${owner.generation}@all`,
   ];
   if (allocation.state.identity.k3dRegistryName) command.push("--registry-create", allocation.state.identity.k3dRegistryName);
   command.push(...allocation.k3dArgs);
-  await recordCreation(owner, command, K3D_CLUSTER_CREATE_KIND);
-  owner.update({ ...allocation, state: { ...allocation.state, k3dClusterCreated: true } }, current.phase);
+  await run(command, "k3d-cluster-create");
+  owner.recordClusterCreated();
 };
 
 export const writeKubeconfig = async (owner: ProjectOperation): Promise<void> => {
   const allocation = owner.current()?.allocation;
   const cluster = allocation?.state.identity.k3dClusterName;
   if (!cluster || !allocation.state.identity.kubeconfigPath) return;
-  await assertEngine(owner);
   const result = await runCommand(["k3d", "kubeconfig", "get", cluster], {
     cwd: owner.root, timeoutMs: K3D_LIST_TIMEOUT_MS, context: "owned kubeconfig read", stdio: "pipe",
   });
   if (result.exitCode !== 0) throw new SiloError("KUBECONFIG_FAILED: could not read owned cluster kubeconfig", "KUBECONFIG_FAILED");
-  owner.file("kubeconfig").publish(stripDebugOutput(result.stdout));
-};
-
-/** Deletes only exact journaled Docker objects; k3d's name/label-wide delete is not used. */
-export const deleteCluster = async (owner: ProjectOperation): Promise<void> => {
-  await assertEngine(owner);
-  await assertNamesAvailable(owner.resourceClaims(), owner, owner.resources());
-  await deleteOwnedContainers(owner, "k3d");
-  await deleteOwnedNetworks(owner, "k3d");
-  await deleteOwnedImageCaches(owner);
-  const current = owner.current()!;
-  owner.update({ ...current.allocation, state: { ...current.allocation.state, k3dClusterCreated: false } }, "stopped");
+  owner.file("kubeconfig").publish(markKubeconfig(stripDebugOutput(result.stdout)));
 };

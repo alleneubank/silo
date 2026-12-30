@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { readFileSync } from "node:fs";
 import type { ProjectOperation } from "./lease_store";
-import { digest, processAbsent } from "./lease_store";
+import { digest } from "./lease_store";
 import { parseConfig } from "./config";
 import { buildInstanceState } from "./instance";
 import { allocatePorts, livePortSpace, type PortAllocationEvent } from "./ports";
@@ -11,7 +11,8 @@ import { generateName, sanitizeName } from "./name";
 import { applyProfile, resolveAndApplyProfile } from "./profile";
 import type { FileRole, FileTarget } from "./file_target";
 import { resourceClaims } from "./resource_claims";
-import { assertNamesAvailable, captureEngine } from "../backends/ownership";
+import { assertNothingThere, projectMarks } from "../backends/ownership";
+import { captureEngine } from "../backends/docker";
 import { validateK3dArgs } from "../backends/k3d";
 import { SiloError } from "../utils/errors";
 import type { Allocation, LifecyclePhase } from "./lease_types";
@@ -43,21 +44,20 @@ const fileTargets = (owner: ProjectOperation, config: ResolvedConfig, allocation
 
 /**
  * Decides whether a request that differs from, or forces past, the current
- * generation may replace it. Only a stopped, reconciled generation reconfigured
- * with --force may be replaced.
+ * generation may replace it. That takes --force and a project that owns nothing.
  */
-export const replacementRefusal = (current: { name: string; phase: LifecyclePhase; live: boolean }, force: boolean): SiloError | null => {
-  const occupation = current.live || current.phase === "running" ? "is running"
+export const replacementRefusal = (current: { name: string; phase: LifecyclePhase }, force: boolean): SiloError | null => {
+  const occupation = current.phase === "running" ? "is running"
     : current.phase === "retained" ? "still holds resources from its last run"
     : current.phase === "cleanup-required" ? "needs cleanup"
     : null;
   if (occupation && force) {
-    return new SiloError("ALREADY_RUNNING: --force cannot disown or retarget a live, retained or uncertain generation. Run down and reconcile first; parallel stacks need separate roots and names.", "ALREADY_RUNNING");
+    return new SiloError("ALREADY_RUNNING: --force works only after silo down has removed everything, with --delete-cluster if there is a cluster. Parallel stacks need separate folders and names.", "ALREADY_RUNNING");
   }
   if (occupation) {
-    return new SiloError(`ALREADY_RUNNING: instance "${current.name}" ${occupation} and this request changes its name, profile or config. Run down and reconcile first; parallel stacks need separate roots and names.`, "ALREADY_RUNNING");
+    return new SiloError(`ALREADY_RUNNING: instance "${current.name}" ${occupation} and this request changes its name, profile or config. Run silo down first, with --delete-cluster if there is a cluster. Parallel stacks need separate folders and names.`, "ALREADY_RUNNING");
   }
-  if (!force) return new SiloError("CONFIG_CHANGED: stop/reconcile, then use --force for a stopped generation or clean before changing output paths", "CONFIG_CHANGED");
+  if (!force) return new SiloError("CONFIG_CHANGED: the name, profile or silo.toml changed. Use --force to apply it. To change the path of a generated file, run silo down --clean first.", "CONFIG_CHANGED");
   return null;
 };
 
@@ -82,14 +82,15 @@ export const allocateProject = async (owner: ProjectOperation, nameArg: string |
   const fingerprint = digest(JSON.stringify({ configSource, name, profile: profileName ?? null, home: config.k3d?.enabled && config.k3d.kubeconfigPath === undefined ? os.homedir() : null }));
   const engine = await captureEngine(owner);
   if (current) {
-    if (current.allocation.engine?.id !== engine.id || current.allocation.engine.endpoint !== engine.endpoint) {
-      throw new SiloError("ENGINE_CHANGED: Docker endpoint or identity changed; reconcile the original engine first", "ENGINE_CHANGED");
+    const recorded = current.allocation.engine;
+    if (recorded?.id !== engine.id || recorded.endpoint !== engine.endpoint) {
+      if (current.allocation.lifecycle.start) {
+        throw new SiloError(`ENGINE_CHANGED: this project started in the Docker engine at ${recorded?.endpoint}, and this shell selects another one. Run silo down first. If that engine no longer exists, run silo down --clean --without-docker.`, "ENGINE_CHANGED");
+      }
+      owner.recordEngine(engine);
     }
-    if (!options.force && fingerprint === current.allocation.fingerprint) return current.allocation;
-    const live = owner.launches().some(l =>
-      (l.supervisorPid !== null && !processAbsent(l.supervisorPid)) || (l.groupId !== null && !processAbsent(-l.groupId)),
-    );
-    const refusal = replacementRefusal({ name: current.allocation.state.name, phase: current.phase, live }, options.force);
+    if (!options.force && fingerprint === current.allocation.fingerprint) return owner.current()!.allocation;
+    const refusal = replacementRefusal({ name: current.allocation.state.name, phase: owner.phase() }, options.force);
     if (refusal) throw refusal;
   }
   const portsConfig: Record<string, PortConfigValue> = {
@@ -104,17 +105,19 @@ export const allocateProject = async (owner: ProjectOperation, nameArg: string |
       const events: PortAllocationEvent[] = [];
       const ports = await allocatePorts({ ports: portsConfig, order: Object.keys(portsConfig), lockfilePorts: undefined, force: options.force, space, excludedPorts: owner.excludedPorts(), onEvent: event => events.push(event) });
       const rendered = buildInstanceState({ config, name: chosenName, profile: profileName, ports });
+      // Under the same Compose name, the volumes an earlier cleanup kept are still this project's data.
+      const cleanup = current?.allocation.state.identity.composeName === rendered.state.identity.composeName ? current.allocation.lifecycle.cleanup : null;
       const allocation: Allocation = {
         ...rendered, configPath, configSource,
         fingerprint: chosenName === name ? fingerprint : digest(JSON.stringify({ configSource, name: chosenName, profile: profileName ?? null, home: config.k3d?.enabled && config.k3d.kubeconfigPath === undefined ? os.homedir() : null })),
-        engine,
+        engine, lifecycle: { start: null, cleanup },
       };
       validateK3dArgs(allocation.k3dArgs, allocation.state.ports);
       const claims = resourceClaims(allocation.state, config);
       try {
-        await assertNamesAvailable(claims, owner, owner.resources());
+        await assertNothingThere(projectMarks(owner.projectId, allocation), claims, { root: owner.root, signal: owner.signal, engine }, cleanup !== null);
         const targets = fileTargets(owner, config, allocation);
-        await owner.allocate(allocation, claims, targets);
+        owner.allocate(allocation, claims, targets);
         logPortAllocations(events);
         return allocation;
       } catch (error) {

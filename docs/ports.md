@@ -36,44 +36,15 @@ machines and remote engines are outside this domain's guarantee.
 
 Peer reads never release, rewrite or expire reservations. No TTL, missing
 lockfile, dead PID or empty backend listing independently authorizes reuse.
-`down --clean` releases only its own generation after terminal command groups,
-completed requests, absent owned backend resources and no remaining TCP or UDP
-listener on a declared port are proved. Another process's outgoing connection
-that happens to use a declared port as its local port does not block it.
-Retained resources and uncertain outcomes keep claims.
+`down --clean` frees the project's ports and names after its processes,
+containers and networks are gone. Another program that listens on one of the
+ports gives a warning and does not hold this back.
 
-On Linux this proof reads `/proc/net/{tcp,udp,tcp6,udp6}` in silo's network
-namespace. TCP LISTEN and peerless UDP sockets on any address block cleanup;
-connected sockets and TIME-WAIT do not. Every nonempty row must have valid
-required fields, endpoints and state. Missing IPv4 tables always refuse.
-Missing IPv6 tables refuse unless both are missing and `/proc/sys/net/ipv6`
-is independently absent, establishing that the kernel exposes no IPv6 support.
-An existing sysctl directory, including configurations with IPv6 disabled on
-some interfaces, does not excuse a missing table.
-
-On macOS this proof reads the native `/usr/sbin/lsof` TCP/UDP listing, using
-numeric endpoints and NUL-delimited machine fields. TCP LISTEN and UDP sockets
-without a peer block cleanup on loopback, wildcard and non-loopback addresses,
-for both address families. Connected TCP/UDP sockets do not block it.
-The guarantee covers sockets visible to this OS account; other accounts are
-outside the allocation domain. A successful nonempty listing is required.
-Cleanup observes each declared port once, serially, with a maximum of
-`SOCKET_TABLE_TIMEOUT_MS` (30,000 ms) per observation. Execution errors,
-warnings, missing fields, unknown states, malformed or incomplete output,
-and observations that exceed the time limit refuse cleanup and replacement
-before ownership is released. macOS also refuses listings over 1 MiB. Linux
-requires complete table reads within the same time limit. A single missing IPv6
-table refuses. Both missing IPv6 tables also refuse when `/proc/sys/net/ipv6` exists or cannot be
-observed. Both missing tables are accepted when that sysctl directory is absent,
-indicating a kernel without IPv6. Unsupported platforms refuse the proof. A
-successful empty macOS listing refuses the proof as well.
-
-Neither observation reserves the port or prevents a socket appearing after
-the observation. Candidate allocation still uses native TCP/UDP binds and
+Candidate allocation still uses native TCP/UDP binds and
 therefore excludes connected sockets that would conflict with a service bind.
 
-`--force` reconfigures only a stopped, reconciled generation. It cannot disown
-a live stack. Parallel stacks require separate roots and names.
+`--force` applies a changed config only to a project that is `reserved` or
+`stopped`. It cannot take over a running stack. Parallel stacks require separate roots and names.
 
 ## Legacy cutover
 

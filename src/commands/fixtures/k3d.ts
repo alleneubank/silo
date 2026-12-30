@@ -1,19 +1,18 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
+import { addObject } from "./docker";
 
-const cluster = Bun.argv[4]!;
-const mode = readFileSync("tools-fixture", "utf8");
-const cache = JSON.parse(readFileSync("cache.json", "utf8"));
-const labels: Record<string, string> = { app: "k3d", "k3d.cluster": cluster, "k3d.role": "noRole" };
-if (mode === "cluster") labels["k3d.cluster"] = "peer";
-if (mode === "role") labels["k3d.role"] = "agent";
-if (mode === "app") labels.app = "peer";
-if (mode === "owner") labels["io.silo.project"] = "peer";
-if (mode === "generation") labels["io.silo.generation"] = "9";
-writeFileSync("tools.json", JSON.stringify({
-  Id: "a".repeat(64), Name: `/k3d-${cluster}-tools`, Created: "2026-01-01T00:00:01Z",
-  Config: { Labels: labels }, HostConfig: { Binds: [`${cache.Name}:/k3d/images`] },
-  Mounts: [{ Type: "volume", Name: mode === "mount" ? "peer-cache" : cache.Name, Destination: "/k3d/images" }],
-  State: { Running: true }, NetworkSettings: { Ports: {} },
-}));
-writeFileSync("ready", "ready");
-await Bun.sleep(60_000);
+/** Creates what `k3d cluster create` creates; with a file `block-k3d` it stops after its tools container. */
+const engine = process.env.SILO_FAKE_DOCKER!;
+const [group, action, cluster = "", ...rest] = Bun.argv.slice(2);
+if (group === "kubeconfig" && action === "get") {
+  console.log(`apiVersion: v1\nkind: Config\nclusters:\n- name: k3d-${cluster}\n  cluster:\n    server: https://127.0.0.1:6443\n`);
+} else if (group === "cluster" && action === "create") {
+  const labels = { app: "k3d", "k3d.cluster": cluster };
+  addObject(engine, "container", `k3d-${cluster}-tools`, { labels, volumes: [`k3d-${cluster}-images`] });
+  writeFileSync("ready", "ready");
+  if (existsSync("block-k3d")) await Bun.sleep(60_000);
+  addObject(engine, "container", `k3d-${cluster}-server-0`, { labels });
+  addObject(engine, "container", `k3d-${cluster}-serverlb`, { labels });
+  const registry = rest[rest.indexOf("--registry-create") + 1];
+  if (rest.includes("--registry-create")) addObject(engine, "container", registry!.split(":")[0]!, { labels });
+} else throw new Error(`Unexpected k3d request: ${Bun.argv.slice(2).join(" ")}`);

@@ -6,7 +6,6 @@ import { runCommand } from "../utils/exec";
 import { withTimeout, type Cancellable } from "../utils/timeout";
 import { SiloError } from "../utils/errors";
 import { EXECUTOR_GRANT_TIMEOUT_MS, LAUNCH_START_TIMEOUT_MS } from "./constants";
-import { prepareCacheRemoval } from "./cache_executor";
 import assert from "node:assert/strict";
 import { accountStorePath } from "./allocation_domain";
 import { SlotQueue } from "./slot_store";
@@ -79,21 +78,13 @@ export const executorMain = async (args: string[]): Promise<void> => {
     }
     if (payload.trim().length > 0 && !stop.signal.aborted) {
       const grant = LaunchSchema.parse(JSON.parse(payload));
-      if (grant.phase !== "granted" || grant.id !== id || grant.leaderPid !== process.pid || grant.groupId !== process.pid) throw new SiloError("Executor received another launch's grant", "INVALID_GRANT");
+      if (grant.phase !== "running" || grant.id !== id || grant.leaderPid !== process.pid || grant.groupId !== process.pid) throw new SiloError("Executor received another launch's grant", "INVALID_GRANT");
       if (journal === "account") await ProjectOperation.validateExecutorGrant(context, grant);
-      const cache = grant.deletionTarget?.kind === "image-cache" ? await prepareCacheRemoval(context, grant, journal).catch(async error => {
-        if (journal === "account") await ProjectOperation.recordExecutorCompletion(context, { started: false, exitCode: 77, completedAt: new Date().toISOString() });
-        throw error;
-      }) : null;
       // Grant reads and validation can finish in microtasks while a delivered
       // signal is still queued. Let its handler run before authorizing spawn.
       await setImmediate();
       if (!stop.signal.aborted) {
-        // WAIVER(atomicity): Docker has no conditional volume delete. External
-        // delete/recreate after the final inspect can replace this cache before
-        // removal. Permanent — the local volume API offers only a name address.
-        const command = cache ? ["docker", "volume", "rm", cache.name] : grant.command;
-        child = Bun.spawn(command, { cwd: root, env: process.env, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
+        child = Bun.spawn(grant.command, { cwd: root, env: process.env, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
         started = true;
         exitCode = await child.exited;
       }

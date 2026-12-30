@@ -6,14 +6,15 @@ Use `silo help [command]` for options and `silo doc --list` for references.
 | Command | Behavior |
 | --- | --- |
 | `init` | Create starter config exclusively; refuse an existing file. |
-| `env [name]` | Reserve all identities/files/ports atomically; export env and version-2 snapshot. Start no stack. |
+| `env [name]` | Reserve all identities/files/ports atomically; write the env file and lock. Start no stack. |
 | `up [name]` | Export, run hooks, prepare owned k3d if enabled, supervise Tilt in the foreground. Matching live up reuses it. |
-| `ci [name] [-- <tilt args>]` | Same preparation with supervised `tilt ci`; set `CI=true`. Record finished owned producers even on failure and retain their resources for down. |
-| `down` | Stop verified recorded Tilt groups; record finished owned producers before deletion, including stopped live up; remove receipted Compose containers/networks by exact ID. Retain clusters, Kubernetes workloads and claims. No Tiltfile evaluation or teardown hooks. |
-| `down --delete-cluster` | Also delete exact owned cluster objects. No name-wide adoption or deletion. |
-| `down --clean` | After terminal cleanup, delete receipted snapshots, release claims and retire the project. A later allocation gets a fresh project ID. |
-| `prune [--json]` | Remove unallocated, unlocked records for missing roots from the account store. |
-| `release <id> [--json]` | Release an unused project lease whose recorded root is missing. |
+| `ci [name] [-- <tilt args>]` | Same preparation with supervised `tilt ci`; set `CI=true`. Its containers stay for `down`, also after a failure. |
+| `down` | Stop the project's processes and remove its containers and networks. The k3d cluster stays. |
+| `down --delete-cluster` | Also delete the k3d cluster and its image cache. |
+| `down --clean` | Also delete the generated files and the record, which frees the ports and names. Refuses while the cluster stays. |
+| `down --clean --without-docker` | For a Docker engine that no longer exists: stop processes, delete the files and the record, and remove nothing in Docker. |
+| `prune [--json]` | Clean up every project whose folder is gone, as `release` does. |
+| `release <id> [--without-docker] [--json]` | Clean up one project whose folder is gone: processes, containers, networks, cluster, files and record. |
 | `status [--json]` | Read authoritative ownership without repair. Supervisor liveness is not Tilt resource health. Lists host-wide slot holders and waiters. |
 | `status --list [--json]` | List allocated project IDs, roots and generations, including missing roots. |
 | `run [--slot <name>]... [--wait <dur>] [--timeout <dur>] -- <cmd>` | Wait first in, first out for one unit of every named slot, run `on-acquire` then the command in one supervised group, release when it ends. `--timeout` stops the whole group at a deadline (exit 124). Without `--slot`, no config, store or queue. No project lock, generation or Docker. |
@@ -22,11 +23,11 @@ Use `silo help [command]` for options and `silo doc --list` for references.
 | `version` | Print CLI version. |
 
 Use `silo status --list` to find the full project ID for a deleted checkout.
-Then run `silo release <id>` from an existing directory. Silo releases the
-lease only after it proves the recorded root, holders, remaining snapshots,
-backend resources and declared port listeners are absent, and all recorded
-effects are resolved. For a present root, run `silo down --clean` in that
-project. An unknown or already released ID exits 1.
+Then run `silo release <id>` from any folder, or `silo prune` for all of them.
+Both remove containers, networks and clusters, and never a named volume. They
+run only when you call them: a folder on a disk that is not connected looks the
+same as a deleted one, so connect your disks first. For a folder that exists,
+run `silo down --clean` in it. An unknown or already released ID exits 1.
 
 With `--json`, the listing returns `{schemaVersion: 1, projects: [...]}`.
 A successful release returns `{schemaVersion: 1, changed: true, released: {...}}`.
@@ -35,40 +36,33 @@ Refusals return `schemaVersion`, `code` and `message`.
 
 `env`, `up` and `ci` accept `--profile` and `--force`. Profile resolution is
 flag, `SILO_PROFILE`, stored profile, then base. `--force` reconfigures only a
-stopped, reconciled generation; live, retained or uncertain state refuses.
+project whose state is `reserved` or `stopped`.
 Use separate roots and names for parallel stacks. Omitted names reuse the
 stored name or generate a bounded unique candidate for a new root.
 
-After `down --clean`, status reports `project: null` in JSON. Run `silo prune`
-from any directory to remove idle records for roots deleted after an older
-cleanup. `silo prune --json` returns `schemaVersion: 1`, `changed`, and a
-`pruned` array of `{projectId, root}` records. Projects with an allocation
-or an operation owner keep their records.
+`silo prune --json` returns `schemaVersion: 1`, `changed`, `pruned` (an array of
+`{projectId, root}`) and `failed` (the same with `code` and `message`). It goes
+on after a failure and exits 1 when `failed` is not empty.
 
-The same configuration can restart within its generation with down between runs:
-`ci`, `down`, `ci`,
-then `down --clean`. Old immutable-ID receipts remain audit history while the
-new creation result records fresh IDs under the same names. k3d supports the
-corresponding `ci`, `down --delete-cluster`, `ci` loop. Explicit cluster deletion
-removes its directly created, durably receipted image cache after exact executor
-validation and an all-container reference check. Restarts record a fresh token
-while retaining prior cache history. Ordinary down retains cluster and cache.
-This loop does not qualify Compose's in-place service rebuild/recreate: inherited
-anonymous data can survive and require independent owner resolution.
+`status` shows the state of the project as `phase`:
 
-Finite creating tools, including k3d network/volume/cluster creates, hooks and
-Tilt CI, record labelled outputs before reporting a known failure. Down also
-records a finished producer after importing its completion. Recording is sealed
-before the first deletion. A cleanup retry
-cannot adopt a same-name replacement from that old launch. Missing producer facts
-or unsupported provenance still refuse. A terminal exact-ID delete can instead
-resolve through verified target absence; status reports `phase: resolved`,
-`resolution: target-absent`, `exitCode: null` when its completion fact was lost.
-Unknown creates and untargeted commands cannot use that proof. Resources in status
-include historical receipts with `deleted: true` for recorded absence and false
-for active receipts. The flag is stored knowledge; use immutable IDs for a fresh
-physical-presence check. At the 1024-launch limit, terminal reconciled launch and
-completion history can be compacted while uncertainty and resource history remain.
+| `phase` | Meaning | Next |
+| --- | --- | --- |
+| `reserved` | Ports and names are reserved; nothing was started | `up`, `ci` |
+| `running` | A process of the project lives | `down` to stop it |
+| `retained` | Stopped; its containers or cluster can still be there | `up`, `ci` or `down` |
+| `stopped` | Stopped and removed; ports and names stay reserved | `up`, `ci` |
+| `cleanup-required` | A start or a cleanup did not finish; `problem` says why | `down`, again if it failed |
+
+`ci`, `down`, `ci` keeps ports and names. So does `down --delete-cluster`
+between two starts. After `down --clean`, status reports `project: null`.
+Every cleanup can be repeated: after a failure or a crash, run the same command
+again.
+
+What `down` removes is what Docker shows as the project's own: objects with
+silo's label `io.silo.project`, or with the Compose project name or k3d cluster
+name that silo gave the project. It never removes a volume, except the
+cluster's image cache. Anonymous volumes go with their container.
 
 Project commands create and keep the SQLite store at format 3, the format
 silo 1.0.0 uses. The first `silo run` on the host adds the slot tables in place
@@ -260,8 +254,7 @@ releases it.
 
 `ci --timeout 300s` forwards the timeout. Passthrough cannot override managed
 listener ports/hosts or an explicit web mode. `env`/`ci --export-ci` require
-`GITHUB_ENV`; automatic CI export warns and skips if it is absent. The sink
-must be a separate append-only target and cannot alias a generated file.
+`GITHUB_ENV`; automatic CI export warns and skips if it is absent.
 
 `--json` lifecycle responses carry `schemaVersion: 1`, `legacy`, `changed`
 and the current project. Errors carry a stable `code` and message, with
@@ -318,10 +311,8 @@ Interrupting `up`, `ci` or `down` with SIGINT, SIGTERM or SIGHUP (closing the
 terminal) exits 130, 143 or 129 and names `status` and `down` as the next steps. With `--json`, it returns one
 `INTERRUPTED` error with a top-level `signal` field. The first interrupt stops
 `up` during hooks, k3d setup or Tilt using the same owned-group stop deadline.
-Claims and receipts remain for recovery; an interrupted Docker probe does not
-establish resource absence or diagnose an engine failure. `ci`'s supervisor
-drains its recorded group after the CLI exits. Run `status` and `down` to
-reconcile retained ownership, then retry any interrupted cleanup.
+`ci`'s supervisor stops its group after the CLI exits. Then run `down`, or start
+again if `status` shows `retained`.
 A signal after final JSON emission starts preserves that result and its exit status.
 Normal JSON output handles pipe backpressure for up to 30 seconds. During that
 flush, interrupts preserve the selected result. A reader stalled longer than
@@ -329,17 +320,12 @@ flush, interrupts preserve the selected result. A reader stalled longer than
 
 Status preserves stored fields under `project`. Separate `launchStatus` entries
 report `launchId`, observed `state`, `groupsAbsent` and a provenance-checked
-`completion` (or null). A dead recorded group is `terminated` if its result is
-unknown, or `completed` when its durable result exists. Stored exits and terminal
-facts remain known even after PID reuse. `unconfirmed` means no process group
-was recorded; `live-or-unknown` proves neither completion nor readiness.
-`groupsAbsent` is a fresh observation, not a change to the stored terminal flag.
-`operationOwnerAbsent` identifies a dead recorded CLI owner. `cleanupRequired`
-also reflects unreconciled completed/terminated launches and stored cleanup
-problems; inspect a live `project.operation` before attempting recovery.
-Status never imports facts into ownership or releases claims; `down` does that.
-A fact whose provenance conflicts with its grant refuses with
-`COMPLETION_PROVENANCE_MISMATCH`; ownership remains retained.
+`completion` (or null). `completed` has a known result, `terminated` has none,
+`unconfirmed` means that no process was started, and `live-or-unknown` proves
+neither completion nor readiness. `operationOwnerAbsent` identifies a dead silo
+process that was working on the project. `cleanupRequired` is true when `down`
+is needed. `resources` and `sinks` are always empty lists; ask Docker instead.
+Status changes nothing and does not need Docker.
 
 Launch identity observations share a 30-second startup budget, capped at the
 finite command's run budget, followed by the durable grant checkpoint. The

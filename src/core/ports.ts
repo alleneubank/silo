@@ -1,7 +1,6 @@
 import { createSocket } from "node:dgram";
 import { PORT_CHECK_TIMEOUT_MS } from "./constants";
 import { fallbackPorts, insideRange, kernelEphemeralRange, type PortRange } from "./port_range";
-import { checkListenerAbsent } from "./socket_listeners";
 import { withTimeout, type Cancellable } from "../utils/timeout";
 import { SiloError } from "../utils/errors";
 import { operationSignal } from "../utils/interrupt";
@@ -9,7 +8,7 @@ import type { PortConfigValue } from "./types";
 
 const isPortInRange = (port: number): boolean => port >= 1 && port <= 65535;
 
-export type PortCheckFn = (port: number) => Promise<boolean>;
+type PortCheckFn = (port: number) => Promise<boolean>;
 
 // Hostnames to check — a port is only free if binding succeeds on all of them.
 // 0.0.0.0 catches wildcard listeners; 127.0.0.1 catches loopback-only listeners
@@ -78,12 +77,6 @@ export const checkPortFree: PortCheckFn = async (port: number): Promise<boolean>
     await udp?.cancel();
   } }, PORT_CHECK_TIMEOUT_MS, "port check " + port, operationSignal());
 };
-
-/**
- * Retirement proof: true only when no TCP listener and no peerless UDP socket
- * remains on the port, on any address. Outgoing connections do not count.
- */
-export const checkPortListenerAbsent: PortCheckFn = checkListenerAbsent;
 
 export type PortAllocationSource = "lockfile" | "default" | "fallback";
 

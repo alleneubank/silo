@@ -22,11 +22,11 @@ type InterruptionTarget = {
 };
 
 export const interruption = (command: string, signal: InterruptSignal): SiloError => new SiloError(
-  `${command} interrupted by ${signal}; owned claims retained. Run silo status and silo down to reconcile.`,
+  `${command} interrupted by ${signal}; its ports and names stay reserved. Run silo status, then silo down.`,
   "INTERRUPTED", { details: { signal } },
 );
 
-/** One signal owner spans preparation, owned commands and reconciliation. */
+/** One signal owner spans preparation, owned commands and cleanup. */
 export class OperationInterrupts {
   private static readonly scope = new AsyncLocalStorage<OperationInterrupts>();
   private readonly controller = new AbortController();

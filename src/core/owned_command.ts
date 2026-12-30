@@ -1,9 +1,10 @@
-import { ProjectOperation, processAbsent, type CacheDeletionCapability, type CompletionKey } from "./lease_store";
-import type { DockerDeletionTarget, ExecutorCompletion, Launch } from "./lease_types";
+import { ProjectOperation, type CompletionKey } from "./lease_store";
+import type { ExecutorCompletion, RunningLaunch } from "./lease_types";
+import { bootId, observeProcesses } from "./launch_processes";
+import { KILL_SETTLE_MS, signalUnlessGone, stopGroup } from "./process_group";
 import { processIdentity, readIdentity, type IdentityProbe } from "./process_identity";
 import { SiloError } from "../utils/errors";
 import { withTimeout, observe, raceOperations, type Cancellable } from "../utils/timeout";
-import { sleep } from "../utils/sleep";
 import { logger } from "../utils/logger";
 import { LAUNCH_START_TIMEOUT_MS, TILT_DRAIN_GRACE_MS } from "./constants";
 import { janitorBinary } from "./janitor";
@@ -12,7 +13,6 @@ const MAX_OUTPUT_BYTES = 1024 * 1024;
 
 /** How long a stopped group may take to leave: Janitor's grace plus margin for the process table. */
 export const drainWindowMs = (graceMs: number): number => graceMs + 5000;
-const STOP_TIMEOUT_MS = drainWindowMs(TILT_DRAIN_GRACE_MS);
 const JOURNAL_POLL_MS_MIN = 50;
 const JOURNAL_POLL_MS_MAX = 1000;
 
@@ -30,25 +30,16 @@ const supervisorIdentity = async (pid: number, timeoutMs = LAUNCH_START_TIMEOUT_
   return value;
 };
 
-export const commandLiveness = async (launch: Launch): Promise<"terminal" | "live" | "unknown"> => {
-  if (launch.terminal || launch.phase === "planned") return "terminal";
-  if (processAbsent(launch.supervisorPid) && processAbsent(-launch.groupId)) return "terminal";
-  const identity = await supervisorIdentity(launch.supervisorPid);
-  return identity === launch.supervisorIdentity && identity.includes(launch.id) ? "live" : "unknown";
-};
-
-export type CommandOptions = {
+type CommandOptions = {
   kind: string;
-  effect: Launch["effect"];
   env?: Record<string, string>;
   timeoutMs: number | null;
   capture?: boolean;
-  deletionTarget?: DockerDeletionTarget;
 };
-export type OwnedCommandResult = { exitCode: number; stdout: string; stderr: string; launch: Extract<Launch, { phase: "exited" }> };
+type CommandResult = { exitCode: number; stdout: string; stderr: string };
 export type RunningCommand = {
-  launch: Extract<Launch, { phase: "granted" }>;
-  exited: Promise<OwnedCommandResult>;
+  launch: RunningLaunch;
+  exited: Promise<CommandResult>;
   stop: () => void;
 };
 
@@ -170,22 +161,23 @@ export const startOwnedCommand = async (
   owner: ProjectOperation, command: string[], options: CommandOptions,
 ): Promise<RunningCommand> => {
   if (options.timeoutMs === null && options.kind !== "tilt-up") throw new Error("Only the interactive Tilt session may have an until-stop lifetime");
-  const intent = owner.planLaunch({ kind: options.kind, command, effect: options.effect,
-    ...(options.deletionTarget === undefined ? {} : { deletionTarget: options.deletionTarget }) });
-  return startPlannedCommand(owner, intent, options);
-};
-
-export const startImageCacheCreation = (owner: ProjectOperation, timeoutMs: number): Promise<RunningCommand> => {
-  const intent = owner.planImageCacheCreation();
-  return startPlannedCommand(owner, intent, { kind: intent.kind, effect: "create", timeoutMs });
-};
-
-/** Runs the granted deletion and records its durable result; the caller decides what a failure means. */
-export const runImageCacheDeletion = async (owner: ProjectOperation, capability: CacheDeletionCapability, timeoutMs: number): Promise<OwnedCommandResult> => {
-  const intent = owner.planImageCacheDeletion(capability);
-  const result = await (await startPlannedCommand(owner, intent, { kind: intent.kind, effect: "delete", timeoutMs })).exited;
-  const launch = owner.recordCommandResult(result.launch);
-  return { ...result, launch, exitCode: launch.exitCode ?? result.exitCode };
+  const intent = owner.planLaunch({ kind: options.kind, command });
+  const key: CompletionKey = { storePath: owner.storePath, projectId: owner.projectId, generation: owner.generation, launchId: intent.id };
+  let launch: RunningLaunch | undefined;
+  const { exited, stop } = await startGate<ExecutorCompletion>({
+    id: intent.id, root: owner.root, executorEntrypoint: owner.executorEntrypoint,
+    executorArgs: [intent.id, owner.root, owner.projectId, String(owner.generation), owner.completionJournal],
+    kind: options.kind, env: options.env, timeoutMs: options.timeoutMs, graceMs: TILT_DRAIN_GRACE_MS, teardown: "group", capture: options.capture ?? true, output: "stderr",
+    signal: owner.signal,
+    grant: ({ supervisorPid, leaderPid, groupId }) => {
+      launch = { ...intent, phase: "running", supervisorPid, leaderPid, groupId, bootId: bootId() };
+      owner.recordRunning(launch);
+      return JSON.stringify(launch);
+    },
+    readCompletion: () => ProjectOperation.readExecutorCompletion(key),
+    failureDetails: { launchId: intent.id, generation: owner.generation },
+  });
+  return { launch: launch!, exited: exited.then(({ exitCode, stdout, stderr }) => ({ exitCode, stdout, stderr })), stop };
 };
 
 /** The executor group a gate reported and the parent verified, before any grant. */
@@ -374,67 +366,48 @@ export const startRunGate = async (gate: Omit<GateLaunch, "timeoutMs">): Promise
   return { identity, leader, supervisorEnd, report, stop: () => signalSupervisor("SIGTERM"), kill: () => signalSupervisor("SIGKILL") };
 };
 
-const startPlannedCommand = async (owner: ProjectOperation, intent: Extract<Launch, { phase: "planned" }>, options: CommandOptions): Promise<RunningCommand> => {
-  let granted: Extract<Launch, { phase: "granted" }> | undefined;
-  const key: CompletionKey = { storePath: owner.storePath, projectId: owner.projectId, generation: owner.generation, launchId: intent.id };
-  const running = await startGate<ExecutorCompletion>({
-    id: intent.id, root: owner.root, executorEntrypoint: owner.executorEntrypoint,
-    executorArgs: [intent.id, owner.root, owner.projectId, String(owner.generation), owner.completionJournal],
-    kind: options.kind, env: options.env, timeoutMs: options.timeoutMs, graceMs: TILT_DRAIN_GRACE_MS, teardown: "group", capture: options.capture ?? true, output: "stderr",
-    signal: owner.signal,
-    grant: identity => {
-      granted = { ...intent, phase: "granted", reconciled: false, terminal: false, exitCode: null, ...identity };
-      owner.checkpointLaunch(granted);
-      return JSON.stringify(granted);
-    },
-    readCompletion: () => ProjectOperation.readExecutorCompletion(key),
-    failureDetails: { launchId: intent.id, generation: owner.generation },
-  });
-  const launch = granted!;
-  const exited = running.exited.then(({ exitCode, stdout, stderr }): OwnedCommandResult => ({
-    exitCode, stdout, stderr, launch: { ...launch, phase: "exited", started: true, exitCode, reconciled: options.effect === "none" },
-  }));
-  return { launch, exited, stop: running.stop };
-};
-
-export const runOwnedCommand = async (owner: ProjectOperation, command: string[], options: CommandOptions & { effect: "none" | "delete" }): Promise<OwnedCommandResult> => {
+/** Runs one command to its end and records that; an exit code other than 0 throws. */
+export const runOwnedCommand = async (owner: ProjectOperation, command: string[], options: CommandOptions): Promise<void> => {
   const running = await startOwnedCommand(owner, command, options);
   const result = await running.exited;
-  const recorded = owner.recordCommandResult(result.launch);
-  const completed = { ...result, launch: recorded, exitCode: recorded.exitCode ?? result.exitCode };
-  if (completed.exitCode !== 0) throw commandFailure(completed, options.kind, owner.generation);
-  if (completed.launch.effect === "delete") return { ...completed, launch: owner.reconcileDeletion(completed.launch) };
-  return completed;
+  const exitCode = await owner.recordEnd(running.launch.id, result.exitCode);
+  if (exitCode !== 0) throw commandFailure({ ...result, exitCode }, options.kind, { launchId: running.launch.id, generation: owner.generation });
 };
 
-export const commandFailure = (result: OwnedCommandResult, kind: string, generation: number): SiloError => {
+export const commandFailure = (result: CommandResult, kind: string, details: { launchId: string; generation: number }): SiloError => {
   const output = `${result.stdout}\n${result.stderr}`;
   const binding = /address already in use|port is already allocated|failed to bind|EADDRINUSE/i.test(output);
   const code = binding ? "PORT_BIND_CONFLICT" : "COMMAND_FAILED";
-  return new SiloError(`${code}: ${kind} exited ${result.exitCode}; owned claims retained. ${output.slice(-4096)}`, code, { details: { launchId: result.launch.id, generation } });
+  return new SiloError(`${code}: ${kind} exited ${result.exitCode}. ${output.slice(-4096)}`, code, { details });
 };
 
 /**
- * Signals only the exact journaled supervisor, after identity and group verification.
- * Resolves true when it signalled a live supervisor, false when nothing was running.
+ * Stops one recorded command, however its supervisor ended, and returns
+ * whether anything of it was running. Signals only processes that are still
+ * the recorded ones.
  */
-export const stopOwnedCommand = async (launch: Launch): Promise<boolean> => {
-  if (launch.terminal) return false;
-  if (launch.supervisorPid === null) return false;
-  const running = !processAbsent(launch.supervisorPid);
-  if (running) {
-    const identity = await supervisorIdentity(launch.supervisorPid);
-    if (identity !== launch.supervisorIdentity || !identity?.includes(launch.id)) {
-      throw new SiloError(`CLEANUP_REQUIRED: supervisor ${launch.supervisorPid} identity is live or unknown; no signal sent`, "CLEANUP_REQUIRED");
+export const stopLaunch = async (launch: RunningLaunch): Promise<boolean> => {
+  const first = observeProcesses(launch);
+  if (first.supervisor === "gone" && first.group === "gone") return false;
+  const ended = async (timeoutMs: number): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    for (let delayMs = JOURNAL_POLL_MS_MIN; ; delayMs = Math.min(delayMs * 2, JOURNAL_POLL_MS_MAX)) {
+      const now = observeProcesses(launch);
+      if (now.supervisor === "gone" && now.group === "gone") return true;
+      if (now.supervisor === "gone" || Date.now() >= deadline) return false;
+      await Bun.sleep(delayMs);
     }
-    process.kill(-launch.supervisorPid, "SIGTERM");
+  };
+  if (first.supervisor === "ours") {
+    // Janitor drains the command's group before it exits.
+    signalUnlessGone(launch.supervisorPid, "SIGTERM");
+    if (await ended(drainWindowMs(TILT_DRAIN_GRACE_MS))) return true;
+    if (observeProcesses(launch).supervisor === "ours") signalUnlessGone(launch.supervisorPid, "SIGKILL");
   }
-  const deadline = Date.now() + STOP_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    const supervisorGone = processAbsent(launch.supervisorPid);
-    const groupGone = launch.groupId === null || processAbsent(-launch.groupId);
-    if (supervisorGone && groupGone) return running;
-    await sleep(50);
+  const outcome = await stopGroup({ groupId: launch.groupId, graceMs: TILT_DRAIN_GRACE_MS, owned: async () => observeProcesses(launch).group });
+  if (outcome === "unknown" || outcome === "survived-kill" || !(await ended(KILL_SETTLE_MS))) {
+    const why = outcome === "survived-kill" ? "is still running after SIGKILL" : "may still be running, but silo cannot tell whether it is this project's, so it sent no signal";
+    throw new SiloError(`CLEANUP_REQUIRED: process group ${launch.groupId} (${launch.kind}) ${why}. Look at it with ps -o pid,command -g ${launch.groupId}, stop it, then run the cleanup again.`, "CLEANUP_REQUIRED");
   }
-  throw new SiloError(`CLEANUP_REQUIRED: recorded group ${launch.groupId} is still live or unknown; claims retained`, "CLEANUP_REQUIRED");
+  return true;
 };

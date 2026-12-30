@@ -1,3 +1,0 @@
-NAME         CREATED AT
-(Tiltfile)   2026-11-04T03:11:20Z
-guest        2026-11-04T03:11:20Z

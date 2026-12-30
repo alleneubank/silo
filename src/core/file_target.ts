@@ -1,5 +1,5 @@
 import path from "node:path";
-import { lstatSync, mkdirSync, realpathSync, statSync, type BigIntStats } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { z } from "zod";
 import { SiloError } from "../utils/errors";
 import { LOCKFILE_NAME } from "./constants";
@@ -14,12 +14,21 @@ export const FileTargetSchema = z.object({
   path: z.string(),
   base: z.string(),
   parent: z.string(),
-  parentDevice: z.string(),
-  parentInode: z.string(),
-  key: z.string(),
 });
 export type FileTarget = z.infer<typeof FileTargetSchema>;
 export type FileRole = "env" | "lock" | "kubeconfig" | "config";
+
+/** File names differ only by letter case on macOS, so targets compare without it. */
+export const isSameTarget = (left: FileTarget, right: FileTarget): boolean =>
+  left.parent === right.parent && path.basename(left.path).toLowerCase() === path.basename(right.path).toLowerCase();
+
+export const fileMissing = (file: string): boolean => {
+  try { lstatSync(file); return false; }
+  catch (error) {
+    if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")) return true;
+    throw error;
+  }
+};
 
 const directoryIdentity = (directory: string): string | null => {
   try {
@@ -64,8 +73,8 @@ export const fileIdentity = (file: string): string | null => {
   return `${stat.dev}/${stat.ino}`;
 };
 
-/** Prepares parents non-destructively; authority is their physical identity. */
-export const prepareFileTarget = (basePath: string, relativePath: string, role: FileRole | "sink", protectedDirectories: readonly string[] = []): FileTarget => {
+/** Creates missing parent folders and refuses symbolic links among them. */
+export const prepareFileTarget = (basePath: string, relativePath: string, role: FileRole, protectedDirectories: readonly string[] = []): FileTarget => {
   const relative = ProjectRelativePathSchema.parse(relativePath);
   const components = relative.split("/");
   const leaf = components.at(-1)!;
@@ -89,79 +98,16 @@ export const prepareFileTarget = (basePath: string, relativePath: string, role: 
     }
   }
   const physicalParent = realpathSync(parent);
-  const stat = statSync(physicalParent, { bigint: true });
-  return {
-    path: path.join(physicalParent, leaf), base, parent: physicalParent,
-    parentDevice: String(stat.dev), parentInode: String(stat.ino),
-    key: `${stat.dev}/${stat.ino}/${leaf.toLowerCase()}`,
-  };
+  return { path: path.join(physicalParent, leaf), base, parent: physicalParent };
 };
 
-export const stalePlaceholderDevice = (projectId: string, oldDevice: string): string =>
-  oldDevice.startsWith("stale:") ? oldDevice : `stale:${projectId}:${oldDevice}`;
-
-export const parsePhysicalId = (identity: string): { device: string; inode: string } | null => {
-  const parts = identity.split("/");
-  if (parts.length !== 2 || !/^\d+$/.test(parts[1]!)) return null;
-  if (!/^\d+$/.test(parts[0]!) && !/^stale:[^/]+$/.test(parts[0]!)) return null;
-  return { device: parts[0]!, inode: parts[1]! };
-};
-
-export const rebindDevice = (identity: string, oldDevice: string, newDevice: string): string => {
-  const parsed = parsePhysicalId(identity);
-  return parsed?.device === oldDevice ? `${newDevice}/${parsed.inode}` : identity;
-};
-
-/** Walks literal non-symlink components from base to parent; returns null when missing or altered. */
-export const literalParentStat = (target: FileTarget): BigIntStats | null => {
-  const relative = path.relative(target.base, target.parent);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
+/** Whether every folder from the base to the parent exists as a folder of its own, not a symbolic link. */
+export const parentExists = (target: FileTarget): boolean => {
   let current = target.base;
-  try {
-    const baseStat = statSync(current, { bigint: true });
-    if (!baseStat.isDirectory()) return null;
-    for (const component of relative ? relative.split(path.sep) : []) {
-      current = path.join(current, component);
-      const part = lstatSync(current);
-      if (!part.isDirectory() || part.isSymbolicLink()) return null;
-    }
-    const stat = statSync(target.parent, { bigint: true });
-    return stat.isDirectory() ? stat : null;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return null;
-    throw error;
-  }
-};
-
-/** When literal parent path and parent inode match and only st_dev changed, returns the rebound target. */
-export const refreshTargetDevice = (target: FileTarget): { target: FileTarget; oldDevice: string; newDevice: string } | null => {
-  const stat = literalParentStat(target);
-  if (!stat || String(stat.ino) !== target.parentInode) return null;
-  const newDevice = String(stat.dev);
-  if (newDevice === target.parentDevice) return null;
-  const prefix = `${target.parentDevice}/${target.parentInode}/`;
-  if (!target.key.startsWith(prefix)) return null;
-  const leaf = target.key.slice(prefix.length);
-  return {
-    oldDevice: target.parentDevice,
-    newDevice,
-    target: { ...target, parentDevice: newDevice, key: `${newDevice}/${target.parentInode}/${leaf}` },
-  };
-};
-
-export const verifyFileParent = (target: FileTarget): void => {
-  const relative = path.relative(target.base, target.parent);
-  let current = target.base;
-  for (const component of relative ? relative.split(path.sep) : []) {
+  if (fileMissing(current)) return false;
+  for (const component of path.relative(target.base, target.parent).split(path.sep).filter(part => part !== "")) {
     current = path.join(current, component);
-    const part = lstatSync(current);
-    if (!part.isDirectory() || part.isSymbolicLink()) {
-      throw new SiloError(`PATH_CHANGED: output parent changed: ${current}`, "PATH_CHANGED");
-    }
+    if (fileMissing(current) || !lstatSync(current).isDirectory()) return false;
   }
-  const stat = statSync(target.parent, { bigint: true });
-  if (String(stat.dev) !== target.parentDevice || String(stat.ino) !== target.parentInode) {
-    throw new SiloError(`PATH_CHANGED: output parent identity changed: ${target.parent}`, "PATH_CHANGED");
-  }
+  return true;
 };

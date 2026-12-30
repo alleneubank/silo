@@ -81,8 +81,8 @@ post-up = ["./scripts/seed-db.sh", "./scripts/generate-certs.sh"]
 - `version` (required): Must be `1`.
 - `prefix` (optional): Resource naming prefix. Default: `localnet`.
 - `output` (optional): Literal ASCII project-relative env file path. Default:
-  `.localnet.env`. No traversal, expansion, symlinks, hardlinks or physical
-  aliases with another file role. Existing unreceipted outputs refuse.
+  `.localnet.env`. No traversal, expansion, symlinked folders or path shared
+  with another generated file. A file silo did not generate refuses.
 - `ports` (required for `env`, `up` and `ci`): Map of port names to default
   values (at least one entry). Use `random` or `0` to always allocate from the
   fallback space outside the kernel's ephemeral range. A project that only uses
@@ -100,7 +100,7 @@ post-up = ["./scripts/seed-db.sh", "./scripts/generate-certs.sh"]
 Ports are allocated in declaration order. For each port key:
 
 1. An existing generation retains its committed ports; a lockfile is only a
-   snapshot. Reconfiguration requires stopped/reconciled state and `--force`.
+   copy. A changed config needs `silo down` and `--force`.
 2. For a new generation, if the configured value is `random`/`0`, a free
    fallback port is allocated.
 3. Otherwise, the configured default is tried. If it is occupied, claimed or
@@ -181,8 +181,8 @@ Notes:
   Omission keeps `~/.kube/<cluster-name>`. Disabled k3d exports no kubeconfig.
   Paths use letters, numbers, `_`, `-`, `.`, and `/`, with no empty, `.` or
   `..` components. Absolute paths, home expansion, interpolation, backslashes
-  and path-list separators are rejected. Parent/final symlinks and hardlinks
-  refuse. File receipts protect the physical target across configuration edits.
+  and path-list separators are rejected. Symlinked parent folders refuse, and so
+  does a file silo did not generate.
 
 ## Tilt
 

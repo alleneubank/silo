@@ -125,21 +125,21 @@ describe("SlotQueue", () => {
     const root = path.join(base, "project");
     mkdirSync(root);
     writeFileSync(path.join(root, "silo.toml"), "version = 1\n[ports]\nAPP_PORT = 40101\n");
-    const owner = await ProjectOperation.open(root, { storePath, legacyInputs: { accountHome: path.join(base, "account"), home: path.join(base, "home"), registryDir: undefined }, listenerProbe: async () => true });
+    const owner = await ProjectOperation.open(root, { storePath, legacyInputs: { accountHome: path.join(base, "account"), home: path.join(base, "home"), registryDir: undefined } });
     try {
       expect(owner.excludedPorts().has(40101)).toBe(true);
       const allocation: Allocation = {
         state: { name: "p", ports: { APP_PORT: 40101 }, createdAt: "t", k3dClusterCreated: false,
           identity: { name: "p", prefix: "localnet", composeName: "localnet-p", dockerNetwork: "localnet-p", volumePrefix: "localnet-p", containerPrefix: "localnet-p-", hosts: { APP_HOST: "p.localhost" } } },
-        configPath: path.join(root, "silo.toml"), configSource: "", fingerprint: "f", urls: {}, k3dArgs: [], hostOrder: ["APP_HOST"], portOrder: ["APP_PORT"], urlOrder: [], engine: null,
+        configPath: path.join(root, "silo.toml"), configSource: "", fingerprint: "f", urls: {}, k3dArgs: [], hostOrder: ["APP_HOST"], portOrder: ["APP_PORT"], urlOrder: [], engine: null, lifecycle: { start: null, cleanup: null },
       };
       const targets = [
         { role: "env" as const, target: prepareFileTarget(root, ".localnet.env", "env") },
         { role: "lock" as const, target: prepareFileTarget(root, ".silo.lock", "lock") },
         { role: "config" as const, target: prepareFileTarget(root, "silo.toml", "config") },
       ];
-      await expect(owner.allocate(allocation, [{ domain: "host-port", resource: "40101" }], targets)).rejects.toThrow("PORT_CLAIM_CONFLICT");
-      await owner.allocate({ ...allocation, state: { ...allocation.state, ports: { APP_PORT: 40102 } } }, [{ domain: "host-port", resource: "40102" }], targets);
+      expect(() => owner.allocate(allocation, [{ domain: "host-port", resource: "40101" }], targets)).toThrow("PORT_CLAIM_CONFLICT");
+      owner.allocate({ ...allocation, state: { ...allocation.state, ports: { APP_PORT: 40102 } } }, [{ domain: "host-port", resource: "40102" }], targets);
     } finally { owner.finish(); }
 
     const second = waiting([{ slot: A, ports: 1 }]);

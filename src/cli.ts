@@ -29,8 +29,8 @@ Commands:
   doc [topic]     Show bundled docs (e.g., config)
   up [name]       Start environment (creates k3d if needed, starts Tilt)
   down            Stop environment (stops Tilt, keeps k3d by default)
-  prune           Remove unallocated project records for missing roots
-  release <id>    Release an unused project lease whose root is missing
+  prune           Clean up every project whose folder is gone
+  release <id>    Clean up one project whose folder is gone
   status          Show current instance state
   env [name]      Generate env file only, don't start anything
   ci [name]       Run Tilt in CI mode (tilt ci) after env + k3d setup
@@ -55,20 +55,21 @@ Help:
 
 Command Options:
   up:
-    -f, --force      Regenerate a stopped, reconciled generation; live state refuses
+    -f, --force      Apply a changed config to a stopped project
     -p, --profile    Use named profile (overrides SILO_PROFILE env var)
 
   down:
     --delete-cluster   Delete k3d cluster (default: keep for faster iteration)
-    --clean            Retire the project after terminal cleanup
+    --clean            Also delete the generated files and free the ports and names
+    --without-docker   With --clean, when that Docker engine no longer exists
 
   env:
-    -f, --force      Reconfigure only stopped, reconciled state
+    -f, --force      Apply a changed config to a stopped project
     -p, --profile    Use named profile for env generation
     --export-ci      Export env vars to $GITHUB_ENV (auto in CI)
 
   ci:
-    -f, --force      Reconfigure only stopped, reconciled state
+    -f, --force      Apply a changed config to a stopped project
     -p, --profile    Use named profile for env generation
     --timeout        Passed through to tilt ci --timeout
     --export-ci      Export env vars to $GITHUB_ENV (auto in CI)
@@ -105,8 +106,8 @@ Global Options:
 Start environment (creates k3d if needed, starts Tilt).
 
 If this project's Tilt is already running, up reports that instance and exits
-0. --force refuses live, retained or uncertain state. Run down and reconcile
-first. Parallel stacks use separate roots and distinct names.
+0. Run down before starting with a changed config or --force. Parallel stacks
+use separate folders and names.
 
 A live instance prints the Tilt API port. pid-alive is not resource health;
 use tilt get uiresources --port $TILT_PORT (see silo doc tilt).
@@ -115,7 +116,7 @@ Arguments:
   [name]          Instance name (e.g., main, feature-x, dev)
 
 Options:
-  -f, --force     Regenerate a stopped, reconciled generation
+  -f, --force     Apply a changed config to a stopped project
   -p, --profile   Use named profile (overrides SILO_PROFILE env var)
   -c, --config    Path to config file (default: silo.toml)
   -v, --verbose   Show verbose output
@@ -125,31 +126,28 @@ Options:
 
 Stop environment (stops Tilt, keeps k3d by default).
 
-The Tilt API is gone after down. The k3d cluster stays unless
---delete-cluster is passed. Retained or uncertain resources keep their claims;
---clean refuses to erase their ownership. No peer state is garbage-collected.
-Recorded Compose containers are removed with their anonymous volumes. Only a
-directly created, durably receipted k3d image cache can be removed by its verified
-name during explicit cluster deletion. Leaked anonymous names keep claims until their owner
-resolves them independently; inherited volumes-from provenance refuses.
-Cleanup stops only recorded owned process groups and deletes recorded Docker
-IDs and receipt-verified image caches. It does not evaluate the Tiltfile or run teardown hooks. Kubernetes
-workloads remain with a retained cluster; use --delete-cluster to remove it.
+Stops the project's processes, then removes its containers, with their anonymous
+volumes, and its networks. An object is the project's when it has silo's label
+with this project's ID or Compose's label with this project's name. The k3d
+cluster and its image cache stay unless --delete-cluster is passed. Named
+volumes are never removed. After a failure or a crash, run the same command
+again. Teardown hooks do not exist, and the Tiltfile is not read.
 
 Options:
   --delete-cluster   Delete k3d cluster (default: keep for faster iteration)
-  --clean            Retire the project after terminal cleanup
+  --clean            Also delete the generated files and free the ports and names
+  --without-docker   With --clean, when that Docker engine no longer exists: drop
+                     the files and the record without asking Docker
   -c, --config       Path to config file (default: silo.toml)
   -v, --verbose      Show verbose output
   -h, --help         Show help
 `,
   status: `silo status [options]
 
-Read the account lease store: project, generation, operation, claims, exact
-resource receipts and cleanup conditions. No ownership row is changed.
-Process liveness is not Tilt resource health. --json emits schemaVersion 1.
-Stored project fields and fresh launchStatus observations are separate;
-operationOwnerAbsent and cleanupRequired identify recovery through down.
+Show the project's state, ports, names and commands. It changes nothing and
+does not ask Docker. States: reserved, running, retained (containers or a
+cluster may still be there), stopped, cleanup-required (run silo down). --json
+prints schemaVersion 1.
 
 Options:
   --list          List all allocated projects, including missing roots
@@ -159,20 +157,23 @@ Options:
 `,
   prune: `silo prune [--json]
 
-Remove unallocated project records for missing roots in this account's store.
-Records with an allocation or an operation owner are kept.
+Clean up every project whose folder is gone: its processes, containers,
+networks, k3d cluster, generated files, ports and names. Named volumes stay. It
+goes on after a failure, prints each result, and exits 1 if one failed. A folder
+on a disk that is not connected counts as gone.
 
 Options:
-  --json          Print the removed project IDs and paths as JSON
+  --json          Print the removed and failed projects as JSON
   -h, --help      Show help
 `,
-  release: `silo release <id> [--json]
+  release: `silo release <id> [--without-docker] [--json]
 
-Release an allocated project and its claims when its recorded root is gone.
-Find the full project ID with silo status --list. A present root, live owner,
-unresolved effects, or unknown ID causes the command to refuse.
+Clean up one project whose folder is gone, as silo prune does for all. Find the
+ID with silo status --list. If the folder exists, run silo down there instead.
 
 Options:
+  --without-docker   When that Docker engine no longer exists: drop the files and
+                     the record without asking Docker
   --json          Print the released project's ID, root and generation as JSON
   -h, --help      Show help
 `,
@@ -181,14 +182,14 @@ Options:
 Generate env file only, don't start anything.
 
 Does not start Tilt or k3d. Source the env file, or run silo up.
-Claims ports, names and literal project-relative outputs atomically. Existing
-unreceipted files or backend names refuse; they are never adopted or deleted.
+Claims ports, names and literal project-relative outputs atomically. Files
+that silo did not generate refuse; they are never replaced or deleted.
 
 Arguments:
   [name]          Instance name (e.g., main, feature-x, dev)
 
 Options:
-  -f, --force     Reconfigure only stopped, reconciled state
+  -f, --force     Apply a changed config to a stopped project
   -p, --profile   Use named profile for env generation
   --export-ci     Export env vars to $GITHUB_ENV (auto in CI)
   -c, --config    Path to config file (default: silo.toml)
@@ -205,7 +206,7 @@ Arguments:
   [name]          Instance name (e.g., main, feature-x, dev)
 
 Options:
-  -f, --force     Reconfigure only stopped, reconciled state
+  -f, --force     Apply a changed config to a stopped project
   -p, --profile   Use named profile for env generation
   --timeout       Passed through to tilt ci --timeout
   --export-ci     Export env vars to $GITHUB_ENV (auto in CI)
@@ -436,6 +437,7 @@ const main = async (): Promise<void> => {
       json: { type: "boolean", default: false },
       "delete-cluster": { type: "boolean", default: false },
       clean: { type: "boolean", default: false },
+      "without-docker": { type: "boolean", default: false },
       timeout: { type: "string" },
       "export-ci": { type: "boolean", default: false },
       slot: { type: "string", multiple: true },
@@ -465,6 +467,10 @@ const main = async (): Promise<void> => {
   if (command === "help") {
     printHelpFor(args[0]);
     return;
+  }
+
+  if (values["without-docker"] && command !== "down" && command !== "release") {
+    throw new SiloError("--without-docker works only with down --clean and release.", "INVALID_ARGUMENT");
   }
 
   if (command === "ci") removeInterruptHandlers = handleCiInterrupts();
@@ -514,6 +520,7 @@ const main = async (): Promise<void> => {
           config: values.config,
           "delete-cluster": values["delete-cluster"],
           clean: values.clean,
+          "without-docker": values["without-docker"],
         });
         operationInterrupts?.throwIfAborted();
         await printJsonResult(values.config, values.json, changed);
@@ -521,20 +528,22 @@ const main = async (): Promise<void> => {
       }
       case "prune": {
         if (args.length > 0 || passthroughIndex !== -1) throw new SiloError("Usage: silo prune [--json]", "INVALID_ARGUMENT");
-        const { ProjectOperation } = await import("./core/lease_store");
-        const pruned = ProjectOperation.prune();
-        if (values.json) await writeJsonResult({ kind: "result", value: { schemaVersion: 1, changed: pruned.length > 0, pruned } });
-        else if (pruned.length === 0) logger.info("No unallocated records for missing project roots.");
-        else for (const project of pruned) logger.info(`Pruned ${project.projectId} ${project.root}`);
+        const { prune } = await import("./commands/release");
+        const { pruned, failed } = await prune();
+        if (failed.length > 0) process.exitCode = 1;
+        if (values.json) { await writeJsonResult({ kind: "result", value: { schemaVersion: 1, changed: pruned.length > 0, pruned, failed } }); return; }
+        if (pruned.length === 0 && failed.length === 0) logger.info("Every recorded project still has its folder.");
+        for (const project of pruned) logger.info(`Removed ${project.projectId} ${project.root}`);
+        for (const project of failed) logger.warn(`Kept ${project.projectId} ${project.root}: ${project.message}`);
         return;
       }
       case "release": {
         const [id] = args;
-        if (!id || args.length !== 1 || passthroughIndex !== -1) throw new SiloError("Usage: silo release <id> [--json]", "INVALID_ARGUMENT");
-        const { ProjectOperation } = await import("./core/lease_store");
-        const released = await ProjectOperation.release(id);
+        if (!id || args.length !== 1 || passthroughIndex !== -1) throw new SiloError("Usage: silo release <id> [--without-docker] [--json]", "INVALID_ARGUMENT");
+        const { release } = await import("./commands/release");
+        const released = await release(id, { withoutDocker: values["without-docker"] });
         if (values.json) await writeJsonResult({ kind: "result", value: { schemaVersion: 1, changed: true, released } });
-        else logger.info(`Released project ${released.projectId} (generation ${released.generation}) and its claims for ${released.root}.`);
+        else logger.info(`Released project ${released.projectId} of ${released.root}, with its ports and names.`);
         return;
       }
       case "status": {
