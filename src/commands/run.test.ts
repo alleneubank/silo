@@ -722,6 +722,20 @@ test("repeated SIGINT to the caller's group cannot fake the executor's exit whil
   expect(alive(-group)).toBe(false);
 }, 60_000);
 
+test("an interrupt after silo has answered does not replace its exit status", async () => {
+  const root = bareDirectory();
+  // Makes the moment between the answer and the end of the process long enough to hit.
+  const slowEnd = path.join(root, "slow-end.ts");
+  writeFileSync(slowEnd, `const { off } = process; process.off = (...args) => {
+    off.apply(process, args); require("node:fs").writeFileSync("answered", ""); Bun.sleepSync(300); return process; };`);
+  const running = startArgv(root, [process.execPath, "--preload", slowEnd, cli, "run", "--json", "--", "sh", "-c", "exit 3"], false);
+  await waitFor(() => existsSync(path.join(root, "answered")), "the answer");
+  running.proc.kill("SIGINT");
+  const { exitCode, stdout } = await settle(running, "run interrupted after its answer");
+  expect(JSON.parse(stdout).run.exitCode).toBe(3);
+  expect(exitCode).toBe(3);
+}, 30_000);
+
 test("a supervisor that exits on its own while group members remain is not proof of a stop", async () => {
   const root = bareDirectory();
   const running = start(root, ["run", "--json", "--", "sh", "-c", `${recordGroup("group")}; sleep 300 & wait`], { SILO_JANITOR: fakeJanitor });

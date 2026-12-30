@@ -96,6 +96,34 @@ test("releases an allocated project's claims and history after its root is delet
   expect(reused.allocation.state.ports.TILT_PORT).toBe(port);
 }, 25_000);
 
+test("a signal while down writes its answer changes neither the answer nor the stored project", async () => {
+  const root = path.join(base, "late-signal");
+  mkdirSync(root);
+  writeFileSync(path.join(root, "silo.toml"), 'version = 1\n[ports]\nTILT_PORT = "random"\n#' + "x".repeat(940_000) + "\n");
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: account, SILO_PORT_REGISTRY_DIR: path.join(account, "registry") };
+  const spawn = (...args: string[]) => Bun.spawn([process.execPath, path.join(base, "cli.js"), ...args, "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 20_000 });
+  const created = spawn("env", "late-signal");
+  await new Response(created.stdout).text();
+  expect(await created.exited).toBe(0);
+
+  // The answer is larger than a pipe holds, and its reader stops after one byte: silo is still writing when the signal comes.
+  const file = (name: string) => path.join(root, name);
+  const pipeline = Bun.spawn(["sh", "-c", `{ sh -c 'echo $$ > pid; exec "$@"' - "$@"; echo $? > code; } | { dd bs=1 count=1 of=first 2>/dev/null; while [ ! -e go ]; do sleep 0.05; done; cat > rest; }`,
+    "-", process.execPath, path.join(base, "cli.js"), "down", "--json"], { cwd: root, env, stdout: "ignore", stderr: "ignore", timeout: 20_000 });
+  try {
+    await waitFor(() => existsSync(file("first")) && readFileSync(file("first")).length === 1);
+    process.kill(Number(readFileSync(file("pid"), "utf8")), "SIGINT");
+    await Bun.sleep(300);
+  } finally { writeFileSync(file("go"), ""); }
+  await pipeline.exited;
+  expect(readFileSync(file("code"), "utf8").trim()).toBe("0");
+  expect(JSON.parse(readFileSync(file("first"), "utf8") + readFileSync(file("rest"), "utf8")).project.problem).toBe(null);
+
+  const status = spawn("status");
+  expect(JSON.parse(await new Response(status.stdout).text()).project.problem).toBe(null);
+  expect(await status.exited).toBe(0);
+}, 60_000);
+
 test("large JSON results survive a reader that starts late", async () => {
   const root = path.join(base, "large-output");
   mkdirSync(root);
