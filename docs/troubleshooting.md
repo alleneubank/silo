@@ -220,7 +220,7 @@ never create a replacement empty store as a repair.
 
 ## Tool/config errors
 
-Use Bun 1.4.5, Tilt, Docker, and optional
+Use Bun 1.4.5 or later, Tilt, Docker, and optional
 k3d/kubectl on PATH. Read `silo help <command>` or `silo doc config` for invalid
 arguments and profile names. `--config` selects the project through the
 config's directory. `silo init` refuses an existing config.

@@ -24,7 +24,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
 
       - name: Setup Node for npm publish
         uses: actions/setup-node@v4
@@ -50,14 +50,8 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Lint
-        run: bun run lint
-
-      - name: Check
-        run: bun run check
+      - name: Types, lint, unused code and duplicates
+        run: bun run verify
 
       - name: Test
         run: bun run test

@@ -14,11 +14,11 @@ import { SlotsConfigSchema } from "./slot_types";
 
 const PortValueSchema = z.preprocess(
   (value) => (value === 0 ? "random" : value),
-  z.union([z.number().int().min(1).max(65535), z.literal("random")])
+  z.union([z.number().int().min(1).max(65535), z.literal("random")], "use a port from 1 to 65535, or \"random\"")
 );
 
 const PortsSchema = z
-  .record(PortValueSchema)
+  .record(z.string(), PortValueSchema)
   .refine((ports) => Object.keys(ports).length > 0, {
     message: "ports must define at least one entry",
   });
@@ -83,8 +83,8 @@ const ProfileAppendSchema = z
 const ProfileConfigSchema = z
   .object({
     ports: PortsSchema.optional(),
-    hosts: z.record(z.string()).optional(),
-    urls: z.record(z.string()).optional(),
+    hosts: z.record(z.string(), z.string()).optional(),
+    urls: z.record(z.string(), z.string()).optional(),
     k3d: ProfileK3dSchema.optional(),
     tilt: TiltSchema.optional(),
     hooks: HooksSchema.optional(),
@@ -101,35 +101,40 @@ const SiloConfigSchema = z
     // Required for env, up and ci (checked at allocation); a slots-only
     // project that uses just `silo run` declares none.
     ports: PortsSchema.optional(),
-    hosts: z.record(z.string()).optional(),
-    urls: z.record(z.string()).optional(),
+    hosts: z.record(z.string(), z.string()).optional(),
+    urls: z.record(z.string(), z.string()).optional(),
     k3d: K3dSchema.optional(),
     tilt: TiltSchema.optional(),
     hooks: HooksSchema.optional(),
-    profiles: z.record(ProfileConfigSchema).optional(),
+    profiles: z.record(z.string(), ProfileConfigSchema).optional(),
     registry: RegistryAdvertiseSchema.optional(),
     slots: SlotsConfigSchema.optional(),
   })
   .strict();
 
-const ensureAppHost = (hosts: Record<string, string>): void => {
+const ensureAppHost = (hosts: Record<string, string>, resolvedPath: string): void => {
   if (!hosts.APP_HOST) {
-    throw new SiloError("hosts must include APP_HOST", "INVALID_CONFIG");
+    throw new SiloError(`${resolvedPath} is not valid: hosts must include APP_HOST`, "INVALID_CONFIG");
   }
 };
 
 export const parseConfig = (rawText: string, resolvedPath: string): ResolvedConfig => {
-  const rawParsed = Bun.TOML.parse(rawText) as unknown;
-  if (!rawParsed || typeof rawParsed !== "object") {
-    throw new SiloError("Config file did not parse to an object", "INVALID_CONFIG");
+  let rawParsed: unknown;
+  try { rawParsed = Bun.TOML.parse(rawText); }
+  catch (error) {
+    throw new SiloError(`${resolvedPath} is not valid TOML: ${error instanceof Error ? error.message : String(error)}`, "INVALID_CONFIG", { cause: error });
   }
 
-  const parsed = SiloConfigSchema.parse(rawParsed) as SiloConfig;
+  const checked = SiloConfigSchema.safeParse(rawParsed);
+  if (!checked.success) {
+    throw new SiloError(`${resolvedPath} is not valid:\n${z.prettifyError(checked.error)}`, "INVALID_CONFIG", { cause: checked.error });
+  }
+  const parsed = checked.data as SiloConfig;
   const ports = parsed.ports ?? {};
   const portOrder = Object.keys(ports);
 
   const hosts = parsed.hosts ? { ...parsed.hosts } : { ...DEFAULT_HOSTS };
-  ensureAppHost(hosts);
+  ensureAppHost(hosts, resolvedPath);
   const hostOrder = Object.keys(hosts);
 
   const urls = parsed.urls ? { ...parsed.urls } : { ...DEFAULT_URLS };

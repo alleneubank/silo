@@ -12,7 +12,7 @@ import { SlotQueue } from "./slot_store";
 import { RunExecutorGrantSchema, SlotExecutorGrantSchema, type RunExecutorGrant, type SlotCompletion } from "./slot_types";
 
 const MAX_GRANT_BYTES = 1024 * 1024;
-const ArgumentsSchema = z.tuple([z.string().uuid(), z.string().max(4096), z.string().uuid(), z.coerce.number().int().positive(), z.enum(["account", "parent"])]);
+const ArgumentsSchema = z.tuple([z.guid(), z.string().max(4096), z.guid(), z.coerce.number().int().positive(), z.enum(["account", "parent"])]);
 
 const consumeGrant = async (reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> => {
   const chunks: Uint8Array[] = [];
@@ -102,7 +102,7 @@ export const executorMain = async (args: string[]): Promise<void> => {
 // Each attempt already waits the store's 5 s busy timeout.
 const COMPLETION_RECORD_ATTEMPTS = 3;
 const COMPLETION_RETRY_MS = 250;
-const RunArgumentsSchema = z.tuple([z.string().uuid(), z.string().max(4096)]);
+const RunArgumentsSchema = z.tuple([z.guid(), z.string().max(4096)]);
 const SPAWN_REFUSED_EXIT = 77;
 
 /** Reports this group to the parent, then reads its grant; null when stopped or closed without one. */

@@ -73,7 +73,7 @@ export const listObjects = async (context: EngineContext): Promise<DockerObject[
 const ContainerSchema = z.object({
   Name: z.string(), State: z.object({ Running: z.boolean() }),
   HostConfig: z.object({ NetworkMode: z.string().optional() }),
-  NetworkSettings: z.object({ Ports: z.record(z.array(z.object({ HostPort: z.string() })).nullable()).nullable().optional() }),
+  NetworkSettings: z.object({ Ports: z.record(z.string(), z.array(z.object({ HostPort: z.string() })).nullable()).nullable().optional() }),
 });
 export type InspectedContainer = { name: string; running: boolean; hostNetwork: boolean; publishedPorts: number[] };
 

@@ -25,7 +25,7 @@ Cheapest first. Every step is disposable unless it says otherwise.
 | Step | Command | Proves |
 | --- | --- | --- |
 | Ready | `bun install --frozen-lockfile && bun run typecheck` | The checkout can be worked in. Needs the network the first time |
-| Checks | `bun run lint && bun run check` | Lint, unused code, duplicates |
+| Checks | `bun run verify` | Types, lint, unused code, duplicates |
 | Tests | `bun test`, or single files while working | Behavior with stand-ins for Tilt, Docker and k3d, in a throwaway account |
 | Trial | `bun run build:trial`, then `bun <checkout>/.trial/cli.js <command>` in a project folder | The real CLI with real Tilt, Docker and k3d. Its records live in `.trial/account` |
 | Rehearsal | `bun run test:allocation`, see [scripts/allocation-rehearsal.md](scripts/allocation-rehearsal.md) | Crashes, cleanup and old versions with real Docker, Tilt and k3d. Against a trial build, or in a disposable account; `e2e-example.yml` runs it on Linux |
@@ -51,7 +51,7 @@ bun ../.trial/cli.js down --delete-cluster --clean
 are healthy. `down` removes the containers, networks, cluster and generated
 files; images that Tilt built stay in Docker. The kubeconfig
 is written to `~/.kube/localnet-trial` and removed again. Needs Docker, Tilt,
-k3d and kubectl; `nix develop` has them.
+k3d and kubectl; `mise install` has all but Docker.
 
 ## High-risk paths
 

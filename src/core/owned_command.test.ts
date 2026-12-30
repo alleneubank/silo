@@ -148,8 +148,8 @@ for (const distribution of ["source", "standalone"] as const) {
           case "EOF": payload = ""; break;
           case "oversized grant": payload = "x".repeat(1024 * 1024 + 1); break;
         }
-        proc.stdin.write(payload);
-        proc.stdin.end();
+        void proc.stdin.write(payload);
+        void proc.stdin.end();
         const [exitCode, trailing, stderr] = await Promise.all([proc.exited, reader.read(), new Response(proc.stderr).text()]);
         expect(exitCode).toBe(refusal === "EOF" ? 77 : 1);
         expect(trailing.done).toBe(true);
@@ -158,7 +158,7 @@ for (const distribution of ["source", "standalone"] as const) {
         expect(existsSync(path.join(root, "must-not-exist"))).toBe(false);
       } finally {
         if (proc.exitCode === null && proc.signalCode === null) {
-          proc.stdin.end();
+          void proc.stdin.end();
           proc.kill("SIGTERM");
           await proc.exited;
         }
@@ -188,7 +188,7 @@ for (const refusal of ["held-open grant timeout", "cancellation before grant"] a
       } else expect(diagnostic).toBe("");
       expect(existsSync(path.join(root, "must-not-exist"))).toBe(false);
     } finally {
-      proc.stdin.end();
+      void proc.stdin.end();
       if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
       await proc.exited;
       await reader.cancel();

@@ -2,25 +2,29 @@
 
 ## Development
 
-Requires [Bun](https://bun.sh) 1.4.5, [Tilt](https://tilt.dev), Docker, and
-`tar` and `unzip`. k3d is optional unless the project under test enables it.
+Requires [mise](https://mise.jdx.dev), Docker, `tar` and `unzip`. `mise install`
+installs the versions in `mise.toml` of Bun, Tilt, k3d, kubectl and lefthook.
+On Linux with arm64, install [Tilt](https://tilt.dev) yourself. With direnv, the
+tracked `.envrc` puts them on the `PATH`.
 `bun install` runs `scripts/fetch-janitor.ts`, which downloads the pinned
 [Janitor](https://github.com/alleneubank/janitor) release binaries into
 `vendor/janitor/` and checks their SHA-256 (`src/core/janitor_release.ts`).
 
 ```bash
+mise install
 bun install
 bun test
-bun run typecheck
-bun run lint
+bun run verify
 bun run build:trial
 ```
 
 `./silo` uses the real store in `~/.silo`. Try a change with the trial build
 instead; see [AGENTS.md](AGENTS.md).
 
-Nix users can enter the development tools with `nix develop` (or direnv, via
-the tracked `.envrc`). Verify Bun 1.4.5 before qualification.
+silo is built with the Bun in `mise.toml` and runs on the Bun its users have.
+`engines.bun` in `package.json` names the oldest one; the tests run on both.
+Never name a script `lint`, `check` or `fmt`: `bun lint` then runs the script,
+which starts itself again without end on an older Bun.
 
 The portable allocation rehearsal requires a disposable native account or
 filesystem view. Follow [scripts/allocation-rehearsal.md](scripts/allocation-rehearsal.md) for its
@@ -53,7 +57,7 @@ token).
 
 ## Pull requests
 
-- PRs run unit tests, typecheck, and lint (`ci.yml`) plus the example e2e
+- PRs run the unit tests and `bun run verify` (`ci.yml`) plus the example e2e
   (`e2e-example.yml`).
 - Keep the change scoped. Standing docs are `README.md`, `SPEC.md`, and
   `docs/` (also printed by `silo doc`).

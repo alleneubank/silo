@@ -18,19 +18,33 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Typecheck
-        run: bun run typecheck
+      - name: Types, lint, unused code and duplicates
+        run: bun run verify
 
-      - name: Lint
-        run: bun run lint
+      - name: Test
+        run: bun test
 
-      - name: Check
-        run: bun run check
+  # The oldest Bun that package.json allows: users run silo on their own Bun.
+  test-oldest-bun:
+    name: test (oldest Bun)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
 
       - name: Test
         run: bun test

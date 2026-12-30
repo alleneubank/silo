@@ -1,13 +1,11 @@
 {
-  "entry": ["src/cli.ts", "src/core/fixtures/owned_cli.ts", "src/core/fixtures/test_account.ts", "src/commands/fixtures/*.ts", "src/utils/fixtures/probe_cli.ts"],
-  "project": ["src/**/*.ts"],
-  "ignore": ["example/**"],
-  "ignoreBinaries": ["changeset"],
-  "ignoreIssues": {
-    "src/core/interpolate.ts": ["types"],
-    "src/core/lockfile.ts": ["exports"],
-    "src/core/variables.ts": ["exports"],
-    "src/utils/errors.ts": ["exports"],
-    "src/utils/process.ts": ["exports"]
-  }
+  "entry": [
+    "src/core/fixtures/owned_cli.ts",
+    "src/commands/fixtures/*.ts",
+    "src/utils/fixtures/probe_cli.ts"
+  ],
+  "project": [
+    "src/**/*.ts"
+  ],
+  "ignoreExportsUsedInFile": true
 }

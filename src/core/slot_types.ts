@@ -36,7 +36,7 @@ const ProjectCapSchema = z.union([
   SlotCapSchema,
   z.object({ macos: SlotCapSchema.optional(), linux: SlotCapSchema.optional() }).strict()
     .refine(table => Object.keys(table).length > 0, "name at least one of macos, linux"),
-]);
+], `use a number from 1 to ${MAX_SLOT_CAP}, or a table that names macos, linux or both`);
 type ProjectCap = z.infer<typeof ProjectCapSchema>;
 
 export const projectCapOn = (cap: ProjectCap | undefined, os: HostOs | null): number | undefined =>
@@ -44,7 +44,7 @@ export const projectCapOn = (cap: ProjectCap | undefined, os: HostOs | null): nu
 
 const SlotConfigObjectSchema = z.object({
   cap: ProjectCapSchema.optional(),
-  env: z.record(z.string()).refine(env => Object.keys(env).length <= MAX_SLOT_ENV, `at most ${MAX_SLOT_ENV} env entries`).default({}),
+  env: z.record(z.string(), z.string()).refine(env => Object.keys(env).length <= MAX_SLOT_ENV, `at most ${MAX_SLOT_ENV} env entries`).default({}),
   "on-acquire": z.array(z.string().min(1)).max(MAX_ON_ACQUIRE_STEPS).default([]),
   ports: z.number().int().min(0).max(MAX_SLOT_PORTS).default(0),
 }).strict();
@@ -54,7 +54,7 @@ const SlotConfigSchema = SlotConfigObjectSchema.superRefine((slot, context) => {
     for (const [, name] of template.matchAll(PLACEHOLDER)) {
       const index = /^ports\.(\d+)$/.exec(name ?? "")?.[1];
       const valid = name === "slot" || (index !== undefined && Number(index) < slot.ports);
-      if (!valid) context.addIssue({ code: z.ZodIssueCode.custom, path: ["env", key], message: `unknown placeholder \${${name}}; use \${slot} or \${ports.0}..\${ports.${Math.max(slot.ports - 1, 0)}} (ports = ${slot.ports})` });
+      if (!valid) context.addIssue({ code: "custom", path: ["env", key], message: `unknown placeholder \${${name}}; use \${slot} or \${ports.0}..\${ports.${Math.max(slot.ports - 1, 0)}} (ports = ${slot.ports})` });
     }
   }
 });
@@ -62,7 +62,7 @@ export type SlotConfig = z.infer<typeof SlotConfigSchema>;
 
 export const SlotsConfigSchema = z.record(z.string(), SlotConfigSchema).superRefine((slots, context) => {
   for (const name of Object.keys(slots)) {
-    if (!SlotNameSchema.safeParse(name).success) context.addIssue({ code: z.ZodIssueCode.custom, path: [name], message: "slot names use lowercase letters, digits and '-'" });
+    if (!SlotNameSchema.safeParse(name).success) context.addIssue({ code: "custom", path: [name], message: "slot names use lowercase letters, digits and '-'" });
   }
 });
 
@@ -96,7 +96,7 @@ const SlotLaunchSchema = z.object({
 export type SlotLaunch = z.infer<typeof SlotLaunchSchema>;
 
 const SlotRunBaseSchema = z.object({
-  id: z.string().uuid(), root: z.string().min(1).max(4096),
+  id: z.guid(), root: z.string().min(1).max(4096),
   command: z.array(z.string()).min(1).max(1024),
   requests: z.array(SlotRequestSchema).min(1).max(MAX_RUN_SLOTS),
   waiter: RecordedProcessSchema, enqueuedAt: z.string(),
@@ -115,14 +115,14 @@ export type HeldSlotRun = Extract<SlotRun, { phase: "held" }>;
 
 /** Written once by the gated executor; `failedStep` names the on-acquire step that stopped the run. */
 export const SlotCompletionSchema = z.object({
-  runId: z.string().uuid(), leaderPid: z.number().int().min(2), groupId: z.number().int().min(2),
+  runId: z.guid(), leaderPid: z.number().int().min(2), groupId: z.number().int().min(2),
   started: z.boolean(), exitCode: z.number().int(), failedStep: z.number().int().min(0).nullable(), completedAt: z.string(),
 });
 export type SlotCompletion = z.infer<typeof SlotCompletionSchema>;
 
 /** What the gated executor of a run without slots receives once its group is verified. */
 export const RunExecutorGrantSchema = z.object({
-  runId: z.string().uuid(), leaderPid: z.number().int().min(2), groupId: z.number().int().min(2),
+  runId: z.guid(), leaderPid: z.number().int().min(2), groupId: z.number().int().min(2),
   command: z.array(z.string()).min(1).max(1024),
 });
 export type RunExecutorGrant = z.infer<typeof RunExecutorGrantSchema>;

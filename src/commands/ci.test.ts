@@ -124,6 +124,21 @@ test("a signal while down writes its answer changes neither the answer nor the s
   expect(await status.exited).toBe(0);
 }, 60_000);
 
+test("an invalid silo.toml gives every command the same error code", () => {
+  const root = path.join(base, "invalid-config");
+  mkdirSync(root);
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: account, SILO_PORT_REGISTRY_DIR: path.join(account, "registry") };
+  const answer = (...args: string[]) => {
+    const { exitCode, stdout } = Bun.spawnSync([process.execPath, path.join(base, "cli.js"), ...args, "--json"], { cwd: root, env, timeout: 15_000 });
+    return { exitCode, result: JSON.parse(stdout.toString()) };
+  };
+  for (const source of ["version = 1\n[ports\n", "version = 1\nprots = 1\n"]) {
+    writeFileSync(path.join(root, "silo.toml"), source);
+    for (const command of ["env", "up", "ci"]) expect(answer(command, "bad")).toMatchObject({ exitCode: 1, result: { code: "INVALID_CONFIG" } });
+    expect(answer("status").result.slots.problem).toMatchObject({ code: "INVALID_CONFIG" });
+  }
+}, 30_000);
+
 test("large JSON results survive a reader that starts late", async () => {
   const root = path.join(base, "large-output");
   mkdirSync(root);

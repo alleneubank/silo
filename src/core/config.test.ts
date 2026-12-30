@@ -128,6 +128,19 @@ API_PORT = 0
   });
 });
 
+test.each([
+  ["a wrong port", '[ports]\nWEB = "abc"', ["ports.WEB", 'use a port from 1 to 65535, or "random"']],
+  ["an unknown key", "prots = 1", ["prots"]],
+  ["an unknown system in a cap", "[slots.sim]\ncap = { windows = 1 }", ["slots.sim.cap", "macos, linux"]],
+  ["hosts without APP_HOST", '[hosts]\nWEB_HOST = "x"', ["APP_HOST"]],
+  ["broken TOML", "[ports", ["TOML"]],
+])("a mistake in silo.toml is named with its file and reason: %s", (_, source, parts) => {
+  let thrown: unknown;
+  try { parseConfig(`version = 1\n${source}\n`, "/p/silo.toml"); } catch (error) { thrown = error; }
+  expect(thrown).toMatchObject({ code: "INVALID_CONFIG" });
+  for (const part of ["/p/silo.toml", ...parts]) expect((thrown as Error).message).toContain(part);
+});
+
 describe("slot default caps", () => {
   const slotsOf = (cap: string) => parseConfig(`version = 1\n[slots.sim]\ncap = ${cap}\n`, "/p/silo.toml").slots;
 

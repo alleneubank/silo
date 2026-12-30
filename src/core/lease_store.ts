@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
-import { z } from "zod";
 import { SiloError } from "../utils/errors";
 import { AllocationSchema, ExecutorCompletionSchema, FileReceiptSchema, LaunchSchema } from "./lease_types";
 import type { Allocation, Claim, Engine, ExecutorCompletion, ExecutorContext, FileReceipt, Launch, Lifecycle, LifecyclePhase, RunningLaunch } from "./lease_types";
@@ -140,7 +139,6 @@ type ProjectRow = {
 };
 type ProjectReference = { projectId: string; root: string };
 type AllocatedProjectReference = ProjectReference & { generation: number };
-type OperationRecord = Pick<ProjectRow, "operation_token" | "operation_pid" | "operation_started">;
 type AllocationRow = { snapshot: string; problem: string | null };
 type JsonRow = { receipt: string };
 

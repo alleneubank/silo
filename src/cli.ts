@@ -405,7 +405,7 @@ const handleCiInterrupts = (): (() => void) => {
     // Exiting leaves cleanup with Janitor's existing parent watcher. The
     // handler grants no new process signal or resource deletion authority.
     if (jsonOutput) {
-      try { writeJsonResult({ kind: "interrupt", signal }); }
+      try { void writeJsonResult({ kind: "interrupt", signal }); }
       finally { process.exit(exitCode); }
     } else exitWithDiagnostic(interruption("ci", signal).message, exitCode);
   };

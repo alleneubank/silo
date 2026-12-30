@@ -59,7 +59,7 @@ const docker = async (...argv: string[]): Promise<string> => {
 const LaunchSchema = z.object({ kind: z.string(), phase: z.string(), supervisorPid: z.number().nullish(), groupId: z.number().nullish() }).passthrough();
 const ProjectSchema = z.object({
   projectId: z.string(), generation: z.number(), phase: z.string().nullable(), problem: z.string().nullish(), launches: z.array(LaunchSchema), claims: z.array(z.unknown()),
-  allocation: z.object({ state: z.object({ name: z.string(), profile: z.string().optional(), ports: z.record(z.number()) }).passthrough() }).passthrough().nullable(),
+  allocation: z.object({ state: z.object({ name: z.string(), profile: z.string().optional(), ports: z.record(z.string(), z.number()) }).passthrough() }).passthrough().nullable(),
 }).passthrough();
 const ResultSchema = z.object({
   code: z.string().optional(), message: z.string().optional(), changed: z.boolean().optional(), project: ProjectSchema.nullish(),

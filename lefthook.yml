@@ -1,20 +1,17 @@
 pre-commit:
   parallel: true
   commands:
-    lint:
-      glob: "*.{ts,tsx}"
-      run: bunx oxlint {staged_files}
-    format:
-      glob: "*.{ts,tsx,json,toml}"
-      run: bunx oxlint --fix {staged_files}
     typecheck:
-      run: bun run tsc --noEmit
+      glob: "*.ts"
+      run: bun run typecheck
+    lint:
+      glob: "*.ts"
+      run: bun lint --quiet --staged --fix src scripts example
+      stage_fixed: true
 
 pre-push:
   commands:
+    check:
+      run: bun run verify
     test:
       run: bun test
-    knip:
-      run: bunx knip
-    jscpd:
-      run: bunx jscpd src/

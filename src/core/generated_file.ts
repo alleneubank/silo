@@ -18,7 +18,7 @@ const KubeconfigMarkSchema = z.object({
 
 /** kubectl keeps unknown extensions when it rewrites a kubeconfig, and drops comments. */
 export const markKubeconfig = (kubeconfig: string): string => {
-  const parsed = z.object({ extensions: z.undefined() }).safeParse(Bun.YAML.parse(kubeconfig));
+  const parsed = z.object({ extensions: z.undefined().optional() }).safeParse(Bun.YAML.parse(kubeconfig));
   if (!parsed.success) throw new SiloError("KUBECONFIG_FAILED: k3d returned a kubeconfig silo cannot mark as its own", "KUBECONFIG_FAILED");
   return `${kubeconfig.trimEnd()}\nextensions:\n- name: ${KUBECONFIG_MARK}\n  extension:\n    generated: true\n`;
 };

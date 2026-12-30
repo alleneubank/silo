@@ -7,6 +7,8 @@ on:
       - main
 
 env:
+  # silo is built with the first and runs on the second, the oldest that package.json allows.
+  BUILD_BUN_VERSION: "1.5.0"
   BUN_VERSION: "1.4.5"
   SILO_CI_TIMEOUT: "300s"
   SILO_CI_NAME: "ci-run"
@@ -25,10 +27,23 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: ${{ env.BUN_VERSION }}
+          bun-version: ${{ env.BUILD_BUN_VERSION }}
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - name: Build distributed CLI
+        run: bun run build
+
+      - name: Setup the oldest supported Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Confirm that silo runs on it
+        run: |
+          test "$(bun --version)" = "$BUN_VERSION"
+          ./dist/cli.js version
 
       - name: Install kubectl
         uses: azure/setup-kubectl@v4
@@ -46,10 +61,6 @@ jobs:
           set -euo pipefail
           curl -fsSL https://raw.githubusercontent.com/tilt-dev/tilt/master/scripts/install.sh | bash
           tilt version
-
-      - name: Build distributed CLI
-        working-directory: .
-        run: bun run build
 
       - name: Native allocation rehearsal (disposable hosted runner)
         run: |

@@ -1,2 +1,15 @@
 [test]
 preload = ["./src/core/fixtures/test_account.ts"]
+
+[lint]
+# Also run the rules that need types, such as no-floating-promises.
+typeAware = true
+
+[lint.categories]
+correctness = "error"
+
+[lint.rules]
+eqeqeq = "error"
+no-unused-vars = "error"
+no-var = "error"
+prefer-const = "error"
