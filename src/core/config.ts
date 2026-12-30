@@ -112,16 +112,17 @@ const SiloConfigSchema = z
   })
   .strict();
 
-const ensureAppHost = (hosts: Record<string, string>): void => {
+const ensureAppHost = (hosts: Record<string, string>, resolvedPath: string): void => {
   if (!hosts.APP_HOST) {
-    throw new SiloError("hosts must include APP_HOST", "INVALID_CONFIG");
+    throw new SiloError(`${resolvedPath} is not valid: hosts must include APP_HOST`, "INVALID_CONFIG");
   }
 };
 
 export const parseConfig = (rawText: string, resolvedPath: string): ResolvedConfig => {
-  const rawParsed = Bun.TOML.parse(rawText) as unknown;
-  if (!rawParsed || typeof rawParsed !== "object") {
-    throw new SiloError("Config file did not parse to an object", "INVALID_CONFIG");
+  let rawParsed: unknown;
+  try { rawParsed = Bun.TOML.parse(rawText); }
+  catch (error) {
+    throw new SiloError(`${resolvedPath} is not valid TOML: ${error instanceof Error ? error.message : String(error)}`, "INVALID_CONFIG", { cause: error });
   }
 
   const checked = SiloConfigSchema.safeParse(rawParsed);
@@ -133,7 +134,7 @@ export const parseConfig = (rawText: string, resolvedPath: string): ResolvedConf
   const portOrder = Object.keys(ports);
 
   const hosts = parsed.hosts ? { ...parsed.hosts } : { ...DEFAULT_HOSTS };
-  ensureAppHost(hosts);
+  ensureAppHost(hosts, resolvedPath);
   const hostOrder = Object.keys(hosts);
 
   const urls = parsed.urls ? { ...parsed.urls } : { ...DEFAULT_URLS };

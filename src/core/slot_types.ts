@@ -36,7 +36,7 @@ const ProjectCapSchema = z.union([
   SlotCapSchema,
   z.object({ macos: SlotCapSchema.optional(), linux: SlotCapSchema.optional() }).strict()
     .refine(table => Object.keys(table).length > 0, "name at least one of macos, linux"),
-]);
+], `use a number from 1 to ${MAX_SLOT_CAP}, or a table that names macos, linux or both`);
 type ProjectCap = z.infer<typeof ProjectCapSchema>;
 
 export const projectCapOn = (cap: ProjectCap | undefined, os: HostOs | null): number | undefined =>
@@ -96,7 +96,7 @@ const SlotLaunchSchema = z.object({
 export type SlotLaunch = z.infer<typeof SlotLaunchSchema>;
 
 const SlotRunBaseSchema = z.object({
-  id: z.string().uuid(), root: z.string().min(1).max(4096),
+  id: z.guid(), root: z.string().min(1).max(4096),
   command: z.array(z.string()).min(1).max(1024),
   requests: z.array(SlotRequestSchema).min(1).max(MAX_RUN_SLOTS),
   waiter: RecordedProcessSchema, enqueuedAt: z.string(),
@@ -115,14 +115,14 @@ export type HeldSlotRun = Extract<SlotRun, { phase: "held" }>;
 
 /** Written once by the gated executor; `failedStep` names the on-acquire step that stopped the run. */
 export const SlotCompletionSchema = z.object({
-  runId: z.string().uuid(), leaderPid: z.number().int().min(2), groupId: z.number().int().min(2),
+  runId: z.guid(), leaderPid: z.number().int().min(2), groupId: z.number().int().min(2),
   started: z.boolean(), exitCode: z.number().int(), failedStep: z.number().int().min(0).nullable(), completedAt: z.string(),
 });
 export type SlotCompletion = z.infer<typeof SlotCompletionSchema>;
 
 /** What the gated executor of a run without slots receives once its group is verified. */
 export const RunExecutorGrantSchema = z.object({
-  runId: z.string().uuid(), leaderPid: z.number().int().min(2), groupId: z.number().int().min(2),
+  runId: z.guid(), leaderPid: z.number().int().min(2), groupId: z.number().int().min(2),
   command: z.array(z.string()).min(1).max(1024),
 });
 export type RunExecutorGrant = z.infer<typeof RunExecutorGrantSchema>;

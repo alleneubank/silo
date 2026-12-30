@@ -40,6 +40,11 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
+      - name: Confirm that silo runs on it
+        run: |
+          test "$(bun --version)" = "$BUN_VERSION"
+          ./dist/cli.js version
+
       - name: Install kubectl
         uses: azure/setup-kubectl@v4
         with:

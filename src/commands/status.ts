@@ -100,7 +100,7 @@ const currentProject = (config: string): CurrentProject | null => {
   const configPath = path.resolve(config);
   if (!existsSync(configPath)) return null;
   let slots: ResolvedConfig["slots"];
-  // Unreadable, unparseable (SyntaxError) or invalid config all become the slot section's problem.
+  // An unreadable or invalid config becomes the slot section's problem.
   try { slots = parseConfig(readFileSync(configPath, "utf8"), configPath).slots; }
   catch (error) {
     if (error instanceof SiloError) throw error;

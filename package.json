@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "bun --watch src/cli.ts",
     "typecheck": "bun check",
-    "verify": "bun check && bun lint --quiet src scripts example && knip && jscpd src/",
+    "verify": "bun check && bun lint --quiet src scripts example && bunx --bun knip && bunx --bun jscpd src/",
     "test": "bun test",
     "test:allocation": "bun scripts/allocation-rehearsal.ts",
     "test:drain": "sh scripts/drain-test.sh",
