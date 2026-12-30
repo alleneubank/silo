@@ -946,7 +946,7 @@ test('ci reports a program on a project port, and on the next start that it did 
     setup(build) {
       build.onLoad({ filter: /\/commands\/prepare\.ts$/ }, async (args) => {
         const source = await Bun.file(args.path).text()
-        const contents = source.replace('process.platform === "darwin"', 'true')
+        const contents = source.replace(/process\.platform === ['"]darwin['"]/, 'true')
         looksEverywhere = contents !== source
         return { contents, loader: 'ts' }
       })
