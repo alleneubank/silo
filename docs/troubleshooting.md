@@ -55,8 +55,8 @@ Host cutover checklist:
 
 ## BUSY / ALREADY_RUNNING
 
-`BUSY` means another operation owns this root. Wait for that operation; there
-is no timeout-based lock stealing. A repeated matching live `up` reports the
+`BUSY` means that another silo command is working on this project. Wait until it
+ends. The next command takes over from one that was killed. A repeated matching live `up` reports the
 existing instance and exits successfully. A changed name/profile/config or
 `--force` cannot take it over. Run `down` first, with `--delete-cluster` if there
 is a cluster; the next start applies the change. Parallel stacks need separate

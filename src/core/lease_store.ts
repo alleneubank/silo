@@ -279,8 +279,9 @@ const assertRootMissing = ({ id, root }: ProjectRow): void => {
   }
 };
 
-const operationAvailable = (row: ProjectRow, recover: boolean): boolean =>
-  row.operation_token === null || (recover && row.operation_pid !== null && processAbsent(row.operation_pid));
+/** A command that died leaves its operation behind; the next command takes it over. */
+const operationAvailable = (row: ProjectRow): boolean =>
+  row.operation_token === null || (row.operation_pid !== null && processAbsent(row.operation_pid));
 
 const takeOperation = (db: Database, projectId: string, token: string): void => {
   db.query("UPDATE projects SET operation_token = ?, operation_pid = ?, operation_started = ? WHERE id = ?")
@@ -313,7 +314,8 @@ const readAllocation = (db: Database, project: ProjectRow): AllocationRecord | n
   if (!storedByRelease14(project)) return { allocation: AllocationSchema.parse(snapshot), problem: row.problem };
   const launches = db.query<JsonRow, typeof key>("SELECT receipt FROM launches WHERE project_id = ? AND generation = ?").all(...key).map((launch): unknown => JSON.parse(launch.receipt));
   const liveResources = db.query("SELECT 1 FROM resources WHERE project_id = ? AND generation = ? AND deleted = 0 LIMIT 1").get(...key) !== null;
-  return { allocation: allocationOfRelease14(snapshot, { phase: row.phase, launches, liveResources }), problem: row.problem };
+  const abandoned = project.operation_token !== null && operationAvailable(project);
+  return { allocation: allocationOfRelease14(snapshot, { phase: row.phase, launches, liveResources, abandoned }), problem: row.problem };
 };
 
 /** A folder nobody may look at is not known to be gone. */
@@ -371,7 +373,6 @@ export type ProjectInspection = {
 type OperationOptions = {
   storePath?: string;
   legacyInputs?: Parameters<typeof findLegacyState>[1];
-  recover?: boolean;
   executorEntrypoint?: string;
 };
 
@@ -456,8 +457,8 @@ export class ProjectOperation {
           db.query("INSERT INTO projects (id, root, digest, physical_root) VALUES (?, ?, ?, ?)").run(randomUUID(), identity.canonical, identity.hash, pathIdentity(identity.hash));
           row = lookupProject(db, identity)!;
         }
-        if (!operationAvailable(row, options.recover === true)) {
-          throw new SiloError(`BUSY: project ${row.root} has operation ${row.operation_token} (pid ${row.operation_pid}). Use status; recover through down only after its owner is absent.`, "BUSY");
+        if (!operationAvailable(row)) {
+          throw new SiloError(`BUSY: another silo command (process ${row.operation_pid}) is working on ${row.root}. Wait until it ends, then retry.`, "BUSY");
         }
         row = adoptProject(db, row);
         takeOperation(db, row.id, token);
@@ -497,7 +498,7 @@ export class ProjectOperation {
         const row = db.query<ProjectRow, [string]>("SELECT * FROM projects WHERE id = ? AND retired = 0 AND generation > 0").get(projectId);
         if (!row) throw notFound();
         assertRootMissing(row);
-        if (!operationAvailable(row, true)) {
+        if (!operationAvailable(row)) {
           throw new SiloError(`BUSY: project ${row.id} at ${row.root} has an operation (pid ${row.operation_pid}). Wait for its owner to exit, then retry.`, "BUSY");
         }
         const adopted = adoptProject(db, row);
@@ -515,7 +516,7 @@ export class ProjectOperation {
     try {
       return withStoreBusy(storePath, () => db.transaction(() => {
         const idle = db.query<ProjectRow & { retired: number }, []>("SELECT * FROM projects WHERE retired = 1 OR generation = 0 ORDER BY root, id").all()
-          .filter(row => operationAvailable(row, true) && (row.retired === 1 || rootIsGone(row.root)));
+          .filter(row => operationAvailable(row) && (row.retired === 1 || rootIsGone(row.root)));
         for (const { id } of idle) discardProject(db, id);
         return idle.map(({ id, root }) => ({ projectId: id, root }));
       }).immediate());
@@ -534,10 +535,9 @@ export class ProjectOperation {
         const records = (table: "files" | "completions"): JsonRow[] => db.query<JsonRow, typeof params>(`SELECT receipt FROM ${table} WHERE project_id = ? AND generation = ?`).all(...params);
         const launches = readLaunches(db, project);
         const completions = records("completions").map(r => ExecutorCompletionSchema.parse(JSON.parse(r.receipt)));
-        const operationAbandoned = project.operation_pid !== null && processAbsent(project.operation_pid);
         return {
           schemaVersion: 1 as const, projectId: project.id, root: project.root, generation: project.generation,
-          phase: record ? lifecyclePhase({ lifecycle: record.allocation.lifecycle, operationAbandoned,
+          phase: record ? lifecyclePhase({ lifecycle: record.allocation.lifecycle,
             launches: launches.map(launch => launchState(launch, completions.find(c => c.launchId === launch.id) ?? null)) }) : "unallocated",
           problem: record?.problem ?? null,
           operation: project.operation_token ? { token: project.operation_token, pid: project.operation_pid, startedAt: project.operation_started } : null,
@@ -666,7 +666,7 @@ export class ProjectOperation {
   /** Works out the state afresh; it looks at the recorded processes, so ask once and keep the answer. */
   phase(): LifecyclePhase {
     return lifecyclePhase({
-      lifecycle: this.current()!.allocation.lifecycle, operationAbandoned: false,
+      lifecycle: this.current()!.allocation.lifecycle,
       launches: this.launches().map(launch => launchState(launch, this.executorCompletion(launch.id))),
     });
   }

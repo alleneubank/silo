@@ -33,11 +33,13 @@ export const launchOfRelease14 = (stored: unknown): Launch => {
   return { id, kind, command, phase: "ended", exitCode };
 };
 
-const lifecycleOfRelease14 = (at: string, phase: string, launches: unknown[], liveResources: boolean): Lifecycle => {
+const lifecycleOfRelease14 = (at: string, phase: string, launches: unknown[], liveResources: boolean, abandoned: boolean): Lifecycle => {
   const pending = liveResources || launches.some(launch => !LaunchRowSchema.parse(launch).reconciled);
   const none = { start: null, cleanup: null };
   // It could call for cleanup because of somebody else's objects. Without a command, this project made none.
   if (launches.length === 0 && !liveResources) return none;
+  // Its word does not show which command died, so that may have been a start or a cleanup.
+  if (abandoned) return { start: { at, ended: false }, cleanup: null };
   switch (phase) {
     case "running": case "retained": return { start: { at, ended: true }, cleanup: null };
     // Until Tilt ran, a start left the word it had found.
@@ -47,10 +49,10 @@ const lifecycleOfRelease14 = (at: string, phase: string, launches: unknown[], li
   }
 };
 
-export const allocationOfRelease14 = (snapshot: unknown, history: { phase: string; launches: unknown[]; liveResources: boolean }): Allocation => {
+export const allocationOfRelease14 = (snapshot: unknown, history: { phase: string; launches: unknown[]; liveResources: boolean; abandoned: boolean }): Allocation => {
   const allocation = AllocationSchema.omit({ lifecycle: true }).parse(snapshot);
   const at = allocation.state.tiltStartedAt ?? allocation.state.createdAt;
-  return { ...allocation, lifecycle: lifecycleOfRelease14(at, history.phase, history.launches, history.liveResources) };
+  return { ...allocation, lifecycle: lifecycleOfRelease14(at, history.phase, history.launches, history.liveResources, history.abandoned) };
 };
 
 const FileRowSchema = FileReceiptSchema.extend({

@@ -18,8 +18,8 @@ the operation mutex. A moved or copied folder is a new project with its own
 ports and names. Every operation and deferred callback is
 fenced by project ID, generation and operation token; stale owners cannot
 write the current generation. A project-wide mutex covers env, up, CI, down,
-hooks and backend mutations. A live owner returns `BUSY`; only proven process
-absence permits recovery.
+hooks and backend mutations. A live owner returns `BUSY`. Once its process is
+gone, the next command of any kind takes over.
 
 ## Generated files
 

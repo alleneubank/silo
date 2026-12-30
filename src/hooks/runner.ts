@@ -15,6 +15,7 @@ export const runHooks = async (owner: ProjectOperation, params: {
   for (const hook of hooks) {
     await runOwnedCommand(owner, ["/bin/sh", "-c", hook], {
       env,
+      capture: false,
       timeoutMs: HOOK_TIMEOUT_MS,
       kind: `hook-${phase}`,
     });

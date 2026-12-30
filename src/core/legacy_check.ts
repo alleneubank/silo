@@ -123,7 +123,8 @@ export const findLegacyState = async (projectRoot: string, inputs = defaultInput
     }
     return found;
   } catch (cause) {
-    throw new SiloError("Cannot inspect legacy state; allocation refused", "LEGACY_CHECK_UNAVAILABLE", { cause });
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    throw new SiloError(`Cannot check for records of silo 0.x, so silo stopped: ${reason}`, "LEGACY_CHECK_UNAVAILABLE", { cause });
   }
 };
 

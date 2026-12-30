@@ -273,6 +273,84 @@ test("an engine that changes during a cleanup keeps the record", async () => {
   expect(names()).toEqual([]);
 }, 60_000);
 
+test("env takes over from a command that was killed", async () => {
+  const { home, project, ok, storePath } = await world("killed-env");
+  const root = project("dev");
+  const code = `const { ProjectOperation } = await import(${JSON.stringify(path.join(import.meta.dir, "../core/lease_store.ts"))});
+    await ProjectOperation.open(${JSON.stringify(root)}, ${JSON.stringify({ storePath, legacyInputs: { accountHome: home, home } })}); process.kill(process.pid, "SIGKILL");`;
+  await Bun.spawn([process.execPath, "-e", code], { stdout: "ignore", stderr: "inherit" }).exited;
+  expect(ProjectOperation.inspect(root, storePath)!.operation).not.toBeNull();
+  expect((await ok(root, "env", "dev")).project).toMatchObject({ phase: "reserved", operation: null });
+}, 60_000);
+
+/** Leaves every project as a silo command does that is killed between two steps. */
+const leaveOperation = async (storePath: string): Promise<void> => {
+  const dead = Bun.spawn(["true"]);
+  await dead.exited;
+  const db = new Database(storePath);
+  try { db.query("UPDATE projects SET operation_token = 'killed', operation_pid = ?").run(dead.pid); } finally { db.close(); }
+};
+
+test("a killed env leaves the stack of the last run as it was", async () => {
+  const { project, ok, storePath } = await world("killed-env-retained");
+  const root = project("dev");
+  expect((await ok(root, "ci", "dev")).project.phase).toBe("retained");
+  await leaveOperation(storePath);
+  expect(await ok(root, "status")).toMatchObject({ project: { phase: "retained" }, operationOwnerAbsent: true, cleanupRequired: false });
+  expect((await ok(root, "env")).project).toMatchObject({ phase: "retained", operation: null });
+  await ok(root, "down", "--clean");
+}, 60_000);
+
+test("a command of silo 1.4 that was killed after an earlier run asks for down before a start", async () => {
+  const { project, ok, silo, storePath } = await world("killed-1-4");
+  const root = project("dev");
+  await ok(root, "ci", "dev");
+  storeAsRelease14(storePath);
+  await leaveOperation(storePath);
+  await ok(root, "env");
+  expect((await silo(root, "ci")).result.code).toBe("CLEANUP_REQUIRED");
+  await ok(root, "down", "--clean");
+}, 60_000);
+
+test("up does not take the Tilt of an unfinished start for a running stack", async () => {
+  const { project, ok, silo, busy, storePath } = await world("unfinished-up");
+  const root = project("dev");
+  unlinkSync(path.join(root, "quick-ci"));
+  const proc = await busy(root, "up", "dev");
+  const deadline = Date.now() + 15_000;
+  while (ProjectOperation.inspect(root, storePath)!.operation) { assert(Date.now() < deadline); await Bun.sleep(20); }
+  expect((await ok(root, "up")).changed).toBe(false);
+  const db = new Database(storePath);
+  try { db.query("UPDATE allocations SET snapshot = json_set(snapshot, '$.lifecycle.start.ended', json('false'))").run(); } finally { db.close(); }
+  expect(await silo(root, "up")).toMatchObject({ exitCode: 1, result: { code: "ALREADY_RUNNING" } });
+  await ok(root, "down", "--clean");
+  await proc.exited;
+}, 60_000);
+
+test("the output of hooks appears while they run, beside one JSON result", async () => {
+  const { project, ok, silo, command, env } = await world("hook-output");
+  const root = project("dev");
+  const config = path.join(root, "silo.toml"), plain = readFileSync(config, "utf8");
+  writeFileSync(config, `${plain}\n[hooks]\npre-up = ["echo first; while [ ! -e go ]; do sleep 0.05; done", "echo second >&2"]\npost-up = ["echo third"]\n`);
+  const proc = Bun.spawn([...command, "ci", "dev", "--json"], { cwd: root, env, stdout: "pipe", stderr: "pipe", timeout: 15_000 });
+  const output = new Response(proc.stdout).text();
+  let seen = "";
+  for await (const chunk of proc.stderr) {
+    seen += Buffer.from(chunk).toString();
+    if (seen.includes("first")) writeFileSync(path.join(root, "go"), "");
+  }
+  expect(await proc.exited, seen).toBe(0);
+  expect(JSON.parse(await output).project.phase).toBe("retained");
+  expect(seen).toMatch(/first[^]*second[^]*third/);
+  await ok(root, "down", "--clean");
+
+  writeFileSync(config, `${plain}\n[hooks]\npre-up = ["echo the reason >&2; exit 3"]\n`);
+  const failed = await silo(root, "ci", "dev");
+  expect(failed.result.message).toContain("the reason");
+  expect(failed.stderr).toContain("the reason");
+  await ok(root, "down", "--clean");
+}, 60_000);
+
 test("a start after a crash of a running project asks for down first", async () => {
   const { project, ok, silo, busy, storePath } = await world("crashed-up");
   const root = project("dev");

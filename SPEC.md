@@ -88,7 +88,8 @@ silo 1.4 cases, and `src/commands/ci.test.ts`, silo 1.4 cases.
 
 A project-wide operation token fences every env/up/ci/down operation, hooks,
 backend commands and deferred callbacks. Live or uncertain operation owners
-return `BUSY`; only process absence (`ESRCH`) permits recovery. Every mutation
+return `BUSY`; only process absence (`ESRCH`) lets the next command, of any
+kind, take over. Every mutation
 requires project ID, generation and operation token. No TTL or force takeover
 exists. Separate roots/names are required for parallel stacks.
 
@@ -203,7 +204,7 @@ The first row that applies decides:
 | Fact | `phase` |
 | --- | --- |
 | A launch's process lives | `running` |
-| A launch ended without a recorded result, or nobody can tell; or the process of the last operation is gone | `cleanup-required` |
+| A launch ended without a recorded result, or nobody can tell | `cleanup-required` |
 | The last start or cleanup did not end | `cleanup-required` |
 | Something was started, and no cleanup removed all of it | `retained` |
 | The last cleanup removed everything | `stopped` |
@@ -477,8 +478,8 @@ matching durable completion), `terminated` (ended without a known result), and
 Completion provenance matches project, generation, launch, leader and group.
 Status refuses a mismatched fact with `COMPLETION_PROVENANCE_MISMATCH`.
 `groupsAbsent` is a fresh observation. `operationOwnerAbsent` requires ESRCH for
-the recorded operation PID. `cleanupRequired` is true for the phase
-`cleanup-required` and for an absent operation owner. No observation changes
+the recorded operation PID; the next command takes over, so it does not ask for
+cleanup. `cleanupRequired` is true for the phase `cleanup-required`. No observation changes
 rows, claims or files. Checks: `src/commands/status.test.ts` and
 `src/commands/ci.test.ts`. At the 1024-launch limit, launches that ended are
 compacted with their completion facts.
