@@ -1,5 +1,33 @@
 # @0xbigboss/silo
 
+## 2.0.0
+
+### Major Changes
+
+- 6ba9191: The same folder and the same `silo.toml` now give the same setup, whatever shell starts it.
+
+  - **Breaking:** `env`, `up`, `ci` and `down` ignore `SILO_PROFILE`, `TILT_PORT`, `COMPOSE_*` and `K3D_*` from the shell, and a warning names them. Choose a profile with `--profile`, name `TILT_PORT` in `[ports]`, and set Compose and k3d variables in the Tiltfile. Other variables pass through, and `silo run` passes all of them.
+  - **Breaking:** a changed name, profile or `silo.toml` applies without `--force` once the project is stopped, and ports whose setting did not change keep their numbers. An edit of comments or order changes nothing. The codes `CONFIG_CHANGED` and `PROFILE_SWITCH` are gone. `--force` chooses all ports again and drops the stored profile.
+  - A folder without a given name gets the same name each time. After `down --clean` and a new start it finds the data in its named volumes, unless another project took the name meanwhile. An existing project keeps its name until `down --clean`.
+  - A `.env` file in the project's folder reaches Tilt only when silo starts in that folder.
+
+### Minor Changes
+
+- d18dfc5: `silo down` now removes what Docker shows as the project's own, by label, instead of a recorded list. After a crash or a failure, run the same command again and it finishes.
+
+  - `silo prune` and `silo release <id>` now also stop and remove the containers, networks and k3d cluster of a project whose folder is gone. Before, they only removed unused records. Connect external disks before `silo prune`.
+  - These no longer hold back `silo down --clean`: a foreign program on a port (now a warning), leftover anonymous volumes, `volumes_from`, and named volumes. Named volumes are never removed, and the next start under the same name finds them.
+  - `--without-docker` with `down --clean` and `release` drops a project whose Docker engine no longer exists.
+  - `up` and `ci` refuse a name that a foreign Compose project already uses.
+  - In `status --json`, `resources` and `sinks` are always empty, and a launch's `phase` is `planned`, `running` or `ended`.
+  - To go back to silo 1.4, run `silo down --delete-cluster --clean` with this version first.
+
+- d18dfc5: A project is now its folder's path, and its generated files are disposable. A deleted or edited `.localnet.env`, `.silo.lock` or kubeconfig is written again with the same ports and name, a changed disk number no longer matters, and a copied folder gets ports of its own. An interrupted CI export no longer blocks cleanup. The first command that changes a project of silo 1.4 converts it, and 1.4 then refuses that project: run `silo down --delete-cluster --clean` before going back.
+
+### Patch Changes
+
+- d18dfc5: On macOS, `env --force` and `down --clean` no longer fail now and then with `SOCKET_OBSERVATION_FAILED: malformed file record` while another program holds a socket through a fileport.
+
 ## 1.4.6
 
 ### Patch Changes
