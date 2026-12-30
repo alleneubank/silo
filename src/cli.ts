@@ -381,6 +381,7 @@ const writeJsonResult = (emission: JsonEmission): Promise<void> | void => {
     writeFileSync(1, payload);
     return;
   }
+  operationInterrupts?.answer();
   const written = new Promise<void>((resolve, reject) => {
     process.stdout.write(payload, error => error ? reject(error) : resolve());
   });
@@ -477,15 +478,15 @@ const main = async (): Promise<void> => {
     return;
   }
 
-  if (values["without-docker"] && command !== "down" && command !== "release") {
-    throw new SiloError("--without-docker works only with down --clean and release.", "INVALID_ARGUMENT");
-  }
-
   if (command === "ci") settleInterrupts = endWithAnswer(LIFECYCLE_INTERRUPTS, handleCiInterrupts());
   if (command === "up" || command === "down" || command === "run") {
     const signals = command === "run" ? RUN_INTERRUPTS : LIFECYCLE_INTERRUPTS;
     const interrupts = operationInterrupts = new OperationInterrupts(command, signals);
     settleInterrupts = endWithAnswer(signals, () => interrupts.close());
+  }
+
+  if (values["without-docker"] && command !== "down" && command !== "release") {
+    throw new SiloError("--without-docker works only with down --clean and release.", "INVALID_ARGUMENT");
   }
 
   const execute = async () => {

@@ -33,6 +33,7 @@ export class OperationInterrupts {
   readonly signal = this.controller.signal;
   private target: InterruptionTarget | undefined;
   private recordFailure: unknown;
+  private answered = false;
   private readonly handlers: ReadonlyMap<InterruptSignal, () => void>;
 
   constructor(private readonly command: string, signals: readonly InterruptSignal[]) {
@@ -74,10 +75,13 @@ export class OperationInterrupts {
   }
 
   private interrupt(signal: InterruptSignal): void {
-    if (this.signal.aborted) return;
+    if (this.answered || this.signal.aborted) return;
     this.controller.abort(interruption(this.command, signal));
     this.recordInterruption();
   }
+
+  /** From here on a signal changes neither the answer being written nor the stored project. */
+  answer(): void { this.answered = true; }
 
   close(): void {
     for (const [signal, handler] of this.handlers) process.off(signal, handler);
