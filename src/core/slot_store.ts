@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { SiloError } from "../utils/errors";
 import { queuedDefaults, resolveSlotCap, type SlotCap } from "./host_caps";
 import { hasSlotTables, openDatabase, openStoreIfCreated, withStoreBusy } from "./lease_store";

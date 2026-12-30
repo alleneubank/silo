@@ -223,13 +223,12 @@ export const openDatabase = (storePath: string, readonly: boolean, create = !rea
     // refuses on a read-only connection. query_only still refuses its writes.
     const db = new Database(storePath, { readwrite: true, create, strict: true });
     connection = db;
-    db.exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA query_only = ${readonly ? "ON" : "OFF"};`);
+    db.exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA synchronous = FULL; PRAGMA query_only = ${readonly ? "ON" : "OFF"};`);
     // One transaction, so that a store another process is creating reads as absent or complete.
     const initialVersion = db.transaction(() => databaseVersion(db, create))();
     if (!readonly) {
       const mode = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode;
       if (mode?.toLowerCase() !== "delete") db.exec("PRAGMA journal_mode = DELETE;");
-      db.exec("PRAGMA synchronous = FULL;");
       if (initialVersion === 0 || (withSlots && initialVersion !== FORMAT_WITH_SLOTS)) {
         db.transaction(() => {
           const version = databaseVersion(db, create);
