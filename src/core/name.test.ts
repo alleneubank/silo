@@ -5,7 +5,7 @@ import {
   K3D_CLUSTER_NAME_MAX_LENGTH,
   K3D_CLUSTER_NAME_SUFFIX_LENGTH,
 } from "./constants";
-import { sanitizeName, shortenK3dClusterName } from "./name";
+import { generateName, sanitizeName, shortenK3dClusterName } from "./name";
 
 describe("sanitizeName", () => {
   test("normalizes case and replaces invalid characters", () => {
@@ -14,6 +14,26 @@ describe("sanitizeName", () => {
 
   test("returns fallback for empty input", () => {
     expect(sanitizeName("---")).toBe("instance");
+  });
+});
+
+describe("generateName", () => {
+  test("depends on the whole path of the folder and on the attempt", () => {
+    const name = generateName("/work/one/App", 0);
+    expect(name).toMatch(/^app-[a-z0-9]{4}$/);
+    expect(generateName("/work/one/App", 0)).toBe(name);
+    expect(generateName("/work/two/App", 0)).not.toBe(name);
+    expect(generateName("/work/one/App", 1)).not.toBe(name);
+  });
+
+  test("a long folder name keeps the derived characters", () => {
+    const folder = "a".repeat(80);
+    const names = [generateName(`/one/${folder}`, 0), generateName(`/two/${folder}`, 0)];
+    expect(new Set(names).size).toBe(2);
+    for (const name of names) {
+      expect(name).toMatch(/^a{58}-[a-z0-9]{4}$/);
+      expect(sanitizeName(name)).toBe(name);
+    }
   });
 });
 

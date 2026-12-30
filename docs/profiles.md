@@ -60,20 +60,23 @@ Result:
 When determining which profile to use:
 
 1. `--profile` flag (highest priority)
-2. `SILO_PROFILE` env var
-3. Stored allocation profile (from a previous run)
-4. No profile (use base config)
+2. The profile the project used last
+3. No profile (use base config)
+
+`SILO_PROFILE` in the shell does not choose a profile. silo sets it for hooks and
+Tilt when a profile is used.
 
 ## Switching Profiles
 
-Switching profiles needs `--force` and a project that is `reserved` or
-`stopped`. Run `down` first, with `--delete-cluster` if there is a cluster:
+A project can switch when it is `reserved` or `stopped`. Run `down` first, with
+`--delete-cluster` if there is a cluster:
 
 ```bash
 silo up --profile testnet
-silo up --profile devnet   # Error: requires --force
 silo down --delete-cluster
-silo up --profile devnet --force
+silo up --profile devnet
+silo down --delete-cluster
+silo up --force            # Back to the base config, with new ports
 ```
 
 ## Notes

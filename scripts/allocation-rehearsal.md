@@ -18,7 +18,7 @@ bun run build:trial
 bun run test:allocation --root ../silo-rehearsal --silo .trial/cli.js --account .trial/account --suite cluster
 ```
 
-`release14` and `together` also need `--old`, a silo 1.4 built with the same
+`release14`, `together` and `isolation` also need `--old`, a silo 1.4 built with the same
 account. `legacy` needs `--legacy09` and `--legacy05`. With `--suite all`, all
 three are needed.
 
@@ -50,8 +50,9 @@ all parts this way on Linux, with the published old versions and their digests.
 | `engine` | Without its Docker engine a project shows its status, refuses cleanup and can be dropped |
 | `release14` | silo 1.4 works beside this version. A running project of 1.4 is stopped, started again and cleaned, also after a crash and with a changed disk number |
 | `together` | Eight projects of two versions start and clean up at once, beside `silo run` slots |
+| `isolation` | Another project's variables in the shell steer nothing. A generated name and its volume come back after a clean. An edit of text changes nothing; a changed setting applies once the containers and the cluster are gone. A project of 1.4 keeps its name and ports |
 
-In `cluster`, `crash`, `interrupted`, `gone` and `release14`, somebody else's
+In `cluster`, `crash`, `interrupted`, `gone`, `release14` and `isolation`, somebody else's
 container, network and named volume with a similar name must not change.
 
 `engine` changes the engine in the store, because it cannot switch off the real

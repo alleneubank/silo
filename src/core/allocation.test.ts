@@ -21,8 +21,10 @@ describe("replacing the current generation", () => {
     expect(refusal?.message).toBe("ALREADY_RUNNING: --force works only after silo down has removed everything, with --delete-cluster if there is a cluster. Parallel stacks need separate folders and names.");
   });
 
-  test("a stopped generation needs --force to change", () => {
-    expect(replacementRefusal({ name: "guest3", phase: "stopped" }, false)?.code).toBe("CONFIG_CHANGED");
-    expect(replacementRefusal({ name: "guest3", phase: "stopped" }, true)).toBeNull();
+  test("a generation that owns nothing may be replaced", () => {
+    for (const phase of ["reserved", "stopped"] as const) {
+      expect(replacementRefusal({ name: "guest3", phase }, false)).toBeNull();
+      expect(replacementRefusal({ name: "guest3", phase }, true)).toBeNull();
+    }
   });
 });

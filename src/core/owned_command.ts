@@ -16,10 +16,11 @@ export const drainWindowMs = (graceMs: number): number => graceMs + 5000;
 const JOURNAL_POLL_MS_MIN = 50;
 const JOURNAL_POLL_MS_MAX = 1000;
 
+// Bun reads a .env file in the folder it starts in, which would bring back variables that silo removed.
 const executorCommand = (entrypoint: string): string[] =>
   "isStandaloneExecutable" in Bun && Bun.isStandaloneExecutable === true
     ? [process.execPath, "__silo_execute"]
-    : [process.execPath, entrypoint, "__silo_execute"];
+    : [process.execPath, "--no-env-file", entrypoint, "__silo_execute"];
 
 /** A supervisor is this account's process and leads its own group. */
 const supervisorIdentity = async (pid: number, timeoutMs = LAUNCH_START_TIMEOUT_MS): Promise<string | null> => {

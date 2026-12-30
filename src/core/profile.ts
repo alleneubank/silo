@@ -1,20 +1,11 @@
 import type {
   K3dConfig,
   LifecycleHooks,
-  Lockfile,
-  ProfileConfig,
   RegistryConfig,
   ResolvedConfig,
 } from "./types";
 import { SiloError } from "../utils/errors";
 import { logger } from "../utils/logger";
-
-type ProfileSource = "flag" | "env" | "lockfile" | "none";
-
-interface ProfileResolution {
-  name: string | undefined;
-  source: ProfileSource;
-}
 
 const HOOK_KEYS = ["pre-up", "post-up"] as const;
 
@@ -26,90 +17,28 @@ const normalizeProfileName = (value?: string): string | undefined => {
   return trimmed.length > 0 ? trimmed : undefined;
 };
 
-/** The profile the caller asked for explicitly: `--profile` first, then env. */
-const resolveExplicitProfile = (
-  profileFlag: string | undefined
-): string | undefined =>
-  normalizeProfileName(profileFlag) ?? normalizeProfileName(process.env.SILO_PROFILE);
-
-const resolveProfileName = (params: {
-  profileFlag: string | undefined;
-  envProfile: string | undefined;
-  lockfileProfile: string | undefined;
-  profiles: Record<string, ProfileConfig> | undefined;
-}): ProfileResolution => {
-  const flagProfile = normalizeProfileName(params.profileFlag);
-  const envProfile = normalizeProfileName(params.envProfile);
-  const lockfileProfile = normalizeProfileName(params.lockfileProfile);
-
-  const name = flagProfile ?? envProfile ?? lockfileProfile;
-  const source: ProfileSource = flagProfile
-    ? "flag"
-    : envProfile
-    ? "env"
-    : lockfileProfile
-    ? "lockfile"
-    : "none";
-
-  if (!name) {
-    return { name: undefined, source };
-  }
-
-  const profiles = params.profiles;
-  if (!profiles || Object.keys(profiles).length === 0) {
-    throw new SiloError("No profiles defined in config", "PROFILE_MISSING");
-  }
-  if (!profiles[name]) {
-    throw new SiloError(`Unknown profile: ${name}`, "PROFILE_NOT_FOUND");
-  }
-
-  return { name, source };
-};
-
+/** The requested profile, else the one the project used last, else the base config. */
 export const resolveAndApplyProfile = (params: {
   baseConfig: ResolvedConfig;
-  profileFlag: string | undefined;
-  lockfile: Lockfile | null;
-  force: boolean;
+  requested: string | undefined;
+  stored: string | undefined;
 }): { config: ResolvedConfig; profileName: string | undefined } => {
-  const { baseConfig, profileFlag, lockfile, force } = params;
+  const { baseConfig, stored } = params;
+  const requested = normalizeProfileName(params.requested);
+  const profileName = requested ?? stored;
+  if (profileName === undefined) return { config: baseConfig, profileName };
 
-  const explicitProfile = resolveExplicitProfile(profileFlag);
-  const lockfileProfileForResolution =
-    force && !explicitProfile ? undefined : lockfile?.instance?.profile;
-
-  const { name: profileName, source: profileSource } = resolveProfileName({
-    profileFlag,
-    envProfile: process.env.SILO_PROFILE,
-    lockfileProfile: lockfileProfileForResolution,
-    profiles: baseConfig.profiles,
-  });
-
-  const currentProfile = lockfile?.instance?.profile;
-  if (lockfile && currentProfile !== profileName) {
-    if (!force) {
-      const requested = profileName ?? "base";
-      const current = currentProfile ?? "base";
-      throw new SiloError(
-        `Profile change requires --force (current: ${current}, requested: ${requested})`,
-        "PROFILE_SWITCH"
-      );
-    }
-    if (currentProfile && !profileName) {
-      logger.info("Cleared profile, using base config");
-    }
+  if (!baseConfig.profiles?.[profileName]) {
+    const wayOut = requested === undefined
+      ? ". The project used it last. Choose another one with --profile, or go back to the base config with --force."
+      : "";
+    const defined = Object.keys(baseConfig.profiles ?? {}).length > 0;
+    throw defined
+      ? new SiloError(`Unknown profile: ${profileName}${wayOut}`, "PROFILE_NOT_FOUND")
+      : new SiloError(`No profiles defined in config, so there is no profile ${profileName}${wayOut}`, "PROFILE_MISSING");
   }
-
-  if (profileSource === "lockfile" && profileName) {
-    logger.info(`Reusing profile '${profileName}' from lockfile`);
-  }
-
-  const config = profileName ? applyProfile(baseConfig, profileName) : baseConfig;
-  if (profileName) {
-    logger.info(`Profile: ${profileName}`);
-  }
-
-  return { config, profileName };
+  logger.info(`Profile: ${profileName}${requested === undefined ? " (used last)" : ""}`);
+  return { config: applyProfile(baseConfig, profileName), profileName };
 };
 
 const mergeRecordWithOrder = <T>(

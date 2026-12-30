@@ -24,6 +24,7 @@ export const installStandIns = (bin: string): void => {
   install("tilt", [
     engine,
     `if test -f planned-container; then ${JSON.stringify(process.execPath)} ${script("tilt_container.ts")}; fi`,
+    "if test -f record-env; then env > tilt-env; fi",
     "printf ready > ready",
     "if test -f quick-ci; then exit 0; fi",
     "if test -f failing-ci; then exit 1; fi",

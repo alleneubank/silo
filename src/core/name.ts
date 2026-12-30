@@ -6,33 +6,37 @@ import {
   K3D_CLUSTER_NAME_SUFFIX_LENGTH,
 } from "./constants";
 
+const MAX_NAME_LENGTH = 63;
+
 const sanitize = (input: string): string => {
   const lowered = input.toLowerCase();
   const replaced = lowered.replace(/[^a-z0-9-]+/g, "-").replace(/-+/g, "-");
   const trimmed = replaced.replace(/^-+|-+$/g, "");
-  const limited = trimmed.slice(0, 63).replace(/-+$/g, "");
+  const limited = trimmed.slice(0, MAX_NAME_LENGTH).replace(/-+$/g, "");
   return limited.length > 0 ? limited : "instance";
 };
 
-const randomString = (length: number): string => {
-  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
-  const bytes = new Uint8Array(length);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes)
-    .map((byte) => alphabet[byte % alphabet.length])
-    .join("");
-};
-
-export const sanitizeName = (input: string): string => sanitize(input);
-
-export const generateName = (projectRoot: string): string => {
-  const dir = path.basename(projectRoot);
-  const suffix = randomString(4);
-  return sanitize(`${dir}-${suffix}`);
-};
+const NAME_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
+const NAME_SUFFIX_LENGTH = 4;
 
 const hashName = (input: string): string =>
   createHash("sha256").update(input).digest("hex");
+
+const derivedCharacters = (input: string): string =>
+  Array.from(createHash("sha256").update(input).digest().subarray(0, NAME_SUFFIX_LENGTH))
+    .map((byte) => NAME_ALPHABET[byte % NAME_ALPHABET.length])
+    .join("");
+
+export const sanitizeName = (input: string): string => sanitize(input);
+
+/** The same folder always gets the same name; a later attempt is for a name that is taken. */
+export const generateName = (projectRoot: string, attempt: number): string => {
+  const suffix = derivedCharacters(`${projectRoot}\0${attempt}`);
+  const folder = sanitize(path.basename(projectRoot))
+    .slice(0, MAX_NAME_LENGTH - 1 - NAME_SUFFIX_LENGTH)
+    .replace(/-+$/g, "");
+  return `${folder}-${suffix}`;
+};
 
 const pickSuffix = (name: string): string => {
   const parts = name.split("-").filter(Boolean);

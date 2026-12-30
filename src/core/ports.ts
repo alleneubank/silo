@@ -78,12 +78,11 @@ export const checkPortFree: PortCheckFn = async (port: number): Promise<boolean>
   } }, PORT_CHECK_TIMEOUT_MS, "port check " + port, operationSignal());
 };
 
-export type PortAllocationSource = "lockfile" | "default" | "fallback";
+export type PortAllocationSource = "kept" | "default" | "fallback";
 
 export type PortAllocationEvent = {
   key: string;
   requestedDefault: PortConfigValue;
-  requestedLock?: number;
   assigned: number;
   source: PortAllocationSource;
 };
@@ -125,84 +124,58 @@ const findFallbackPort = async (params: {
   throw new SiloError("No free ports available outside the ephemeral range", "PORTS_EXHAUSTED");
 };
 
+/**
+ * Settles the numbers a project keeps first, so that no other entry can take
+ * one of them. The rest follow in order: the declared default, then a fallback.
+ */
 export const allocatePorts = async (params: {
   ports: Record<string, PortConfigValue>;
   order: string[];
-  lockfilePorts: Record<string, number> | undefined;
-  force: boolean;
+  kept: Record<string, number>;
   space: PortSpace;
   // Candidate selection only: the lease transaction decides final ownership.
   excludedPorts?: Set<number>;
   onEvent?: (event: PortAllocationEvent) => void;
   isPortFree?: PortCheckFn;
 }): Promise<Record<string, number>> => {
-  const { ports, order, lockfilePorts, force, space, excludedPorts, onEvent, isPortFree } = params;
-  const portFree = isPortFree ?? checkPortFree;
-  const excluded = excludedPorts ?? new Set<number>();
-  const allocated: Record<string, number> = {};
+  const { ports, order, kept, space, onEvent } = params;
+  const isPortFree = params.isPortFree ?? checkPortFree;
+  const excluded = params.excludedPorts ?? new Set<number>();
+  const assigned = new Map<string, { port: number; source: PortAllocationSource }>();
   const used = new Set<number>();
-  let nextFallback = 0;
+  const assign = (key: string, port: number, source: PortAllocationSource): void => {
+    assigned.set(key, { port, source });
+    used.add(port);
+  };
+  // A port inside the ephemeral range is never handed out: the kernel can take it after the probe passes.
+  const usable = async (port: number): Promise<boolean> =>
+    isPortInRange(port) && !used.has(port) && !excluded.has(port) && !insideRange(port, space.ephemeral) && await isPortFree(port);
 
   for (const key of order) {
-    const defaultPort = ports[key];
-    if (defaultPort === undefined) {
-      throw new SiloError(`Invalid port for ${key}: ${defaultPort}`, "INVALID_PORT");
-    }
-    if (defaultPort !== "random" && !isPortInRange(defaultPort)) {
-      throw new SiloError(`Invalid port for ${key}: ${defaultPort}`, "INVALID_PORT");
-    }
-
-    const candidates: Array<{ port: number; source: PortAllocationSource }> = [];
-    const lockPort = !force ? lockfilePorts?.[key] : undefined;
-    if (lockPort && isPortInRange(lockPort)) {
-      candidates.push({ port: lockPort, source: "lockfile" });
-    }
-    if (defaultPort !== "random") {
-      candidates.push({ port: defaultPort, source: "default" });
-    }
-
-    let assigned: number | undefined;
-    let source: PortAllocationSource = "default";
-    for (const candidate of candidates) {
-      // A declared port inside the ephemeral range is never handed out: the
-      // kernel can take it after the probe passes.
-      if (used.has(candidate.port) || excluded.has(candidate.port) || insideRange(candidate.port, space.ephemeral)) {
-        continue;
-      }
-      if (await portFree(candidate.port)) {
-        assigned = candidate.port;
-        source = candidate.source;
-        break;
-      }
-    }
-
-    if (!assigned) {
-      const found = await findFallbackPort({
-        space,
-        used,
-        excluded,
-        startAt: nextFallback,
-        isPortFree: portFree,
-      });
-      assigned = found.port;
-      nextFallback = (found.index + 1) % space.fallback.length;
-      source = "fallback";
-    }
-
-    allocated[key] = assigned;
-    used.add(assigned);
-    if (onEvent) {
-      const event: PortAllocationEvent = {
-        key,
-        requestedDefault: defaultPort,
-        assigned,
-        source,
-        ...(lockPort && isPortInRange(lockPort) ? { requestedLock: lockPort } : {}),
-      };
-      onEvent(event);
-    }
+    const port = kept[key];
+    if (port !== undefined && await usable(port)) assign(key, port, "kept");
   }
 
+  let nextFallback = 0;
+  const allocated: Record<string, number> = {};
+  for (const key of order) {
+    const requestedDefault = ports[key];
+    if (requestedDefault === undefined || (requestedDefault !== "random" && !isPortInRange(requestedDefault))) {
+      throw new SiloError(`Invalid port for ${key}: ${requestedDefault}`, "INVALID_PORT");
+    }
+    if (!assigned.has(key)) {
+      if (requestedDefault !== "random" && await usable(requestedDefault)) {
+        assign(key, requestedDefault, "default");
+      } else {
+        const found = await findFallbackPort({ space, used, excluded, startAt: nextFallback, isPortFree });
+        nextFallback = (found.index + 1) % space.fallback.length;
+        assign(key, found.port, "fallback");
+      }
+    }
+    const { port, source } = assigned.get(key)!;
+    allocated[key] = port;
+    onEvent?.({ key, requestedDefault, assigned: port, source });
+  }
   return allocated;
 };
 

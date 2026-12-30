@@ -49,7 +49,9 @@ takes a port inside the kernel's live ephemeral range, read at allocation
 (`net.inet.ip.portrange.first..last` on macOS, `net.ipv4.ip_local_port_range`
 on Linux; unreadable refuses). Existing generations keep their published ports. Native TCP/UDP probes across IPv4/IPv6 are hints.
 Only the transaction grants ownership. A losing port contender retries;
-explicit name/path conflicts refuse. Generated names have a bounded retry.
+explicit name/path conflicts refuse. A generated name is the folder's name,
+cut to 58 characters, and four characters derived from the folder's canonical path and the attempt; a
+name that is taken moves to the next attempt, at most 32 times.
 Published generation ports never drift to match a backend's accidental bind.
 Silo never kills a non-silo listener or treats its response as readiness.
 
@@ -170,8 +172,27 @@ afterward.
 
 `env` reserves and exports without starting tools. `up` supervises foreground
 Tilt; a matching live `up` is idempotent. `ci` uses the same allocation and
-launch paths with `CI=true` and supervised Tilt CI. `--force` changes a project
-that is `reserved` or `stopped`; it refuses every other state.
+launch paths with `CI=true` and supervised Tilt CI. All three apply a changed name, profile or
+config to a project that is `reserved` or `stopped`, and refuse it in every
+other state. `--force` also chooses all ports again and drops the stored profile.
+
+REQ-ENV-001: `env`, `up`, `ci` and `down` remove `COMPOSE_*`, `K3D_*`,
+`SILO_PROFILE` and `TILT_PORT` from silo's own environment before anything else, and the gated
+executor of the npm package loads no `.env` file, so no hook, Tilt or k3d process can inherit them; silo then sets the project's own values.
+A record that cannot be read does not stop the command here. One warning on stderr names those whose value the project's record did not
+produce, never a value. Everything else passes through. `KUBECONFIG` passes when
+the project has no k3d cluster. `DOCKER_HOST` and `DOCKER_CONTEXT` choose the
+engine for a first start. `silo run` passes its caller's environment on.
+Check: `src/commands/isolation.test.ts`.
+
+REQ-CONFIG-001: whether a request changes the project is decided by what the
+config means: the parsed settings after the profile, the name, the profile and
+the folder of the default kubeconfig. Text, key order, other profiles and
+`[slots]` do not count. The stored `fingerprint` belongs to the store's format
+and decides nothing. A change settles the ports whose setting stayed the same
+first, with their old numbers while these are free; the others choose after them. A changed path of a
+generated file needs `down --clean` first.
+Check: `src/commands/isolation.test.ts`, `src/core/ports.test.ts`.
 
 REQ-STATE-001: the project's state is not stored. It follows from recorded facts
 (the last start and cleanup, and whether each ended), the recorded launches and
@@ -562,7 +583,7 @@ REQ-DOC-001: every listed documentation topic embeds its Markdown source as
 text in JavaScript and standalone builds, without runtime source-tree paths.
 Check: `src/commands/doc.test.ts`, public distribution topic tests.
 
-Config remains TOML version 1. Profiles select flag > `SILO_PROFILE` > stored
+Config remains TOML version 1. Profiles select flag > stored
 profile > base, merge maps and replace arrays unless explicitly appended.
 Interpolation phases remain identity, hosts, ports, URLs, k3d args. The
 reference in `docs/silo-toml.md` defines fields. `docs/commands.md` defines
