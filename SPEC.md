@@ -177,9 +177,9 @@ config to a project that is `reserved` or `stopped`, and refuse it in every
 other state. `--force` also chooses all ports again and drops the stored profile.
 
 REQ-ENV-001: `env`, `up`, `ci` and `down` remove `COMPOSE_*`, `K3D_*`,
-`SILO_PROFILE` and `TILT_PORT` from silo's own environment before they read the
-config, so no hook, Tilt or k3d process can inherit them; silo then sets the project's own values.
-One warning on stderr names those whose value the project's record did not
+`SILO_PROFILE` and `TILT_PORT` from silo's own environment before anything else, and gated
+executors load no `.env` file, so no hook, Tilt or k3d process can inherit them; silo then sets the project's own values.
+A record that cannot be read does not stop the command here. One warning on stderr names those whose value the project's record did not
 produce, never a value. Everything else passes through. `KUBECONFIG` passes when
 the project has no k3d cluster. `DOCKER_HOST` and `DOCKER_CONTEXT` choose the
 engine for a first start. `silo run` passes its caller's environment on.

@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Database } from "bun:sqlite";
 import { storeAsRelease14 } from "../core/fixtures/release_1_4";
+import { ProjectOperation } from "../core/lease_store";
 import { addObject } from "./fixtures/docker";
 import { installStandIns } from "./fixtures/stand_ins";
 import { createWorld } from "./fixtures/world";
@@ -25,7 +27,7 @@ const LEFTOVERS = {
   SILO_PROFILE: "secret-profile", COMPOSE_FILE: "/secret/compose.yaml", COMPOSE_PROFILES: "secret-extras",
   COMPOSE_PROJECT_NAME: "secret-project", K3D_CLUSTER_NAME: "secret-cluster", TILT_PORT: "10350",
 };
-const warningOf = (stderr: string) => stderr.split("\n").filter(line => line.includes("Ignored variables from this shell"));
+const warningOf = (stderr: string) => stderr.split("\n").filter(line => line.includes("Ignored variables from this shell or a .env file"));
 
 test("another project's variables in the shell steer nothing and are named without their values", async () => {
   const { project, silo, env, home } = await world("shell");
@@ -49,6 +51,49 @@ test("another project's variables in the shell steer nothing and are named witho
       expect(seen).toMatchObject({ COMPOSE_PROJECT_NAME: "localnet-dev", TILT_PORT: String(ports.TILT_PORT), DATABASE_URL: env.DATABASE_URL!, KUBECONFIG: env.KUBECONFIG! });
     }
   }
+}, 60_000);
+
+test("up starts Tilt without another project's variables", async () => {
+  const { project, ok, env, busy } = await world("up");
+  const root = project("dev");
+  rmSync(path.join(root, "quick-ci"));
+  writeFileSync(path.join(root, "record-env"), "");
+  Object.assign(env, LEFTOVERS);
+  const proc = await busy(root, "up", "dev");
+  expect(Object.keys(readEnv(path.join(root, "tilt-env"))).filter(name => /^(COMPOSE_|K3D_|SILO_PROFILE$)/.test(name))).toEqual(["COMPOSE_PROJECT_NAME"]);
+  await ok(root, "down", "--clean");
+  await proc.exited;
+}, 60_000);
+
+test("a .env file in the project does not bring the variables back", async () => {
+  const { project, silo } = await world("dotenv");
+  const root = project("dev");
+  configure(root, '[ports]\nAPP_PORT = "random"\n[hooks]\npre-up = ["env > hook-env"]\n');
+  writeFileSync(path.join(root, "record-env"), "");
+  writeFileSync(path.join(root, ".env"), "SILO_PROFILE=stale\nTILT_PORT=3300\nCOMPOSE_PROFILES=stale\nDATABASE_URL=kept\n");
+  const { exitCode, stderr } = await silo(root, "ci", "dev");
+  expect(exitCode, stderr).toBe(0);
+  for (const file of ["hook-env", "tilt-env"]) {
+    const { SILO_PROFILE, TILT_PORT, COMPOSE_PROFILES, DATABASE_URL } = readEnv(path.join(root, file));
+    expect([SILO_PROFILE, TILT_PORT, COMPOSE_PROFILES, DATABASE_URL]).toEqual([undefined, undefined, undefined, "kept"]);
+  }
+}, 60_000);
+
+test("a crash in the store is repaired whatever the shell holds", async () => {
+  const { home, project, ok, env, storePath } = await world("journal");
+  const root = project("dev");
+  await ok(root, "env", "dev");
+  // Copies the store and its journal in the middle of a write, which is what a kill leaves.
+  const db = new Database(storePath);
+  const crashed = path.join(home, "crashed");
+  db.exec("PRAGMA cache_size = 1; PRAGMA cache_spill = 1; BEGIN IMMEDIATE; CREATE TABLE filler (x); INSERT INTO filler SELECT randomblob(4000) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT i FROM n); UPDATE projects SET root = root;");
+  for (const suffix of ["", "-journal"]) cpSync(storePath + suffix, crashed + suffix);
+  db.exec("ROLLBACK");
+  db.close();
+  for (const suffix of ["", "-journal"]) cpSync(crashed + suffix, storePath + suffix);
+  expect(() => ProjectOperation.inspect(root, storePath)).toThrow();
+  env.TILT_PORT = LEFTOVERS.TILT_PORT;
+  expect((await ok(root, "down", "--clean")).project).toBeNull();
 }, 60_000);
 
 test("a TILT_PORT that silo.toml does not name never reaches Tilt", async () => {
@@ -101,6 +146,16 @@ test("a folder without a given name gets the same name again, and a taken one th
   expect(await nameOf(root)).toBe(next);
 }, 60_000);
 
+test("a generated name gives way to a project that reserved it, also with k3d", async () => {
+  const { project, ok, silo } = await world("reserved-name");
+  const [root, other] = [project("app", { k3d: true }), project("other", { k3d: true })];
+  const { name } = (await ok(root, "env")).project.allocation.state;
+  await ok(root, "down", "--clean");
+  await ok(other, "env", name);
+  expect((await ok(root, "env")).project.allocation.state.name).toMatch(/^app-[a-z0-9]{4}$/);
+  expect((await silo(root, "env", name)).result.code).toBe("NAME_CONFLICT");
+}, 60_000);
+
 test("text changes nothing, and a changed meaning applies once nothing exists", async () => {
   const { project, ok, silo } = await world("edits");
   const root = project("dev");
@@ -144,6 +199,16 @@ test("a profile applies without --force, is remembered, and --force drops it", a
   expect(gone.result.code).toBe("PROFILE_MISSING");
   expect(gone.result.message).toContain("--force");
   expect((await ok(root, "env", "--force")).project.allocation.state.profile).toBeUndefined();
+}, 60_000);
+
+test("settings of a k3d that is off matter neither to a new project nor to an existing one", async () => {
+  const { project, ok } = await world("k3d-off");
+  const root = project("dev");
+  await ok(root, "env", "dev");
+  configure(root, '[ports]\nTILT_PORT = "random"\n[k3d]\nenabled = false\nargs = ["--port=${INGRESS_PORT}:80@loadbalancer"]\n[profiles.cluster]\nports.INGRESS_PORT = "random"\nk3d.enabled = true\n');
+  expect((await ok(root, "env")).project.generation).toBe(1);
+  await ok(root, "env", "--force");
+  await ok(root, "env", "--profile", "cluster");
 }, 60_000);
 
 test("a changed path of a generated file needs a clean first", async () => {

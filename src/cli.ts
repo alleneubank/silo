@@ -41,7 +41,7 @@ Commands:
 Arguments:
   [name]          Instance name (e.g., main, feature-x, dev)
                   If omitted: reuses the stored allocation name
-                  New root: generates from directory + random suffix
+                  New root: the folder's name + characters derived from its path
 
 Global Options:
   -c, --config    Path to config file (default: silo.toml)
@@ -480,13 +480,13 @@ const main = async (): Promise<void> => {
   }
 
   const execute = async () => {
-    // run checks legacy state itself, and only when it would claim ports.
-    if (["env", "up", "ci", "down", "status"].includes(command)) {
-      await assertNoLegacyState(path.dirname(path.resolve(values.config)));
-    }
     if (["env", "up", "ci", "down"].includes(command)) {
       const { dropShellSettings } = await import("./core/shell_settings");
       dropShellSettings(path.dirname(path.resolve(values.config)));
+    }
+    // run checks legacy state itself, and only when it would claim ports.
+    if (["env", "up", "ci", "down", "status"].includes(command)) {
+      await assertNoLegacyState(path.dirname(path.resolve(values.config)));
     }
 
     switch (command) {

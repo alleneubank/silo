@@ -97,7 +97,8 @@ post-up = ["./scripts/seed-db.sh", "./scripts/generate-certs.sh"]
 
 ## Ports
 
-Ports are allocated in declaration order. For each port key:
+A project that already has ports keeps the number of every port whose setting did
+not change. The other ports follow in declaration order. For each port key:
 
 1. An existing generation retains its committed ports; a lockfile is only a
    copy. A changed config applies after `silo down`, and a port whose setting
@@ -119,7 +120,8 @@ allocation refuses with `PORTS_EXHAUSTED`; an unreadable range refuses with
 
 Rules:
 - Ports must be within 1-65535.
-- Duplicate defaults are allowed; the first gets the default, the second gets a fallback port.
+- Duplicate defaults are allowed: a port that keeps this number has it, else the first in the file
+  gets it. The others get a fallback port.
 - `random`/`0` skips the default check and always uses a fallback port.
 
 ## Hosts

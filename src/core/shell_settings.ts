@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { logger } from "../utils/logger";
 import { buildEnvVars } from "./env";
 import { ProjectOperation } from "./lease_store";
@@ -7,9 +6,19 @@ import { ProjectOperation } from "./lease_store";
 const steersSetup = (name: string): boolean =>
   name.startsWith("COMPOSE_") || name.startsWith("K3D_") || name === "SILO_PROFILE" || name === "TILT_PORT";
 
+/**
+ * What the project's record puts into its env file. A record that cannot be
+ * read here counts as none: the command that follows can repair the store, or
+ * reports what is wrong with it.
+ */
 const recordedValues = (root: string): Record<string, string> => {
-  const allocation = existsSync(root) ? ProjectOperation.inspect(root)?.allocation : null;
-  return allocation ? buildEnvVars(allocation.state, allocation.urls) : {};
+  try {
+    const allocation = ProjectOperation.inspect(root)?.allocation;
+    return allocation ? buildEnvVars(allocation.state, allocation.urls) : {};
+  } catch (error) {
+    logger.verbose(`Cannot compare the shell with the project's record: ${error instanceof Error ? error.message : String(error)}`);
+    return {};
+  }
 };
 
 /**
@@ -25,5 +34,5 @@ export const dropShellSettings = (root: string): void => {
   const foreign = dropped.filter(([name, value]) => own[name] !== value).map(([name]) => name).sort();
   if (foreign.length === 0) return;
   const profileHint = foreign.includes("SILO_PROFILE") ? " To choose a profile, use --profile with env, up or ci." : "";
-  logger.warn(`Ignored variables from this shell: ${foreign.join(", ")}. The project's setup comes from silo.toml.${profileHint}`);
+  logger.warn(`Ignored variables from this shell or a .env file: ${foreign.join(", ")}. The project's setup comes from silo.toml.${profileHint}`);
 };

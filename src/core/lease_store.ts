@@ -666,12 +666,12 @@ export class ProjectOperation {
     return new Set([...claimed, ...slotted]);
   }
 
-  private insertClaim(claim: Claim, generation: number): void {
-    const conflict = this.db.query<{ resource: string; root: string }, [string, string, string, number, string, string]>(
+  private assertUnclaimedByOthers(claim: Claim): void {
+    const conflict = this.db.query<{ resource: string; root: string }, [string, string, string, string, number, string, string]>(
       `SELECT resource, root FROM claims JOIN projects ON projects.id = claims.project_id
-       WHERE domain = ? AND (resource = ? OR (is_prefix = 1 AND substr(?, 1, length(resource)) = resource)
+       WHERE project_id != ? AND domain = ? AND (resource = ? OR (is_prefix = 1 AND substr(?, 1, length(resource)) = resource)
        OR (? = 1 AND substr(resource, 1, length(?)) = ?)) LIMIT 1`,
-    ).get(claim.domain, claim.resource, claim.resource, claim.prefix ? 1 : 0, claim.resource, claim.resource);
+    ).get(this.projectId, claim.domain, claim.resource, claim.resource, claim.prefix ? 1 : 0, claim.resource, claim.resource);
     // Host ports are one domain across generation claims and slot port blocks.
     const slotHolder = claim.domain === "host-port" && hasSlotTables(this.db)
       ? this.db.query<{ root: string }, [number]>("SELECT json_extract(slot_runs.receipt, '$.root') AS root FROM slot_ports JOIN slot_runs ON slot_runs.id = slot_ports.run_id WHERE port = ?").get(Number(claim.resource))
@@ -681,6 +681,10 @@ export class ProjectOperation {
       const code = claim.domain === "host-port" ? "PORT_CLAIM_CONFLICT" : "NAME_CONFLICT";
       throw new SiloError(`${code}: ${claim.domain}/${claim.resource} belongs to ${owner}; choose another name.`, code, { details: { owner, resource: claim } });
     }
+  }
+
+  private insertClaim(claim: Claim, generation: number): void {
+    this.assertUnclaimedByOthers(claim);
     this.db.query("INSERT INTO claims (domain, resource, project_id, generation, is_prefix) VALUES (?, ?, ?, ?, ?)").run(claim.domain, claim.resource, this.projectId, generation, claim.prefix ? 1 : 0);
   }
 
@@ -691,6 +695,8 @@ export class ProjectOperation {
     assert(!previous?.allocation.lifecycle.start, "Only a project without anything started may be allocated again");
     const generation = this.db.query<{ next: number }, [string]>("SELECT coalesce(max(generation), 0) + 1 AS next FROM allocations WHERE project_id = ?").get(this.projectId)!.next;
     if (!Number.isSafeInteger(generation)) throw new SiloError("Allocation generation limit reached", "STORE_FULL");
+    // A taken name comes before the files that are named after it, so that the caller can try another name.
+    for (const claim of claims) this.assertUnclaimedByOthers(claim);
     const receipts = targets.map(({ role, target }): FileReceipt => {
       const unmarkedHashes = this.fileReceipt(role)?.unmarkedHashes;
       return { role, target, ...(unmarkedHashes ? { unmarkedHashes } : {}) };

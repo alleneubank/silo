@@ -32,6 +32,6 @@ export const buildInstanceState = (params: {
   return {
     state, urls, envVars: buildEnvVars(state, urls), hostOrder,
     portOrder: Object.keys(ports), urlOrder: config.urlOrder,
-    k3dArgs: (config.k3d?.args ?? []).map(arg => interpolateTemplate(arg, vars)),
+    k3dArgs: (config.k3d?.enabled ? config.k3d.args ?? [] : []).map(arg => interpolateTemplate(arg, vars)),
   };
 };

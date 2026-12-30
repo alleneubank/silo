@@ -478,14 +478,14 @@ const isolation = async (): Promise<void> => {
   };
 
   const shell = project("shell", "compose");
-  appendFileSync(path.join(shell, "Tiltfile"), "local('env > tilt-env')\n");
+  appendFileSync(path.join(shell, "Tiltfile"), "local('env | grep -E \"^(DATABASE_URL|SILO_PROFILE|TILT_PORT|COMPOSE_|K3D_)\" > tilt-env')\n");
   writeFileSync(path.join(shell, "compose.yaml"), readFileSync(path.join(shell, "compose.yaml"), "utf8").replace("services:\n", 'services:\n  extra:\n    image: redis:7-alpine\n    profiles: ["extras"]\n'));
   const leftovers = { SILO_PROFILE: "alternative", COMPOSE_FILE: "/somebody/compose.yaml", COMPOSE_PROFILES: "extras", COMPOSE_PROJECT_NAME: "somebody", K3D_CLUSTER_NAME: "somebody", TILT_PORT: "1" };
   const env = { ...baseEnv, ...leftovers, DATABASE_URL: "postgres://passes" };
   for (const args of [["ci", nameOf("shell"), "--timeout=60s"], ["down", "--clean"]]) {
     const { code, stderr, result } = await attempt(shell, args, { env });
     assert.equal(code, 0, stderr);
-    assert(stderr.includes(`Ignored variables from this shell: ${Object.keys(leftovers).sort().join(", ")}.`) && !stderr.includes("somebody"), stderr);
+    assert(stderr.includes(`Ignored variables from this shell or a .env file: ${Object.keys(leftovers).sort().join(", ")}.`) && !stderr.includes("somebody"), stderr);
     if (args[0] !== "ci") continue;
     assert.equal(result.project?.allocation?.state.profile, undefined);
     assert.deepEqual((await objects(composeOf("shell"))).filter(name => name.startsWith("container/")), [`container/${composeOf("shell")}-web-1`]);
@@ -534,15 +534,16 @@ const isolation = async (): Promise<void> => {
   await assertClean("edited");
   passed("an edit of text changes nothing; a changed setting waits for the containers and the cluster and keeps the other ports");
 
-  for (const running of [false, true]) {
-    const upgraded = project(`upgraded${running ? "-running" : ""}`, "nothing");
+  for (const before of ["reserved", "stopped", "running"] as const) {
+    const running = before === "running", upgraded = project(`upgraded-${before}`, "nothing");
     const given = await generated(upgraded, old), { ports } = await state(upgraded);
+    if (before === "stopped") for (const args of [["ci", "--timeout=60s"], ["down"]]) await silo(upgraded, args, old);
     const proc = running ? start(upgraded, given, old.cli) : undefined;
     if (running) await until("1.4 runs Tilt", () => runningLaunch(upgraded, "tilt-up") !== undefined);
     appendFileSync(path.join(upgraded, "silo.toml"), "# only text\n");
     await silo(upgraded, ["env"]);
     const now = await state(upgraded);
-    assert.deepEqual([now.allocation?.state.name, now.ports, now.phase], [given, ports, running ? "running" : "reserved"]);
+    assert.deepEqual([now.allocation?.state.name, now.ports, now.phase], [given, ports, before]);
     await silo(upgraded, ["down"]);
     if (proc) { await proc.exited; processes.delete(proc); }
     await silo(upgraded, ["ci", "--timeout=60s"]);

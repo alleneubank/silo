@@ -46,17 +46,19 @@ again and goes back to the base config, unless `--profile` names another.
 
 Without a name, a folder keeps the name it has. A new one gets the folder's name
 and four characters derived from its path, so the same folder gets the same name
-again after `down --clean`, and finds the data in its named volumes. If another
-project has that name, the next one is used. Parallel stacks need separate
-folders and names.
+again after `down --clean`, and with it the data in its named volumes. If the
+name is taken at that moment, the folder gets the next one, and volumes under
+its earlier name stay but are not used. So do those of a random name from silo 1.4
+once the project is cleaned. Give a name yourself when the data matters.
+Parallel stacks need separate folders and names.
 
 `env`, `up`, `ci` and `down` ignore these variables from the shell, so that
 another project's values cannot change the setup:
 
 - `SILO_PROFILE`: use `--profile`.
 - `TILT_PORT`: name it in `[ports]`.
-- everything that begins with `COMPOSE_` or `K3D_`: set it in the Tiltfile, or
-  in Compose's own `.env` file.
+- everything that begins with `COMPOSE_` or `K3D_`: set it in the Tiltfile.
+  Compose still reads the `.env` file beside its Compose file by itself.
 
 silo sets its own values for them, and a warning names the ones it ignored.
 All other variables reach hooks and Tilt. With `[k3d]`, silo also sets

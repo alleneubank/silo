@@ -65,9 +65,9 @@ folders and names.
 Clean before dropping a generated file, such as disabling k3d after it wrote a
 kubeconfig, or changing its path or spelling.
 
-## "Ignored variables from this shell"
+## "Ignored variables from this shell or a .env file"
 
-The shell holds values that would steer Tilt, Compose or k3d, often because
+The shell, or a `.env` file in the current folder, holds values that would steer Tilt, Compose or k3d, often because
 direnv loaded another checkout's env file. silo did not use them. Unset them to
 stop the warning. If the project needs one of them, see `silo doc commands`.
 

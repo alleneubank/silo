@@ -17,6 +17,7 @@ export const createWorld = async (base: string, label: string) => {
   const engine = path.join(home, "engine");
   const storePath = path.join(account, ".silo/leases.sqlite");
   const env: Record<string, string | undefined> = { ...process.env, PATH: `${path.join(base, "bin")}:${process.env.PATH}`, HOME: account, SILO_FAKE_DOCKER: engine, DOCKER_HOST: "unix:///private-fixture.sock", CI: "false", GITHUB_ACTIONS: "false" };
+  for (const name of Object.keys(env)) if (/^(COMPOSE_|K3D_|SILO_PROFILE$|TILT_PORT$)/.test(name)) delete env[name];
   const command = [process.execPath, path.join(home, "silo/cli.js")];
   const project = (name: string, { k3d = false, extra = "" } = {}) => {
     const root = path.join(home, name);
