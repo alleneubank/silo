@@ -1,5 +1,15 @@
 # @0xbigboss/silo
 
+## 2.1.0
+
+### Minor Changes
+
+- ae13544: New: `silo check -- <command>` starts the project's stack, runs the command with the project's variables, and removes the stack when it ends, also after a failure or Ctrl-C. Starting the same check twice in one folder is refused. After a crash, the next `silo check` there cleans up first.
+
+### Patch Changes
+
+- ae13544: `silo ci` shows Tilt's log on stderr while it runs, as `silo up` does. It no longer fails with `COMMAND_OUTPUT_LIMIT` when Tilt prints more than 1 MiB.
+
 ## 2.0.3
 
 ### Patch Changes
