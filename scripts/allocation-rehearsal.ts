@@ -1125,7 +1125,7 @@ const check = async (): Promise<void> => {
   await assertForeignUntouched()
   passed('an interrupt of a check during its start or its command removes the stack')
 
-  /** The last cleanup that the store has, read without silo. */
+  /** The cleanup since the last start, read from the store without silo. A start has none until it ends. */
   const lastCleanup = () => {
     const db = new Database(store, { readonly: true })
     try {
@@ -1137,7 +1137,9 @@ const check = async (): Promise<void> => {
         .get(directory)
       return z
         .object({
-          lifecycle: z.object({ cleanup: z.object({ ended: z.boolean(), k3d: z.boolean() }) }),
+          lifecycle: z.object({
+            cleanup: z.object({ ended: z.boolean(), k3d: z.boolean() }).nullable(),
+          }),
         })
         .parse(JSON.parse(row!.snapshot)).lifecycle.cleanup
     } finally {
@@ -1148,7 +1150,7 @@ const check = async (): Promise<void> => {
   const again = launchCheck(directory, `touch ${commandRan}; exit 3`)
   await until(
     'the last cleanup begins',
-    () => existsSync(commandRan) && !lastCleanup().ended,
+    () => existsSync(commandRan) && lastCleanup()?.ended === false,
     120_000,
     5,
   )
@@ -1186,7 +1188,7 @@ const check = async (): Promise<void> => {
   const deleting = launchCheck(directory, 'true', '--delete-cluster')
   await until(
     'the cluster is being deleted',
-    () => lastCleanup().k3d && !lastCleanup().ended,
+    () => lastCleanup()?.k3d === true && lastCleanup()?.ended === false,
     180_000,
     5,
   )
