@@ -716,7 +716,7 @@ const main = async (): Promise<void> => {
             'Usage: silo check [name] [options] -- <command> [args...]',
             'INVALID_ARGUMENT',
           )
-        const unsupported = (['json', 'timeout', 'force', 'clean', 'without-docker'] as const).find(
+        const unsupported = (['json', 'timeout', 'force', 'clean'] as const).find(
           (option) => values[option],
         )
         if (unsupported)

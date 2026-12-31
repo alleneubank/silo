@@ -1185,6 +1185,9 @@ const check = async (): Promise<void> => {
   }
   passed('after kill -9 in each step of a check, the next check cleans up and passes')
 
+  const clusterId = () =>
+    docker('container', 'inspect', '--format', '{{.Id}}', `k3d-${composeOf(label)}-server-0`)
+  const unfinished = await clusterId()
   const deleting = launchCheck(directory, 'true', '--delete-cluster')
   await until(
     'the cluster is being deleted',
@@ -1196,6 +1199,7 @@ const check = async (): Promise<void> => {
   await deleting.proc.exited
   assert.deepEqual(lastCleanup(), { ended: false, k3d: true })
   assert.equal((await runCheck(directory, probe)).code, 0)
+  assert.notEqual(await clusterId(), unfinished, 'the half deleted cluster is used again')
   assert.equal((await runCheck(directory, 'true', '--delete-cluster')).code, 0)
   await assertClean(label)
   await assertForeignUntouched()

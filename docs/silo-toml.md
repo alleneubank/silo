@@ -83,7 +83,7 @@ post-up = ["./scripts/seed-db.sh", "./scripts/generate-certs.sh"]
 - `output` (optional): Literal ASCII project-relative env file path. Default:
   `.localnet.env`. No traversal, expansion, symlinked folders or path shared
   with another generated file. A file silo did not generate refuses.
-- `ports` (required for `env`, `up` and `ci`): Map of port names to default
+- `ports` (required for `env`, `up`, `ci` and `check`): Map of port names to default
   values (at least one entry). Use `random` or `0` to always allocate from the
   fallback space outside the kernel's ephemeral range. A project that only uses
   `silo run` may omit it.
