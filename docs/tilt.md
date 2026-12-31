@@ -76,6 +76,7 @@ The process runs in the same terminal, and `Ctrl+C` stops Tilt.
 
 `silo ci` uses the same gated supervisor for `tilt ci`. CI exit does not
 remove containers or free ports; run `down`, with `--clean` to free the ports.
+`silo check -- <cmd>` runs a command after it and then removes the containers.
 
 For an explicit loopback UI with embedded production assets:
 

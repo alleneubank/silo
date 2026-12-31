@@ -42,6 +42,7 @@ Commands:
   status          Show current instance state
   env [name]      Generate env file only, don't start anything
   ci [name]       Run Tilt in CI mode (tilt ci) after env + k3d setup
+  check [name]    Start the stack, run a command, remove the stack
   run             Run a supervised command, with optional host slots and deadline
   profiles        List available profiles from silo.toml
   version         Print silo version
@@ -82,6 +83,11 @@ Command Options:
     --timeout        Passed through to tilt ci --timeout
     --export-ci      Export env vars to $GITHUB_ENV (auto in CI)
     --              Pass remaining args to tilt ci
+
+  check:
+    -p, --profile      Use named profile (default: the one used last)
+    --delete-cluster   Also delete the k3d cluster (default: keep for faster iteration)
+    --                 The command to run
 
   run:
     --slot <name>       Hold one unit of this slot (repeatable; all granted together)
@@ -224,6 +230,38 @@ Options:
   -v, --verbose   Show verbose output
   -h, --help      Show help
 `,
+  check: `silo check [name] [options] -- <command> [args...]
+
+Start the project's stack as silo ci does, run the command in the project's
+folder with the project's variables, and remove the stack when it ends, as silo
+down does. Ports, names, named volumes and the k3d cluster stay.
+
+First it removes what an earlier run left in this folder, a stack of silo ci
+included. It refuses while silo up runs here (ALREADY_RUNNING) or another silo
+command works here, such as the same check (BUSY). Two checks at once need a
+folder with a silo.toml each.
+
+An interrupt stops the command and then removes the stack. A second one ends silo
+at once, and the next silo check here finishes the cleanup, as it does after a
+crash.
+
+The command's stdout stays its own; silo and Tilt write to stderr. The command
+gets no stdin. In it, silo status and silo run work here, and other silo commands
+answer BUSY.
+
+Exit status: the command's, also if the stack could not be removed, which prints a
+warning; 1 if the stack did not start; 130, 143 or 129 when interrupted.
+
+Arguments:
+  [name]             Instance name (e.g., main, feature-x, dev)
+
+Options:
+  -p, --profile      Use named profile (default: the one used last)
+  --delete-cluster   Also delete the k3d cluster (default: keep for faster iteration)
+  -c, --config       Path to config file (default: silo.toml)
+  -v, --verbose      Show verbose output
+  -h, --help         Show help
+`,
   run: `silo run [--slot <name>]... [--wait <duration>] [--timeout <duration>] [--kill-after <duration>] [--json] -- <command> [args...]
 
 Run a command in one supervised process group, optionally holding host slots
@@ -348,6 +386,7 @@ Examples:
   silo up                       # Reuse last instance name
   silo env feature-x            # Generate env only
   silo ci e2e --timeout 300s    # Run tilt ci with silo env + k3d
+  silo check -- bun test e2e    # Start the stack, test, remove the stack
   silo down                     # Stop Tilt (keep k3d)
   silo down --delete-cluster    # Stop Tilt and delete k3d
   silo status                   # Show what's running
@@ -499,7 +538,8 @@ const main = async (): Promise<void> => {
 
   setVerbose(values.verbose)
   jsonOutput = values.json
-  setStructuredOutput(values.json)
+  // What check runs has stdout to itself.
+  setStructuredOutput(values.json || command === 'check')
 
   if (values.help) {
     printHelpFor(command)
@@ -517,7 +557,7 @@ const main = async (): Promise<void> => {
   }
 
   if (command === 'ci') settleInterrupts = endWithAnswer(LIFECYCLE_INTERRUPTS, handleCiInterrupts())
-  if (command === 'up' || command === 'down' || command === 'run') {
+  if (command === 'up' || command === 'down' || command === 'check' || command === 'run') {
     const signals = command === 'run' ? RUN_INTERRUPTS : LIFECYCLE_INTERRUPTS
     const interrupts = (operationInterrupts = new OperationInterrupts(command, signals))
     settleInterrupts = endWithAnswer(signals, () => interrupts.close())
@@ -531,12 +571,12 @@ const main = async (): Promise<void> => {
   }
 
   const execute = async () => {
-    if (['env', 'up', 'ci', 'down'].includes(command)) {
+    if (['env', 'up', 'ci', 'check', 'down'].includes(command)) {
       const { dropShellSettings } = await import('./core/shell_settings')
       dropShellSettings(path.dirname(path.resolve(values.config)))
     }
     // run checks legacy state itself, and only when it would claim ports.
-    if (['env', 'up', 'ci', 'down', 'status'].includes(command)) {
+    if (['env', 'up', 'ci', 'check', 'down', 'status'].includes(command)) {
       await assertNoLegacyState(path.dirname(path.resolve(values.config)))
     }
 
@@ -668,6 +708,26 @@ const main = async (): Promise<void> => {
           tiltArgs: passthroughArgs,
         })
         await printJsonResult(values.config, values.json, changed)
+        return
+      }
+      case 'check': {
+        if (passthroughArgs.length === 0 || args.length > 1)
+          throw new SiloError(
+            'Usage: silo check [name] [options] -- <command> [args...]',
+            'INVALID_ARGUMENT',
+          )
+        const unsupported = (['json', 'timeout', 'force'] as const).find((option) => values[option])
+        if (unsupported)
+          throw new SiloError(`silo check has no --${unsupported}.`, 'INVALID_ARGUMENT')
+        const mod = await import('./commands/check')
+        process.exitCode = await mod.check(args[0], {
+          executorEntrypoint: import.meta.path,
+          config: values.config,
+          profile: values.profile,
+          deleteCluster: values['delete-cluster'],
+          command: passthroughArgs,
+          interrupts: operationInterrupts!,
+        })
         return
       }
       case 'run': {

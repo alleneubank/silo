@@ -75,6 +75,7 @@ silo status --list   # List allocated project IDs and roots
 silo release <id>    # Clean up one project whose folder is gone
 silo env [name]      # Generate env file only, don't start anything
 silo ci [name]       # Run Tilt in CI mode (tilt ci) after env + k3d setup
+silo check -- <cmd>  # Start the stack, run a command, remove the stack
 silo run --slot <name> -- <cmd>  # Run a command while holding host slots
 silo run --timeout 20m -- <cmd>  # Run a supervised command; stop its whole group at the deadline
 silo profiles        # List available profiles
@@ -110,7 +111,7 @@ When silo launches child processes (Tilt, hooks, k3d, kubectl), it injects:
 - `SILO_WORKSPACE=<workspace name>`
 - `SILO_ENV_FILE=<absolute path to generated env file>`
 
-`env`, `up`, `ci` and `down` ignore what the shell holds for `COMPOSE_*`,
+`env`, `up`, `ci`, `check` and `down` ignore what the shell holds for `COMPOSE_*`,
 `K3D_*`, `SILO_PROFILE` and `TILT_PORT`, and name those variables in a warning.
 Other variables, such as secrets, pass through. `silo run` passes all of them.
 See `silo doc commands`.
@@ -141,6 +142,16 @@ tilt get uiresources --port "$TILT_PORT"
 ```
 
 For HTTP, use the printed `*.localhost` URLs, not `localhost:PORT`. See `silo doc tilt`.
+
+## Checks against a real stack
+
+```bash
+silo check -- bun test e2e
+```
+
+starts the stack, runs the command and removes the stack, also after a failure
+or Ctrl-C. After a crash, the next `silo check` in that folder cleans up first.
+See `silo doc commands`.
 
 ## CI usage
 

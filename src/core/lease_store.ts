@@ -568,7 +568,10 @@ export class ProjectOperation {
     })
   }
 
-  readonly signal = OperationInterrupts.current()?.signal
+  /** Of the work that asks, because a cleanup must go on after the interrupt that ended a start. */
+  get signal(): AbortSignal | undefined {
+    return OperationInterrupts.current()?.signal
+  }
 
   private interruptionRow(): AllocationRow | null {
     if (this.closed) return this.sealedInterruptionRow

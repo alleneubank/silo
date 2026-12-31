@@ -13,6 +13,11 @@ changing its configuration or repairing an environment. Discover topics with
   exports env plus `.silo.lock`. It starts no stack. `silo up [name]` prepares
   the environment and supervises Tilt; repeating the same live `up` reuses it.
   `silo ci [name] --timeout 300s` runs the supervised CI flow.
+- `silo check -- <cmd>` starts the stack, runs one command with the project's
+  variables and removes the stack, also after a failure or an interrupt. Prefer it
+  to `ci`, a test and `down` in a script. It first removes what an earlier run left in
+  this folder, a stack of `ci` included, and refuses while `up` or another silo
+  command works here.
 - `silo run --slot <name> [--wait 30m] -- <cmd>` runs one command while
   holding a unit of each host slot (simulator, emulator, GUI session, port
   block). Projects declare `[slots.<name>]` with a default `cap` in `silo.toml`;
@@ -43,7 +48,7 @@ changing its configuration or repairing an environment. Discover topics with
   Clean before changing a recorded path (including capitalization) or removing
   a generated-file role, such as disabling k3d with a published kubeconfig.
   Profile selection is `--profile` > stored profile > base.
-- `env`, `up`, `ci` and `down` ignore `COMPOSE_*`, `K3D_*`, `SILO_PROFILE` and
+- `env`, `up`, `ci`, `check` and `down` ignore `COMPOSE_*`, `K3D_*`, `SILO_PROFILE` and
   `TILT_PORT` from the shell and name them in a warning. See `silo doc commands`.
 - `LEGACY_STATE` is a host-wide, read-only refusal, including lock-only peers
   with no listener. Read its listing. Before a host's first new allocation,

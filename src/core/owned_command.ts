@@ -39,6 +39,7 @@ type CommandOptions = {
   env?: Record<string, string>
   timeoutMs: number | null
   capture?: boolean
+  output?: OutputSink
 }
 type CommandResult = { exitCode: number; stdout: string; stderr: string }
 export type RunningCommand = {
@@ -189,13 +190,16 @@ const settlesWithin = async (promise: Promise<unknown>, timeoutMs: number): Prom
   }
 }
 
+/** Commands that belong to the user: an interactive Tilt session, and what `silo check` runs. */
+const UNTIL_STOPPED: ReadonlySet<string> = new Set(['tilt-up', 'check'])
+
 export const startOwnedCommand = async (
   owner: ProjectOperation,
   command: string[],
   options: CommandOptions,
 ): Promise<RunningCommand> => {
-  if (options.timeoutMs === null && options.kind !== 'tilt-up')
-    throw new Error('Only the interactive Tilt session may have an until-stop lifetime')
+  if (options.timeoutMs === null && !UNTIL_STOPPED.has(options.kind))
+    throw new Error('Only a command that the user waits for may run without a limit')
   const intent = owner.planLaunch({ kind: options.kind, command })
   const key: CompletionKey = {
     storePath: owner.storePath,
@@ -221,7 +225,7 @@ export const startOwnedCommand = async (
     graceMs: TILT_DRAIN_GRACE_MS,
     teardown: 'group',
     capture: options.capture ?? true,
-    output: 'stderr',
+    output: options.output ?? 'stderr',
     signal: owner.signal,
     grant: ({ supervisorPid, leaderPid, groupId }) => {
       launch = { ...intent, phase: 'running', supervisorPid, leaderPid, groupId, bootId: bootId() }
