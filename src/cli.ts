@@ -716,7 +716,9 @@ const main = async (): Promise<void> => {
             'Usage: silo check [name] [options] -- <command> [args...]',
             'INVALID_ARGUMENT',
           )
-        const unsupported = (['json', 'timeout', 'force'] as const).find((option) => values[option])
+        const unsupported = (['json', 'timeout', 'force', 'clean', 'without-docker'] as const).find(
+          (option) => values[option],
+        )
         if (unsupported)
           throw new SiloError(`silo check has no --${unsupported}.`, 'INVALID_ARGUMENT')
         const mod = await import('./commands/check')

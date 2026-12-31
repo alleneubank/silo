@@ -63,8 +63,11 @@ const isWorking = (root: string) => existsSync(path.join(root, 'working'))
 test('the command has the stack, the variables and stdout, its exit code counts, and nothing is left', async () => {
   const { project, check, names, phase } = await world('ends')
   const root = project('dev')
+  // More than silo keeps of a command's output.
+  writeFileSync(path.join(root, 'loud-ci'), '')
   const passed = await check(root, 'test -e ready && echo "port $TILT_PORT"', 'dev')
   expect(passed.exitCode, passed.stderr).toBe(0)
+  expect(passed.stderr).toContain('tilt-log\ntilt-log')
   const port = passed.stdout.match(/^port (\d+)\n$/)?.[1]
   expect(readFileSync(path.join(root, '.localnet.env'), 'utf8')).toContain(`TILT_PORT=${port}`)
   expect(names()).toEqual(FOREIGN)
@@ -146,7 +149,7 @@ for (const [signal, code] of [
       proc.kill(signal)
       const { exitCode, stderr } = await ended
       expect(exitCode, stderr).toBe(code)
-      expect(stderr).toContain(`check interrupted by ${signal}. Nothing of it is left.`)
+      expect(stderr).toContain(`check interrupted by ${signal}.`)
       if (stage === 'command')
         expect(processAbsent(Number(readFileSync(path.join(root, 'working'), 'utf8')))).toBe(true)
       expect(names()).toEqual(FOREIGN)
@@ -154,25 +157,50 @@ for (const [signal, code] of [
     }, 60_000)
 }
 
-test('an interrupt during the last cleanup lets it finish, and a second one leaves it to the next check', async () => {
+for (const [end, script, code] of [
+  ['the command', 'exit 3', 3],
+  ['a failed start', '', 1],
+] as const)
+  test(`one interrupt during the cleanup after ${end} lets it finish and changes no exit code`, async () => {
+    const { project, start, names, phase } = await world(`once-${code}`)
+    const root = project('dev')
+    if (code === 1) {
+      unlinkSync(path.join(root, 'quick-ci'))
+      writeFileSync(path.join(root, 'failing-ci'), '')
+    }
+    writeFileSync(path.join(root, 'hold-docker'), 'container rm')
+    const { proc, ended } = start(root, script, 'dev')
+    await until(() => existsSync(path.join(root, 'held')))
+    proc.kill('SIGINT')
+    await Bun.sleep(300)
+    expect(names()).toContain('container/localnet-dev-web-1')
+    unlinkSync(path.join(root, 'hold-docker'))
+    const { exitCode, stderr } = await ended
+    expect(exitCode, stderr).toBe(code)
+    expect(stderr).toContain('Removing the stack. Interrupt again')
+    expect(names()).toEqual(FOREIGN)
+    expect(phase(root)).toBe('stopped')
+  }, 60_000)
+
+test('a second interrupt during the last cleanup ends silo, and the next check removes the stack', async () => {
   const { project, start, check, names, phase } = await world('second')
   const root = project('dev')
-  const block = path.join(root, 'block-docker')
-  const slow = start(root, 'printf "^rm\\|container rm" > block-docker; rm -f ready; exit 3', 'dev')
-  await until(() => existsSync(block) && existsSync(path.join(root, 'ready')))
-  slow.proc.kill('SIGINT')
+  writeFileSync(path.join(root, 'hold-docker'), 'container rm')
+  const { proc, ended } = start(root, 'exit 3', 'dev')
+  await until(() => existsSync(path.join(root, 'held')))
+  proc.kill('SIGINT')
   // The same interrupt, passed on by a shell.
-  slow.proc.kill('SIGINT')
+  proc.kill('SIGINT')
   await Bun.sleep(1500)
-  expect(slow.proc.exitCode).toBeNull()
-  slow.proc.kill('SIGINT')
-  const stopped = await slow.ended
-  expect(stopped.exitCode, stopped.stderr).toBe(130)
-  expect(stopped.stderr).toContain('The next silo check here removes it')
+  expect(proc.exitCode).toBeNull()
+  proc.kill('SIGINT')
+  const { exitCode, stderr } = await ended
+  expect(exitCode, stderr).toBe(130)
+  expect(stderr).toContain('The next silo check here removes it')
   expect(names()).toContain('container/localnet-dev-web-1')
   expect(phase(root)).toBe('cleanup-required')
 
-  unlinkSync(block)
+  unlinkSync(path.join(root, 'hold-docker'))
   const next = await check(root, 'exit 4')
   expect(next.exitCode, next.stderr).toBe(4)
   expect(names()).toEqual(FOREIGN)
@@ -181,15 +209,46 @@ test('an interrupt during the last cleanup lets it finish, and a second one leav
 test("when the stack cannot be removed, silo warns, keeps the command's exit code, and refuses the next check until it can", async () => {
   const { project, check, engine, names } = await world('stuck')
   const root = project('dev')
-  const off = path.join(engine, 'off')
-  const stuck = await check(root, 'printf x > "$SILO_FAKE_DOCKER/off"; exit 5', 'dev')
+  const keep = path.join(engine, 'keep.localnet-dev-web-1')
+  writeFileSync(keep, '')
+  const stuck = await check(root, 'exit 5', 'dev')
   expect(stuck.exitCode, stuck.stderr).toBe(5)
   expect(stuck.stderr).toContain('The stack is not removed: ')
-  expect(names()).toContain('container/localnet-dev-web-1')
-  expect(await check(root, 'echo ran')).toMatchObject({ exitCode: 1, stdout: '' })
+  const refused = await check(root, 'echo ran')
+  expect(refused).toMatchObject({ exitCode: 1, stdout: '' })
+  expect(refused.stderr).toContain('CLEANUP_REQUIRED: container localnet-dev-web-1')
 
-  unlinkSync(off)
+  unlinkSync(keep)
   expect(await check(root, 'echo ran')).toMatchObject({ exitCode: 0, stdout: 'ran\n' })
+  expect(names()).toEqual(FOREIGN)
+}, 60_000)
+
+test('a cluster whose deletion was killed is deleted to its end by the next check, which makes a new one', async () => {
+  const { project, start, check, names, storePath } = await world('kill-delete')
+  const root = project('dev', { k3d: true })
+  expect((await check(root, 'true', 'dev')).exitCode).toBe(0)
+  const server = 'container/k3d-localnet-dev-server-0'
+  expect(names()).toContain(server)
+  writeFileSync(path.join(root, 'block-docker'), 'network rm')
+  unlinkSync(path.join(root, 'ready'))
+  const { proc } = start(root, 'true', '--delete-cluster')
+  await until(() => existsSync(path.join(root, 'ready')))
+  proc.kill('SIGKILL')
+  await proc.exited
+  const { state, lifecycle } = ProjectOperation.inspect(root, storePath)!.allocation!
+  expect(state.k3dClusterCreated).toBe(true)
+  expect(lifecycle.cleanup).toMatchObject({ ended: false, k3d: true })
+  expect(names()).not.toContain(server)
+  expect(names().length).toBeGreaterThan(FOREIGN.length)
+
+  unlinkSync(path.join(root, 'block-docker'))
+  const next = await check(root, 'echo passed')
+  expect({ exitCode: next.exitCode, stdout: next.stdout }, next.stderr).toEqual({
+    exitCode: 0,
+    stdout: 'passed\n',
+  })
+  expect(names()).toContain(server)
+  expect((await check(root, 'true', '--delete-cluster')).exitCode).toBe(0)
   expect(names()).toEqual(FOREIGN)
 }, 60_000)
 
@@ -245,5 +304,7 @@ test('it needs a command and refuses the options that it does not have', async (
     stderr: expect.stringContaining('Usage: silo check'),
   })
   expect(invoke('--timeout', '5s', '--', 'true').stderr).toContain('silo check has no --timeout')
+  expect(invoke('--clean', '--', 'true').stderr).toContain('silo check has no --clean')
+  expect(invoke('-c', 'missing/silo.toml', '--', 'true').stderr).toContain('Config file not found')
   expect(existsSync(path.join(root, '.localnet.env'))).toBe(false)
 })

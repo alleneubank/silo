@@ -408,6 +408,6 @@ per recorded supervisor identity check under load.
 `doc` embeds the Markdown references in every build. Topic output works when
 the JavaScript bundle or standalone executable is copied outside the repository.
 
-`env`, `up`, `ci`, `down` and `status` run the host-wide legacy refusal before
+`env`, `up`, `ci`, `check`, `down` and `status` run the host-wide legacy refusal before
 store, file, directory or tool effects. Follow `silo doc ports` for the
 mandatory host cutover procedure; there is no migrate operation.

@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { assertPublishedPorts } from '../backends/ownership'
 import { tiltCi } from '../backends/tilt'
 import { storedConfig } from '../core/allocation'
@@ -103,7 +104,8 @@ const runCommand = async (
 export const check = async (name: string | undefined, options: CheckOptions): Promise<number> => {
   const { interrupts, deleteCluster } = options
   // Before the operation, because that would already convert a running project of silo 1.4.
-  refuseBesideUp(ProjectOperation.inspect(commandRoot(options.config))?.launches ?? [])
+  if (existsSync(options.config))
+    refuseBesideUp(ProjectOperation.inspect(commandRoot(options.config))?.launches ?? [])
   let isRemoving = false
   const stopWatching = endAtSecondInterrupt(() => isRemoving)
   try {
@@ -119,7 +121,8 @@ export const check = async (name: string | undefined, options: CheckOptions): Pr
             logger.info(`The stack is ready. Running ${options.command.join(' ')}`)
             return runCommand(owner, options.command, env)
           })
-        const remove = async (): Promise<boolean> => {
+        const remove = async (): Promise<void> => {
+          if (owner.current()!.allocation.lifecycle.start === null) return
           isRemoving = true
           interrupts.answer()
           try {
@@ -132,26 +135,22 @@ export const check = async (name: string | undefined, options: CheckOptions): Pr
                 ? 'Removed the stack. The k3d cluster stays for the next run; --delete-cluster removes it too.'
                 : 'Removed the stack.',
             )
-            return true
           } catch (error) {
             logger.warn(
               `The stack is not removed: ${error instanceof Error ? error.message : String(error)} The next silo check here tries again, and so does silo down.`,
             )
-            return false
           }
         }
         let exitCode: number
         try {
           exitCode = await start()
         } catch (error) {
-          const isRemoved = await remove()
+          await remove()
           if (!interrupts.signal.aborted) throw error
           const { details } = interrupts.signal.reason as SiloError
-          throw new SiloError(
-            `check interrupted by ${String(details.signal)}.${isRemoved ? ' Nothing of it is left.' : ''}`,
-            'INTERRUPTED',
-            { details },
-          )
+          throw new SiloError(`check interrupted by ${String(details.signal)}.`, 'INTERRUPTED', {
+            details,
+          })
         }
         await remove()
         return exitCode

@@ -1064,22 +1064,30 @@ const check = async (): Promise<void> => {
   const name = nameOf(label)
   await addNeighbours(label)
   const launchCheck = (cwd: string, script: string, ...options: string[]) => {
+    const errors = path.join(root, `check-${++commandNumber}.log`)
     const proc = Bun.spawn([process.execPath, cli, 'check', ...options, '--', 'sh', '-c', script], {
       cwd,
       env: baseEnv,
       detached: true,
       stdin: 'ignore',
       stdout: 'pipe',
-      stderr: Bun.file(path.join(root, `check-${++commandNumber}.log`)),
+      stderr: Bun.file(errors),
     })
     processes.add(proc)
     const ended = Promise.all([proc.exited, new Response(proc.stdout).text()]).then(
-      ([code, stdout]) => ({ code, stdout }),
+      ([code, stdout]) => ({ code, stdout, stderr: () => readFileSync(errors, 'utf8') }),
     )
     return { proc, ended }
   }
-  const runCheck = (cwd: string, script: string, ...options: string[]) =>
-    launchCheck(cwd, script, ...options).ended
+  const runCheck = async (cwd: string, script: string, ...options: string[]) => {
+    const { code, stdout } = await launchCheck(cwd, script, ...options).ended
+    return { code, stdout }
+  }
+  const assertRefused = async (cwd: string, reason: string) => {
+    const { code, stdout, stderr } = await launchCheck(cwd, 'echo ran').ended
+    assert.deepEqual({ code, stdout }, { code: 1, stdout: '' })
+    assert(stderr().includes(reason), stderr())
+  }
   /** The stack answers while the command runs, and the command says so on stdout. */
   const probe =
     'docker ps -q --filter label=com.docker.compose.project=$COMPOSE_PROJECT_NAME | grep -q . && kubectl get nodes >/dev/null && echo "up $APP_PORT"'
@@ -1117,29 +1125,37 @@ const check = async (): Promise<void> => {
   await assertForeignUntouched()
   passed('an interrupt of a check during its start or its command removes the stack')
 
-  const blocked = path.join(directory, 'cleanup-began')
-  const again = launchCheck(directory, `touch ${blocked}; exit 3`)
+  /** The last cleanup that the store has, read without silo. */
+  const lastCleanup = () => {
+    const db = new Database(store, { readonly: true })
+    try {
+      db.exec('PRAGMA busy_timeout = 2000')
+      const row = db
+        .query<{ snapshot: string }, [string]>(
+          'SELECT snapshot FROM allocations JOIN projects ON projects.id = allocations.project_id AND projects.generation = allocations.generation WHERE projects.root = ?',
+        )
+        .get(directory)
+      return z
+        .object({
+          lifecycle: z.object({ cleanup: z.object({ ended: z.boolean(), k3d: z.boolean() }) }),
+        })
+        .parse(JSON.parse(row!.snapshot)).lifecycle.cleanup
+    } finally {
+      db.close()
+    }
+  }
+  const commandRan = path.join(directory, 'command-ran')
+  const again = launchCheck(directory, `touch ${commandRan}; exit 3`)
   await until(
     'the last cleanup begins',
-    () => {
-      const db = new Database(store, { readonly: true })
-      try {
-        db.exec('PRAGMA busy_timeout = 2000')
-        const row = db
-          .query<{ snapshot: string }, [string]>(
-            'SELECT snapshot FROM allocations JOIN projects ON projects.id = allocations.project_id AND projects.generation = allocations.generation WHERE projects.root = ?',
-          )
-          .get(directory)
-        return existsSync(blocked) && JSON.parse(row!.snapshot).lifecycle.cleanup?.ended === false
-      } finally {
-        db.close()
-      }
-    },
+    () => existsSync(commandRan) && !lastCleanup().ended,
     120_000,
     5,
   )
   again.proc.kill('SIGINT')
-  assert.equal((await again.ended).code, 3)
+  const finished = await again.ended
+  assert.equal(finished.code, 3)
+  assert.match(finished.stderr(), /Removing the stack\. Interrupt again/)
   await assertStackGone(label)
   passed('an interrupt during the last cleanup lets it finish')
 
@@ -1170,15 +1186,13 @@ const check = async (): Promise<void> => {
   const deleting = launchCheck(directory, 'true', '--delete-cluster')
   await until(
     'the cluster is being deleted',
-    async () =>
-      (await objects(`k3d-${composeOf(label)}-`)).every(
-        (object) => object.includes(`${name}2`) || !object.startsWith('container/'),
-      ),
+    () => lastCleanup().k3d && !lastCleanup().ended,
     180_000,
     5,
   )
   deleting.proc.kill('SIGKILL')
   await deleting.proc.exited
+  assert.deepEqual(lastCleanup(), { ended: false, k3d: true })
   assert.equal((await runCheck(directory, probe)).code, 0)
   assert.equal((await runCheck(directory, 'true', '--delete-cluster')).code, 0)
   await assertClean(label)
@@ -1199,8 +1213,7 @@ const check = async (): Promise<void> => {
       return !(result.project as { operation?: unknown } | undefined)?.operation
     })
     const before = await objects(composeOf(of))
-    const refusal = await runCheck(beside, 'echo ran')
-    assert.deepEqual(refusal, { code: 1, stdout: '' })
+    await assertRefused(beside, 'ALREADY_RUNNING')
     assert.deepEqual(await objects(composeOf(of)), before)
     // The version that started it still owns it.
     await silo(beside, ['down', '--clean'], { cli: client })
@@ -1216,8 +1229,7 @@ const check = async (): Promise<void> => {
   const old = { cli: oldCli }
   await silo(theirs, ['ci', nameOf('theirs')], old)
   await until('the check works', () => runningLaunch(mine, 'check') !== undefined, 120_000)
-  const second = await runCheck(mine, 'echo ran')
-  assert.deepEqual(second, { code: 1, stdout: '' })
+  await assertRefused(mine, 'BUSY')
   assert(await composeRuns('mine'))
   await silo(theirs, ['down', '--clean'], old)
   assert(await composeRuns('mine'))
