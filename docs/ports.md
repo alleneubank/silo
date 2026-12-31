@@ -56,7 +56,7 @@ are terminal. Then each owner stops and recreates its ephemeral projects.
 There is no migrate command, JSON import, or automatic old-client detector.
 An old command paused before publication must finish before the clean scan.
 
-`env`, `up`, `ci`, `down` and `status` first inspect all `*.json` entries in
+`env`, `up`, `ci`, `check`, `down` and `status` first inspect all `*.json` entries in
 `SILO_PORT_REGISTRY_DIR`, the account-home `.silo/instances`, and the invoking
 HOME's `.silo/instances`, plus the selected root's legacy `.silo.lock`.
 Any entry—including malformed, stale or lock-only state—returns `LEGACY_STATE`

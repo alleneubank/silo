@@ -257,6 +257,16 @@ const project = (label: string, stack: Stack, extra = ''): string => {
   return directory
 }
 
+/** Silo 1.4 knows only labelled objects, and its --clean refuses while a named volume is left. */
+const labelForOldSilo = (directory: string): void => {
+  const labels =
+    '    labels: { io.silo.project: "${SILO_PROJECT_ID}", io.silo.generation: "${SILO_GENERATION}" }\n'
+  writeFileSync(
+    path.join(directory, 'compose.yaml'),
+    `services:\n  web:\n    image: redis:7-alpine\n    ports: ["\${APP_PORT}:6379"]\n${labels}networks:\n  default:\n${labels}`,
+  )
+}
+
 /** Everything in Docker whose name contains this text, one `kind/name` per entry. */
 const objects = async (text: string): Promise<string[]> => {
   const [containers, networks, volumes] = await Promise.all([
@@ -740,15 +750,7 @@ const release14 = async (): Promise<void> => {
   const beside = project('beside', 'compose'),
     handed = project('handed', 'k3d'),
     next = project('next', 'nothing')
-  // Silo 1.4 knows only labelled objects, and its --clean refuses while a named volume is left.
-  const labels =
-    '    labels: { io.silo.project: "${SILO_PROJECT_ID}", io.silo.generation: "${SILO_GENERATION}" }\n'
-  for (const directory of [beside, handed]) {
-    writeFileSync(
-      path.join(directory, 'compose.yaml'),
-      `services:\n  web:\n    image: redis:7-alpine\n    ports: ["\${APP_PORT}:6379"]\n${labels}networks:\n  default:\n${labels}`,
-    )
-  }
+  for (const directory of [beside, handed]) labelForOldSilo(directory)
   await silo(beside, ['ci', nameOf('beside'), '--timeout=60s'], old)
   await silo(next, ['env', nameOf('next')])
   await silo(beside, ['down'], old)
@@ -1055,6 +1057,195 @@ const legacy = async (): Promise<void> => {
   passed('a record of silo 0.x stops all five commands, which change nothing')
 }
 
+const check = async (): Promise<void> => {
+  type Kill = 'silo' | 'both'
+  const label = 'check'
+  const directory = project(label, 'k3d')
+  const name = nameOf(label)
+  await addNeighbours(label)
+  const launchCheck = (cwd: string, script: string, ...options: string[]) => {
+    const errors = path.join(root, `check-${++commandNumber}.log`)
+    const proc = Bun.spawn([process.execPath, cli, 'check', ...options, '--', 'sh', '-c', script], {
+      cwd,
+      env: baseEnv,
+      detached: true,
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: Bun.file(errors),
+    })
+    processes.add(proc)
+    const ended = Promise.all([proc.exited, new Response(proc.stdout).text()]).then(
+      ([code, stdout]) => ({ code, stdout, stderr: () => readFileSync(errors, 'utf8') }),
+    )
+    return { proc, ended }
+  }
+  const runCheck = async (cwd: string, script: string, ...options: string[]) => {
+    const { code, stdout } = await launchCheck(cwd, script, ...options).ended
+    return { code, stdout }
+  }
+  const assertRefused = async (cwd: string, reason: string) => {
+    const { code, stdout, stderr } = await launchCheck(cwd, 'echo ran').ended
+    assert.deepEqual({ code, stdout }, { code: 1, stdout: '' })
+    assert(stderr().includes(reason), stderr())
+  }
+  /** The stack answers while the command runs, and the command says so on stdout. */
+  const probe =
+    'docker ps -q --filter label=com.docker.compose.project=$COMPOSE_PROJECT_NAME | grep -q . && kubectl get nodes >/dev/null && echo "up $APP_PORT"'
+  const assertStackGone = async (of: string) => {
+    const left = (await objects(composeOf(of))).filter(
+      (object) => !object.includes(`${nameOf(of)}2`) && !object.includes('k3d-'),
+    )
+    assert.deepEqual(
+      left.filter((object) => object !== `volume/${composeOf(of)}_kept`),
+      [],
+    )
+  }
+
+  const passing = await runCheck(directory, probe, name)
+  const { ports } = await state(directory)
+  assert.deepEqual(passing, { code: 0, stdout: `up ${ports.APP_PORT}\n` })
+  await assertStackGone(label)
+  assert.equal((await runCheck(directory, `${probe}; exit 7`)).code, 7)
+  await assertStackGone(label)
+  await assertForeignUntouched()
+  passed('check gives the command the stack and its exit code, and keeps only the cluster')
+
+  const work = 'exec sleep 300'
+  const at = (kind: string) => () => runningLaunch(directory, kind) !== undefined
+  for (const signal of ['SIGINT', 'SIGTERM'] as const)
+    for (const kind of ['tilt-ci', 'check']) {
+      const { proc, ended } = launchCheck(directory, work)
+      await until(`check reaches ${kind}`, at(kind))
+      const { groupId } = runningLaunch(directory, kind)!
+      proc.kill(signal)
+      assert.equal((await ended).code, signal === 'SIGINT' ? 130 : 143)
+      assert(groupGone(groupId!), `${kind} still runs`)
+      await assertStackGone(label)
+    }
+  await assertForeignUntouched()
+  passed('an interrupt of a check during its start or its command removes the stack')
+
+  /** The cleanup since the last start, read from the store without silo. A start has none until it ends. */
+  const lastCleanup = () => {
+    const db = new Database(store, { readonly: true })
+    try {
+      db.exec('PRAGMA busy_timeout = 2000')
+      const row = db
+        .query<{ snapshot: string }, [string]>(
+          'SELECT snapshot FROM allocations JOIN projects ON projects.id = allocations.project_id AND projects.generation = allocations.generation WHERE projects.root = ?',
+        )
+        .get(directory)
+      return z
+        .object({
+          lifecycle: z.object({
+            cleanup: z.object({ ended: z.boolean(), k3d: z.boolean() }).nullable(),
+          }),
+        })
+        .parse(JSON.parse(row!.snapshot)).lifecycle.cleanup
+    } finally {
+      db.close()
+    }
+  }
+  const commandRan = path.join(directory, 'command-ran')
+  const again = launchCheck(directory, `touch ${commandRan}; exit 3`)
+  await until(
+    'the last cleanup begins',
+    () => existsSync(commandRan) && lastCleanup()?.ended === false,
+    120_000,
+    5,
+  )
+  again.proc.kill('SIGINT')
+  const finished = await again.ended
+  assert.equal(finished.code, 3)
+  assert.match(finished.stderr(), /Removing the stack\. Interrupt again/)
+  await assertStackGone(label)
+  passed('an interrupt during the last cleanup lets it finish')
+
+  // The first three need a project without a cluster, the others one with it.
+  for (const [kind, killed] of [
+    ['k3d-network-create', 'both'],
+    ['k3d-cluster-create', 'silo'],
+    ['k3d-cluster-create', 'both'],
+    ['tilt-ci', 'silo'],
+    ['tilt-ci', 'both'],
+    ['check', 'silo'],
+    ['check', 'both'],
+  ] as [string, Kill][]) {
+    if (kind.startsWith('k3d-')) await silo(directory, ['down', '--delete-cluster'])
+    const { proc } = launchCheck(directory, work)
+    await until(`check reaches ${kind}`, at(kind), 180_000, 5)
+    const launch = runningLaunch(directory, kind)!
+    if (killed === 'both') process.kill(launch.supervisorPid!, 'SIGKILL')
+    proc.kill('SIGKILL')
+    await proc.exited
+    assert.deepEqual(await runCheck(directory, probe), { code: 0, stdout: passing.stdout }, kind)
+    assert(groupGone(launch.groupId!), `${kind} still runs`)
+    await assertStackGone(label)
+    await assertForeignUntouched()
+  }
+  passed('after kill -9 in each step of a check, the next check cleans up and passes')
+
+  const clusterId = () =>
+    docker('container', 'inspect', '--format', '{{.Id}}', `k3d-${composeOf(label)}-server-0`)
+  const unfinished = await clusterId()
+  const deleting = launchCheck(directory, 'true', '--delete-cluster')
+  await until(
+    'the cluster is being deleted',
+    () => lastCleanup()?.k3d === true && lastCleanup()?.ended === false,
+    180_000,
+    5,
+  )
+  deleting.proc.kill('SIGKILL')
+  await deleting.proc.exited
+  assert.deepEqual(lastCleanup(), { ended: false, k3d: true })
+  assert.equal((await runCheck(directory, probe)).code, 0)
+  assert.notEqual(await clusterId(), unfinished, 'the half deleted cluster is used again')
+  assert.equal((await runCheck(directory, 'true', '--delete-cluster')).code, 0)
+  await assertClean(label)
+  await assertForeignUntouched()
+  passed('a cluster whose deletion was killed does not stop the next check')
+
+  const oldCli = path.resolve(values.old!)
+  for (const [of, client] of [
+    ['besidenew', cli],
+    ['besideold', oldCli],
+  ] as const) {
+    const beside = project(of, 'compose')
+    if (client === oldCli) labelForOldSilo(beside)
+    const up = start(beside, nameOf(of), client)
+    await until(`${of} runs`, () => composeRuns(of), 120_000)
+    await until(`${of} released its operation`, async () => {
+      const { result } = await attempt(beside, ['status'], { cli: client })
+      return !(result.project as { operation?: unknown } | undefined)?.operation
+    })
+    const before = await objects(composeOf(of))
+    await assertRefused(beside, 'ALREADY_RUNNING')
+    assert.deepEqual(await objects(composeOf(of)), before)
+    // The version that started it still owns it.
+    await silo(beside, ['down', '--clean'], { cli: client })
+    await up.exited
+    await assertClean(of)
+  }
+  passed('check beside a running up, of this version or 1.4, refuses and changes nothing')
+
+  const mine = project('mine', 'compose')
+  const theirs = project('theirs', 'compose')
+  labelForOldSilo(theirs)
+  const held = launchCheck(mine, work, nameOf('mine'))
+  const old = { cli: oldCli }
+  await silo(theirs, ['ci', nameOf('theirs')], old)
+  await until('the check works', () => runningLaunch(mine, 'check') !== undefined, 120_000)
+  await assertRefused(mine, 'BUSY')
+  assert(await composeRuns('mine'))
+  await silo(theirs, ['down', '--clean'], old)
+  assert(await composeRuns('mine'))
+  assert(!(await composeRuns('theirs')))
+  held.proc.kill('SIGINT')
+  assert.equal((await held.ended).code, 130)
+  await assertStackGone('mine')
+  passed('two folders at once, one on 1.4, do not touch each other, and a second start is refused')
+}
+
 const suites: Record<
   string,
   { run: () => Promise<void>; needs: ('old' | 'legacy09' | 'legacy05')[] }
@@ -1072,6 +1263,7 @@ const suites: Record<
   release14: { run: release14, needs: ['old'] },
   together: { run: together, needs: ['old'] },
   isolation: { run: isolation, needs: ['old'] },
+  check: { run: check, needs: ['old'] },
 }
 const chosen = values.suite === 'all' ? Object.keys(suites) : values.suite.split(',')
 for (const name of chosen)

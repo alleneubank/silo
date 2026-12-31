@@ -9,6 +9,7 @@ Use `silo help [command]` for options and `silo doc --list` for references.
 | `env [name]`                                                       | Reserve all identities/files/ports atomically; write the env file and lock. Start no stack.                                                                                                                                                                                                 |
 | `up [name]`                                                        | Export, run hooks, prepare owned k3d if enabled, supervise Tilt in the foreground. Matching live up reuses it.                                                                                                                                                                              |
 | `ci [name] [-- <tilt args>]`                                       | Same preparation with supervised `tilt ci`; set `CI=true`. Its containers stay for `down`, also after a failure.                                                                                                                                                                            |
+| `check [name] -- <cmd>`                                            | Start the stack as `ci` does, run the command, remove the stack as `down` does. See below.                                                                                                                                                                                                  |
 | `down`                                                             | Stop the project's processes and remove its containers and networks. The k3d cluster stays.                                                                                                                                                                                                 |
 | `down --delete-cluster`                                            | Also delete the k3d cluster and its image cache.                                                                                                                                                                                                                                            |
 | `down --clean`                                                     | Also delete the generated files and the record, which frees the ports and names. Refuses while the cluster stays.                                                                                                                                                                           |
@@ -34,7 +35,7 @@ A successful release returns `{schemaVersion: 1, changed: true, released: {...}}
 Each listed or released project has `projectId`, `root` and `generation`.
 Refusals return `schemaVersion`, `code` and `message`.
 
-`env`, `up` and `ci` accept `--profile` and `--force`. The profile is the one
+`env`, `up` and `ci` accept `--profile` and `--force`, and `check` accepts `--profile`. The profile is the one
 from the flag, else the one used last, else none.
 
 A changed name, profile or `silo.toml` applies by itself when the project is
@@ -52,7 +53,7 @@ its earlier name stay but are not used. So do those of a random name from silo 1
 once the project is cleaned. Give a name yourself when the data matters.
 Parallel stacks need separate folders and names.
 
-`env`, `up`, `ci` and `down` ignore these variables from the shell, so that
+`env`, `up`, `ci`, `check` and `down` ignore these variables from the shell, so that
 another project's values cannot change the setup:
 
 - `SILO_PROFILE`: use `--profile`.
@@ -71,13 +72,13 @@ on after a failure and exits 1 when `failed` is not empty.
 
 `status` shows the state of the project as `phase`:
 
-| `phase`            | Meaning                                                 | Next                       |
-| ------------------ | ------------------------------------------------------- | -------------------------- |
-| `reserved`         | Ports and names are reserved; nothing was started       | `up`, `ci`                 |
-| `running`          | A process of the project lives                          | `down` to stop it          |
-| `retained`         | Stopped; its containers or cluster can still be there   | `up`, `ci` or `down`       |
-| `stopped`          | Stopped and removed; ports and names stay reserved      | `up`, `ci`                 |
-| `cleanup-required` | A start or a cleanup did not finish; `problem` says why | `down`, again if it failed |
+| `phase`            | Meaning                                                 | Next                                   |
+| ------------------ | ------------------------------------------------------- | -------------------------------------- |
+| `reserved`         | Ports and names are reserved; nothing was started       | `up`, `ci`                             |
+| `running`          | A process of the project lives                          | `down` to stop it                      |
+| `retained`         | Stopped; its containers or cluster can still be there   | `up`, `ci` or `down`                   |
+| `stopped`          | Stopped and removed; ports and names stay reserved      | `up`, `ci`                             |
+| `cleanup-required` | A start or a cleanup did not finish; `problem` says why | `down`, again if it failed, or `check` |
 
 `ci`, `down`, `ci` keeps ports and names. So does `down --delete-cluster`
 between two starts. After `down --clean`, status reports `project: null`.
@@ -100,6 +101,42 @@ runs.
 Format-1 and format-2 stores refuse without migration/reset; format-2 clients
 also refuse format 3. Drain the matching old proposal and resolve its resources
 before owner-led recreation.
+
+## Checks: `silo check`
+
+```bash
+silo check -- bun test e2e
+```
+
+silo starts the project's stack, runs the command in the project's folder with
+the project's variables, and removes the stack when the command ends. The exit
+status is the command's.
+
+| When                                     | What silo does                                | Exit status     |
+| ---------------------------------------- | --------------------------------------------- | --------------- |
+| The command ends                         | Removes the stack                             | The command's   |
+| The same check runs here already         | Refuses with `BUSY` and the process number    | 1               |
+| `silo up` runs here                      | Refuses with `ALREADY_RUNNING`                | 1               |
+| The stack does not start                 | Removes what did start                        | 1               |
+| Ctrl-C, SIGTERM or SIGHUP                | Stops the command, then removes the stack     | 130, 143 or 129 |
+| The same again, a second or more later   | Ends at once                                  | 130, 143 or 129 |
+| silo was killed, or the computer crashed | The next `silo check` here cleans up first    | The command's   |
+| The stack cannot be removed at the end   | Warns. The next `silo check` here tries again | The command's   |
+
+- **It cleans up before it starts, too.** A stack that you started with `silo ci`
+  and left in this folder goes as well: silo cannot tell it from what a killed
+  check left.
+- **What stays:** ports and names, data in named volumes, and the k3d cluster,
+  which makes the next start faster. `--delete-cluster` deletes the cluster. A
+  check that needs an empty database empties it itself, for example in a
+  `pre-up` hook.
+- **Two checks at once** need two folders with a `silo.toml` each, because a
+  folder has one stack.
+- **Output:** the command has stdout to itself. silo and Tilt write to stderr.
+  The command gets no stdin.
+- **silo in the command:** `status` and `run` work in this folder. `env`, `up`,
+  `ci`, `check` and `down` answer `BUSY`. The variables of the env file are
+  already set.
 
 ## Slots and `silo run`
 
@@ -371,6 +408,6 @@ per recorded supervisor identity check under load.
 `doc` embeds the Markdown references in every build. Topic output works when
 the JavaScript bundle or standalone executable is copied outside the repository.
 
-`env`, `up`, `ci`, `down` and `status` run the host-wide legacy refusal before
+`env`, `up`, `ci`, `check`, `down` and `status` run the host-wide legacy refusal before
 store, file, directory or tool effects. Follow `silo doc ports` for the
 mandatory host cutover procedure; there is no migrate operation.

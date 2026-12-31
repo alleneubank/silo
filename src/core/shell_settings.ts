@@ -42,7 +42,7 @@ export const dropShellSettings = (root: string): void => {
     .sort()
   if (foreign.length === 0) return
   const profileHint = foreign.includes('SILO_PROFILE')
-    ? ' To choose a profile, use --profile with env, up or ci.'
+    ? ' To choose a profile, use --profile with env, up, ci or check.'
     : ''
   logger.warn(
     `Ignored variables from this shell or a .env file: ${foreign.join(', ')}. The project's setup comes from silo.toml.${profileHint}`,

@@ -178,7 +178,7 @@ launch paths with `CI=true` and supervised Tilt CI. All three apply a changed na
 config to a project that is `reserved` or `stopped`, and refuse it in every
 other state. `--force` also chooses all ports again and drops the stored profile.
 
-REQ-ENV-001: `env`, `up`, `ci` and `down` remove `COMPOSE_*`, `K3D_*`,
+REQ-ENV-001: `env`, `up`, `ci`, `check` and `down` remove `COMPOSE_*`, `K3D_*`,
 `SILO_PROFILE` and `TILT_PORT` from silo's own environment before anything else, and the gated
 executor of the npm package loads no `.env` file, so no hook, Tilt or k3d process can inherit them; silo then sets the project's own values.
 A record that cannot be read does not stop the command here. One warning on stderr names those whose value the project's record did not
@@ -211,7 +211,7 @@ The first row that applies decides:
 | Nothing was ever started                                     | `reserved`         |
 
 `up` and `ci` start from `reserved`, `stopped` and `retained`. `down` works from
-every state. Check: `src/core/lifecycle.test.ts`.
+every state, and `check` from every state but a live `up`. Check: `src/core/lifecycle.test.ts`.
 
 REQ-CLI-001: SIGINT/SIGTERM/SIGHUP during public `up`, `ci` or `down`, including setup and final
 status collection, exits 130/143/129 respectively and names status/down recovery. SIGHUP is
@@ -230,6 +230,27 @@ After emission starts, signals preserve the selected result while it flushes.
 The CI interrupt handler synchronously emits its fixed small first value before
 exit. Up/down unwind their cancelled work before emitting the error.
 Check: large-result pipe case in `src/commands/ci.test.ts`.
+
+REQ-CHECK-001: `check` is a cleanup, a start as `ci` makes it, the caller's
+command and a cleanup, all in one operation, so a second start is refused with
+`BUSY` before it changes anything. A `tilt-up` whose processes live, or may,
+refuses with `ALREADY_RUNNING`. That is read before the operation is taken,
+because taking it converts a project of silo 1.4, and again after.
+
+- The command runs inside the start, under the same supervision as a hook. A crash
+  while it runs therefore leaves `cleanup-required`. Its exit code is a result, not
+  an error, and becomes silo's.
+- The first interrupt ends the start or the command. The last cleanup has a scope
+  of its own, which that interrupt does not reach. An interrupt a second or more
+  after the first ends silo at once; one that follows sooner is the same one,
+  passed on by a shell.
+- Both cleanups remove what `down` removes. A k3d cluster whose creation or
+  deletion did not finish goes too, because no start can use it. A whole one stays
+  without `--delete-cluster`.
+- A failed first cleanup ends the check with nothing started. A failed last one is a
+  warning.
+
+Check: `src/commands/check.test.ts` and the part `check` of the allocation rehearsal.
 
 REQ-CLEANUP-001: cleanup removes what is the project's own and nothing else. An
 object in Docker is the project's own when it has
@@ -535,7 +556,7 @@ its JSON reservation. Silo does not scan or kill old processes automatically.
 Each project owner stops its old ephemeral environment, then recreates it.
 No migrate command, import or recreate helper exists.
 
-Before any store/file/directory/tool effect, `env`, `up`, `ci`, `down` and
+Before any store/file/directory/tool effect, `env`, `up`, `ci`, `check`, `down` and
 `status` inspect every `*.json` entry in the explicit
 `SILO_PORT_REGISTRY_DIR`, OS account home's `.silo/instances` and invoking
 HOME's `.silo/instances`, plus a legacy lock in the selected root. Malformed,

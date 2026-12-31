@@ -167,6 +167,7 @@ export const withAllocation = async <T>(
   },
   run: (owner: ProjectOperation, allocation: Allocation) => Promise<T>,
   validateConfig?: (config: ResolvedConfig) => void,
+  beforeAllocation?: (owner: ProjectOperation) => Promise<void>,
 ): Promise<T> => {
   await loadConfig(options.config)
   const owner = await ProjectOperation.open(
@@ -176,6 +177,7 @@ export const withAllocation = async <T>(
       : { executorEntrypoint: options.executorEntrypoint },
   )
   try {
+    await beforeAllocation?.(owner)
     const allocation = await allocateProject(owner, name, options, validateConfig)
     return await run(owner, allocation)
   } finally {
