@@ -1,5 +1,13 @@
 # @0xbigboss/silo
 
+## 2.0.3
+
+### Patch Changes
+
+- 6ce0e63: silo runs on Bun 1.4.5 or later. Before, the package asked for exactly 1.4.5.
+- abcc519: Pressing Ctrl+C just after `silo run`, `up`, `ci` or `down` has given its result no longer replaces the exit status with 130, or records the finished `up` or `down` as interrupted.
+- 6ce0e63: A mistake in `silo.toml` is answered with the file, the key and what is wrong, instead of a block of JSON. Its error code is now `INVALID_CONFIG` for every command, not `SILO_ERROR`.
+
 ## 2.0.2
 
 ### Patch Changes
