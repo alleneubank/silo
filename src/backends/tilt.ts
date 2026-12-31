@@ -73,5 +73,6 @@ export const tiltCi = async (
     kind: 'tilt-ci',
     env,
     timeoutMs: TILT_CI_TIMEOUT_MS,
+    capture: false,
   })
 }
